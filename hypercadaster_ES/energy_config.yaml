@@ -75,8 +75,10 @@ shading:
                                # below its horizon from every vantage, in the
                                # N/NE/NW sector (no direct sun in the northern
                                # hemisphere), or hidden behind a nearer panel
-    max_panels: 200            # hard cap on what survives the filter (E+ runtime
-                               # grows with panel count); null or -1 = keep them all
+    max_panels: 400            # hard cap on what survives the filter (E+ runtime
+                               # grows with panel count); null or -1 = keep them all.
+                               # Joined panels: 23 Lleida buildings of 2-12 floors
+                               # keep at most 349 (mean 140), so 400 rarely cuts
     merge_coplanar: true       # join panels in one plane before the filter: a
                                # neighbour's façade becomes one rectangle instead of
                                # one panel per storey and per boundary segment

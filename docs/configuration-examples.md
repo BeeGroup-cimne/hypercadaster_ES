@@ -460,7 +460,7 @@ shading:
                           # horizon everywhere, in the N/NE/NW sector (no direct
                           # sun in the northern hemisphere), or hidden behind a
                           # nearer panel
-    max_panels: 200       # cap on what survives, largest first; null or -1 = no cap
+    max_panels: 400       # cap on what survives, largest first; null or -1 = no cap
 ```
 
 Override per call — `build_energy_model(..., filter_shading=False, max_shading=-1)`

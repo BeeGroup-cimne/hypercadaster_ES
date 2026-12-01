@@ -815,9 +815,9 @@ def test_shading_filter_defaults_come_from_the_config():
     # The generator's defaults must follow the ACTIVE config, not a value frozen
     # at import — configure() can reload it.
     assert energy._FILTER_SHADING is True
-    assert energy._MAX_SHADING == 200
+    assert energy._MAX_SHADING == 400
     nb = (energy._SHADING or {}).get("neighbours", {})
-    assert nb.get("filter") is True and nb.get("max_panels") == 200
+    assert nb.get("filter") is True and nb.get("max_panels") == 400
 
 
 def test_build_energy_model_signature_takes_the_shading_filter():

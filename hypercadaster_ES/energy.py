@@ -150,7 +150,7 @@ def _apply_config(cfg):
     nb = dict(g["_SHADING"].get("neighbours", {}) or {})
     g["_SHADE_NEIGHBOURS"] = nb
     g["_FILTER_SHADING"] = bool(nb.get("filter", True))
-    g["_MAX_SHADING"] = nb.get("max_panels", 200)
+    g["_MAX_SHADING"] = nb.get("max_panels", 400)
 
     dr = cfg.get("doors", {})
     md, pd_ = dr.get("main", {}), dr.get("parking", {})
@@ -6618,7 +6618,7 @@ def _apply_shading_filter(idf, filter_shading=None, max_shading=_FROM_CONFIG,
     if filter_shading is None:
         filter_shading = globals().get("_FILTER_SHADING", True)
     if max_shading is _FROM_CONFIG:
-        max_shading = globals().get("_MAX_SHADING", 200)
+        max_shading = globals().get("_MAX_SHADING", 400)
     nb = globals().get("_SHADE_NEIGHBOURS", {}) or {}
 
     n0 = len(_neighbour_shades(idf))

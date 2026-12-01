@@ -4,6 +4,16 @@ All notable changes to hypercadaster_ES will be documented in this file. The for
 
 ## [Unreleased]
 
+## [1.4.5] - 2026-12-01
+
+### ⚙️ Neighbour-shading cap raised to 400 panels
+
+With coplanar panels joined (1.4.4), `shading.neighbours.max_panels` defaults to
+400 instead of 200. Tall blocks in dense streets still kept more panels than the
+old cap allowed. Across 23 Lleida buildings of 2–12 floors, the filter keeps at
+most 349 joined panels (mean 140); 7 of them exceeded 200, and the cap was
+dropping obstructions that do shade them. None exceeds 400.
+
 ## [1.4.4] - 2026-12-01
 
 ### ⚡ Coplanar neighbour-shading panels are joined

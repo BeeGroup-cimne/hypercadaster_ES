@@ -140,8 +140,9 @@ own height:
 - it is not hidden behind nearer panels (`occlusion`, 1° az × el bins).
 
 `max_shading` / `max_panels` caps what survives (`-1` or `None` = no cap). On the
-building above, 178 of the 613 joined panels can shade it, under the 200 cap.
-Unjoined, 587 of 2,510 could, and the cap cut them to 200. A joined panel is kept
+building above, 178 of the 613 joined panels can shade it. Unjoined, 587 of 2,510
+could. The default cap is 400: across 23 Lleida buildings of 2–12 floors at most
+349 joined panels survive the filter (mean 140). A joined panel is kept
 whole if any part of it can shade. `filter_shading=False` keeps every panel, at an
 EnergyPlus run-time cost and almost no extra shading.
 
