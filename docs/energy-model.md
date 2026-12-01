@@ -38,7 +38,7 @@ scenario is an archetype assignment and nothing else.
 
 *Lleida, 1706206CG0110F, as it is simulated: a basement garage, two shops on the
 ground floor with shopfronts and street doors, nine storeys of dwellings around a
-communal core, an unregistered top storey, balconies, awnings and the 2,510
+communal core, an unregistered top storey, balconies, awnings and the 613
 neighbour panels around it (`filter_shading=False`). Click the image for the
 [interactive viewer](https://raw.githack.com/BeeGroup-cimne/hypercadaster_ES/main/docs/figures/3d_energyplus_geometry.html)
 — rotate, zoom, and toggle each surface category in the legend
@@ -122,8 +122,14 @@ By construction period and orientation (`shading.*`):
 
 ### Neighbour shading
 
-Every `br__shadows` segment becomes a `Shade_F{floor}_{n}` panel. With
-`filter_shading=True` (`shading.neighbours.filter`) a panel is kept only if it
+Every `br__shadows` segment becomes a vertical panel one storey high. Coplanar
+panels are then **joined** (`shading.neighbours.merge_coplanar`): segments in one
+plane within `merge_angle_tol_deg` (1°) and `merge_offset_tol` (0.1 m) are joined
+along the line where they touch, and the same stretch on consecutive storeys is
+stacked into one panel. A neighbour's façade becomes a single rectangle,
+`Shade_F{lowest floor}_{n}`. On the building above that is 613 panels instead of
+2,510, with the same area, and a January run takes 64 s instead of 160 s with
+heating demand within 0.002 %. With `filter_shading=True` (`shading.neighbours.filter`) a panel is kept only if it
 can shade the building, judged from the middle of **every exterior wall** at its
 own height:
 
@@ -134,8 +140,10 @@ own height:
 - it is not hidden behind nearer panels (`occlusion`, 1° az × el bins).
 
 `max_shading` / `max_panels` caps what survives (`-1` or `None` = no cap). On the
-building above, 587 of the 2,510 panels can shade it; `filter_shading=False` keeps
-all of them, at an EnergyPlus run-time cost and almost no extra shading.
+building above, 178 of the 613 joined panels can shade it, under the 200 cap.
+Unjoined, 587 of 2,510 could, and the cap cut them to 200. A joined panel is kept
+whole if any part of it can shade. `filter_shading=False` keeps every panel, at an
+EnergyPlus run-time cost and almost no extra shading.
 
 ### Viewing the model
 

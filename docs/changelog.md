@@ -4,6 +4,35 @@ All notable changes to hypercadaster_ES will be documented in this file. The for
 
 ## [Unreleased]
 
+## [1.4.4] - 2026-12-01
+
+### ⚡ Coplanar neighbour-shading panels are joined
+
+`_add_shading` drew one panel per `br__shadows` segment per storey, so a
+neighbour's façade became a column of storey-high strips, often cut further
+along its length. Panels in one plane (within `merge_angle_tol_deg` = 1° and
+`merge_offset_tol` = 0.1 m) are now joined along the line where they touch,
+and the same stretch on consecutive storeys is stacked into one rectangle
+(`shading.neighbours.merge_coplanar`, on by default).
+
+On 1706206CG0110F:
+
+- 2,510 panels become 613, with the same total area;
+- a January EnergyPlus run of the unfiltered model takes 64 s instead of 160 s;
+- heating demand moves by 0.002 %;
+- with the default filter, 178 joined panels can shade the building, so the
+  200-panel cap no longer drops any; before, 587 could and the cap kept 200.
+  The model now carries all the relevant shading (15,018 m² against 7,762 m²
+  under the cap), and the six annual scenarios took 19 min instead of 17: the
+  speed-up shows at equal coverage, while the capped default gains accuracy.
+
+### 📝 Visualisation docs: scenario report of the same building
+
+The scenario-report figures in `docs/visualisation.md` now come from
+1706206CG0110F, the building every other figure shows, instead of
+3444707BG9034S. The EnergyPlus 3-D figure is redrawn with the joined
+neighbour panels.
+
 ## [1.4.3] - 2026-12-01
 
 ### 🐛 `buildings` upsert failed on DBs written before 1.4.2

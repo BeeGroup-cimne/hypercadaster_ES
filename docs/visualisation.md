@@ -205,7 +205,7 @@ reports = hc.reporting.scenario_report(
     zone_areas=hc.energy._zone_floor_areas(idf),
     zone_uses=hc.energy.zone_use_categories(idf),
     year=2021,
-)   # → {"residential": "..._scenarios_residential.html", "commercial": ...}
+)   # → {"residential": "..._scenarios_residential.html", "commercial": ..., "offices": ...}
 ```
 
 One self-contained HTML page **per use**, because a dwelling, a shop and the
@@ -221,10 +221,11 @@ occupant scenarios on that use's zones:
 
 Given `output_dir`, the bottom half adds the hourly EnergyPlus series behind those
 numbers, including the worst heating and cooling weeks. Plotly is inlined, so the
-page opens offline. The figures below come from the example building
-3444707BG9034S.
+page opens offline. On 1706206CG0110F that is three pages: residential (the 32
+dwellings), commercial (the two shops) and offices (floor 1). The figures below
+are from the residential page, with the six scenarios run over 2021.
 
-![Scenario report header: six scenarios, 630 m² of dwellings, the lowest and highest demand, and the thermal demand per scenario and season as bars](figures/scenario_report_summary.png)
+![Residential scenario report of 1706206CG0110F: six scenarios, 3,134 m² over 32 dwellings, demand from 64.0 kWh/m² (aware) to 87.8 kWh/m² (unaware), and the thermal demand per scenario and season as bars](figures/scenario_report_summary.png)
 
 The spreads show min–max, p10–p90 and p20–p80 bands with the **mean** as the
 marker. Outdoor-air rates never use a median: a window opened for one hour in

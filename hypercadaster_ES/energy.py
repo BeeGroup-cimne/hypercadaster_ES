@@ -3483,12 +3483,95 @@ def _refine_exterior_bcs(idf, row, zone_meta, floor_height, ground_floor_height,
     return party_names, main_facade_names
 
 
-def _add_shading(idf, shadows, ox, oy, floor_height, ground_floor_height, eps=0.05):
+def _merge_coplanar_panels(panels, angle_tol_deg=1.0, offset_tol=0.1, gap_tol=0.05):
+    """Join vertical shading panels that lie in one plane into fewer, larger ones.
+
+    ``panels`` are ``(x0, y0, x1, y1, z0, z1, floor)``. Panels whose footprint
+    segments are collinear within ``angle_tol_deg`` and ``offset_tol`` m share a
+    plane. In each plane, the panels of a storey are joined along the line
+    where they touch or overlap (gaps up to ``gap_tol`` m), then the joined
+    strips that cover the same stretch on consecutive storeys are stacked into
+    one panel. A neighbour's façade drawn as one panel per storey and per
+    boundary segment thus becomes a single rectangle. Every result is a
+    rectangle, so each panel stays convex. Returns panels in the same shape,
+    with ``floor`` the lowest storey it spans; the points are projected onto
+    the shared plane, which moves them by at most ``offset_tol``."""
+    tol = math.radians(angle_tol_deg)
+    planes = []      # [theta, d, ux, uy, nx, ny, [(s0, s1, z0, z1, floor)]]
+    buckets = {}     # round(theta / tol) -> plane indices
+    for x0, y0, x1, y1, z0, z1, fl in panels:
+        th = math.atan2(y1 - y0, x1 - x0) % math.pi
+        key = int(round(th / tol))
+        hit = None
+        for k in (key - 1, key, key + 1, key - int(round(math.pi / tol)),
+                  key + int(round(math.pi / tol))):
+            for i in buckets.get(k, ()):
+                pth, pd, ux, uy, nx, ny, _ = planes[i]
+                dth = abs(th - pth)
+                if min(dth, math.pi - dth) > tol:
+                    continue
+                if (abs(nx * x0 + ny * y0 - pd) <= offset_tol
+                        and abs(nx * x1 + ny * y1 - pd) <= offset_tol):
+                    hit = i
+                    break
+            if hit is not None:
+                break
+        if hit is None:
+            ux, uy = math.cos(th), math.sin(th)
+            nx, ny = -uy, ux
+            pd = nx * (x0 + x1) / 2 + ny * (y0 + y1) / 2
+            planes.append([th, pd, ux, uy, nx, ny, []])
+            hit = len(planes) - 1
+            buckets.setdefault(key, []).append(hit)
+        _, _, ux, uy, _, _, members = planes[hit]
+        sa, sb = sorted((ux * x0 + uy * y0, ux * x1 + uy * y1))
+        members.append((sa, sb, z0, z1, fl))
+
+    out = []
+    for _, pd, ux, uy, nx, ny, members in planes:
+        # 1) per storey band: union of the intervals along the line
+        bands = {}
+        for sa, sb, z0, z1, fl in members:
+            bands.setdefault((round(z0, 6), round(z1, 6), fl), []).append((sa, sb))
+        strips = []
+        for (z0, z1, fl), ivs in bands.items():
+            ivs.sort()
+            ca, cb = ivs[0]
+            for sa, sb in ivs[1:]:
+                if sa <= cb + gap_tol:
+                    cb = max(cb, sb)
+                else:
+                    strips.append([ca, cb, z0, z1, fl])
+                    ca, cb = sa, sb
+            strips.append([ca, cb, z0, z1, fl])
+        # 2) stack the same stretch on consecutive storeys
+        strips.sort(key=lambda t: (t[2], t[0]))
+        open_ = []
+        for st in strips:
+            for o in open_:
+                if (abs(o[3] - st[2]) <= 1e-6 and abs(o[0] - st[0]) <= gap_tol
+                        and abs(o[1] - st[1]) <= gap_tol):
+                    o[3] = st[3]
+                    break
+            else:
+                open_.append(st)
+        for sa, sb, z0, z1, fl in open_:
+            out.append((sa * ux + pd * nx, sa * uy + pd * ny,
+                        sb * ux + pd * nx, sb * uy + pd * ny, z0, z1, fl))
+    return out
+
+
+def _add_shading(idf, shadows, ox, oy, floor_height, ground_floor_height, eps=0.05,
+                 merge=None):
     """Add neighbour-obstruction shading surfaces from ``br__shadows`` — the
     SAME per-floor shadow boundary the 3-D plot draws. Each boundary segment
     (excluding the analysis buffer-circle, detected via the radial gap, exactly
     as the plot does) becomes a vertical ``Shading:Building:Detailed`` panel
-    spanning its floor, in the model's local origin (``ox, oy``)."""
+    spanning its floor, in the model's local origin (``ox, oy``).
+
+    With ``merge`` (default ``shading.neighbours.merge_coplanar``) coplanar
+    panels are joined first (``_merge_coplanar_panels``): fewer surfaces for
+    EnergyPlus's shadow calculation, the same obstruction."""
     if not isinstance(shadows, dict) or not shadows:
         return 0
     radii = []
@@ -3512,7 +3595,7 @@ def _add_shading(idf, shadows, ox, oy, floor_height, ground_floor_height, eps=0.
     if best_at is not None and best_gap >= 3.0:
         cut = best_at + 1e-6
 
-    n = 0
+    panels = []
     for floor, poly in sorted(shadows.items()):
         if poly is None or getattr(poly, "is_empty", True):
             continue
@@ -3533,11 +3616,21 @@ def _add_shading(idf, shadows, ox, oy, floor_height, ground_floor_height, eps=0.
                     continue  # buffer-circle artefact (not a real obstruction)
                 if math.hypot(x1 - x0, y1 - y0) < eps:
                     continue
-                o = idf.newidfobject("SHADING:BUILDING:DETAILED",
-                                     Name=f"Shade_F{fl}_{n}")
-                o.setcoords([(x0 - ox, y0 - oy, z0), (x1 - ox, y1 - oy, z0),
-                             (x1 - ox, y1 - oy, z1), (x0 - ox, y0 - oy, z1)])
-                n += 1
+                panels.append((x0 - ox, y0 - oy, x1 - ox, y1 - oy, z0, z1, fl))
+    nb = globals().get("_SHADE_NEIGHBOURS", {}) or {}
+    if merge is None:
+        merge = bool(nb.get("merge_coplanar", True))
+    if merge and panels:
+        panels = _merge_coplanar_panels(
+            panels,
+            angle_tol_deg=float(nb.get("merge_angle_tol_deg", 1.0)),
+            offset_tol=float(nb.get("merge_offset_tol", 0.1)))
+    n = 0
+    for x0, y0, x1, y1, z0, z1, fl in panels:
+        o = idf.newidfobject("SHADING:BUILDING:DETAILED",
+                             Name=f"Shade_F{fl}_{n}")
+        o.setcoords([(x0, y0, z0), (x1, y1, z0), (x1, y1, z1), (x0, y0, z1)])
+        n += 1
     return n
 
 

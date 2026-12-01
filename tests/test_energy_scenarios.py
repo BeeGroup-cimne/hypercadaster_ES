@@ -1537,6 +1537,37 @@ def test_neighbour_prefix_matches_the_generator():
     assert 'Name=f"Shade_F{fl}_{n}"' in src
 
 
+def test_coplanar_shading_panels_are_joined():
+    gf, fh = 4.0, 3.0
+    z = [energy._floor_z(f, gf, fh) for f in range(3)]
+    panels = []
+    for f, (z0, z1) in enumerate(z):
+        # one neighbour façade along y = 20, cut into two touching segments on
+        # every storey, the second nudged 2 cm off the line
+        panels += [(0.0, 20.0, 6.0, 20.0, z0, z1, f),
+                   (6.0, 20.02, 10.0, 20.02, z0, z1, f)]
+    # a perpendicular façade on floor 0 only, and a parallel one 5 m behind
+    panels += [(10.0, 20.0, 10.0, 30.0, *z[0], 0),
+               (0.0, 25.0, 10.0, 25.0, *z[1], 1)]
+    out = energy._merge_coplanar_panels(panels)
+    assert len(out) == 3
+    front = [p for p in out if abs(p[1] - 20.0) < 0.1 and abs(p[3] - 20.0) < 0.1]
+    assert len(front) == 1
+    x0, _, x1, _, z0, z1, fl = front[0]
+    assert sorted((x0, x1)) == pytest.approx([0.0, 10.0], abs=1e-6)
+    assert (z0, z1, fl) == (pytest.approx(0.0), pytest.approx(z[2][1]), 0)
+    area = lambda ps: sum(np.hypot(p[2] - p[0], p[3] - p[1]) * (p[5] - p[4]) for p in ps)
+    assert area(out) == pytest.approx(area(panels), rel=1e-3)
+
+
+def test_staggered_storeys_are_not_stacked():
+    # floor 1 covers only half of floor 0's stretch: two panels, not one tall one
+    # that would shade where nothing stands
+    out = energy._merge_coplanar_panels([(0, 0, 10, 0, 0.0, 4.0, 0),
+                                         (0, 0, 5, 0, 4.0, 7.0, 1)])
+    assert len(out) == 2
+
+
 # --------------------------------------------------------------------------- #
 # Wall winding: every wall must face OUT of its own room
 # --------------------------------------------------------------------------- #

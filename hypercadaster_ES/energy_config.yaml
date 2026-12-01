@@ -77,6 +77,12 @@ shading:
                                # hemisphere), or hidden behind a nearer panel
     max_panels: 200            # hard cap on what survives the filter (E+ runtime
                                # grows with panel count); null or -1 = keep them all
+    merge_coplanar: true       # join panels in one plane before the filter: a
+                               # neighbour's façade becomes one rectangle instead of
+                               # one panel per storey and per boundary segment
+                               # (1706206CG0110F: 2510 -> 613 panels, same area)
+    merge_angle_tol_deg: 1.0   # segments within this angle ...
+    merge_offset_tol: 0.1      # ... and this distance (m) share a plane
     sun_exclude_halfwidth: 67.5  # upper bound (deg either side of due north) on the
                                  # sun-free sector; the site latitude narrows it to
                                  # the solstice-sunrise azimuth (57.9° at 41.6° N)
