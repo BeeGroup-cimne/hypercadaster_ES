@@ -3,7 +3,7 @@ from setuptools import find_packages, setup
 
 HERE = pathlib.Path(__file__).parent
 
-VERSION = "1.4.5"
+VERSION = "1.4.6"
 PACKAGE_NAME = "hypercadaster_es"
 AUTHOR = "Jose Manuel Broto Vispe"
 AUTHOR_EMAIL = "jmbrotovispe@gmail.com"
@@ -70,7 +70,7 @@ INSTALL_REQUIRES = [
     "idna>=3.15",
     "certifi>=2026.10.18",
     "beautifulsoup4>=4.12",
-    "soupsieve>=2.9",
+    "soupsieve>=4.0",
     "xmltodict>=0.13",
 
     # --- Plotting & visuals ---

@@ -725,6 +725,29 @@ def test_pivot_cut_gives_the_exact_share_through_a_core_wall_point():
         assert energy._hub_contact(a, hub) > 0.1 and energy._hub_contact(b, hub) > 0.1
 
 
+def test_cut_of_nearly_touching_parts_keeps_their_topology():
+    # A floor of 1304305CG0110E (Lleida): two valid parts 1.6 cm apart. Rotating
+    # them for the cut made them self-intersect and GEOS raised a
+    # TopologyException; the cutting box is rotated instead.
+    from shapely.geometry import MultiPolygon
+    floor = MultiPolygon([
+        Polygon([(301252.61295, 4610278.06955), (301259.0949500003, 4610287.302199999),
+                 (301259.77867515455, 4610287.134295251),
+                 (301266.71146101016, 4610275.126357911),
+                 (301263.5934138045, 4610270.929718921)]),
+        Polygon([(301263.6068864623, 4610270.92095859), (301261.97523470805, 4610268.657938372),
+                 (301268.4046696306, 4610263.880953351), (301271.10537227266, 4610267.515880359),
+                 (301276.1061343376, 4610258.854306387), (301269.8149500007, 4610250.3869),
+                 (301265.45094999997, 4610253.4245), (301264.23425000045, 4610251.73215),
+                 (301254.661037914, 4610258.513509469)]),
+    ])
+    assert floor.is_valid
+    a, b = energy._cut_at_angle(floor, 0.5297619047619048, 53.49067348036761)
+    assert a.area / floor.area == pytest.approx(0.5298, abs=0.001)
+    assert a.area + b.area == pytest.approx(floor.area)
+    assert a.intersection(b).area < 1e-6
+
+
 def test_envelope_walls_follow_the_zones():
     # The 3-D plot's walls are the zones' envelope: a synthesized basement gets
     # terrain-contact walls, a segment through the middle of a storey (an

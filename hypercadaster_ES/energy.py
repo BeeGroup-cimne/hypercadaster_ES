@@ -634,26 +634,33 @@ def _cut_at_angle(poly, frac, angle):
     """Split ``poly`` by ONE straight line into ``(a, b)`` where ``a`` carries
     ~``frac`` of the area. The cut is perpendicular to ``angle`` (deg); ``a`` is the
     low side along the ``angle`` direction. ``a`` and ``b`` are complementary
-    (their union is ``poly``) so no area is lost."""
+    (their union is ``poly``) so no area is lost.
+
+    The cutting box is rotated onto ``poly``, never ``poly`` onto the box:
+    rotating a valid polygon whose parts nearly touch can make it self-intersect
+    (GEOS then raises a TopologyException), and the pieces would come back with
+    rotation round-off instead of the original vertices."""
     from shapely.affinity import rotate as _rot
     from shapely.geometry import box as _box
     origin = (poly.centroid.x, poly.centroid.y)
-    rp = _rot(poly, -angle, origin=origin)
-    minx, miny, maxx, maxy = rp.bounds
+    minx, miny, maxx, maxy = _rot(poly, -angle, origin=origin).bounds
     if maxx - minx <= 1e-9:
         return None, None
-    target = rp.area * frac
+    pad = 1.0 + 0.01 * max(maxx - minx, maxy - miny)
+
+    def _low(c):                                 # half of the plane below the cut
+        return _rot(_box(minx - pad, miny - pad, c, maxy + pad), angle, origin=origin)
+
+    target = poly.area * frac
     lo, hi = minx, maxx
     for _ in range(32):
         c = (lo + hi) / 2.0
-        if rp.intersection(_box(minx, miny, c, maxy)).area < target:
+        if poly.intersection(_low(c)).area < target:
             lo = c
         else:
             hi = c
-    c = (lo + hi) / 2.0
-    a = _mp_clean(_rot(rp.intersection(_box(minx, miny, c, maxy)), angle, origin=origin))
-    b = _mp_clean(_rot(rp.intersection(_box(c, miny, maxx, maxy)), angle, origin=origin))
-    return a, b
+    low = _low((lo + hi) / 2.0)
+    return _mp_clean(poly.intersection(low)), _mp_clean(poly.difference(low))
 
 
 def _hub_contact(piece, hub, tol=0.05):

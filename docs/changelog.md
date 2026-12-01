@@ -4,6 +4,25 @@ All notable changes to hypercadaster_ES will be documented in this file. The for
 
 ## [Unreleased]
 
+## [1.4.6] - 2026-12-01
+
+### 🐛 Floor cuts no longer fail on nearly touching parts
+
+`_cut_at_angle` rotated the floor polygon to cut it with an axis-aligned box.
+For a floor made of valid parts only centimetres apart, the rotation made them
+self-intersect and GEOS raised `TopologyException: Ring edge missing`, so the
+thermal-zone partition failed (1304305CG0110E in Lleida). The cutting box is
+now rotated onto the floor instead. The floor is never transformed, and the
+pieces keep its original vertices.
+
+### 🔒 soupsieve ≥ 4.0
+
+`soupsieve` (pulled in by `beautifulsoup4`) now requires ≥ 4.0, and
+`requirements.txt` pins 4.1.4. This closes four advisories against ≤ 2.10:
+denial of service through the CSS selector parser and matcher (two high, two
+moderate). hypercadaster_ES only uses `find_all`, which does not go through
+soupsieve.
+
 ## [1.4.5] - 2026-12-01
 
 ### ⚙️ Neighbour-shading cap raised to 400 panels
