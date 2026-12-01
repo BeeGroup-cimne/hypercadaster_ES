@@ -140,10 +140,10 @@ storey in the legend to hide it.
 hc.utils.plot_building_3d_geometry(gdf, br, output_path="3d_building_geometry.html", wd=wd)
 ```
 
-[![3-D view of 1706206CG0110F in Envelope mode: walls coloured by type (main façade, party wall, adiabatic, patios), roofs in red and the terrain-contact basement in brown, among translucent neighbour shades](figures/3d_building_geometry.png)](https://raw.githack.com/BeeGroup-cimne/hypercadaster_ES/main/docs/figures/3d_building_geometry.html)
+[![3-D view of 1706206CG0110F in Envelope mode: walls coloured by type (main façade, party wall, adiabatic, patios), roofs in red and the terrain-contact basement in brown, among translucent neighbour shades](figures/3d_building_geometry.png)](https://raw.githack.com/BeeGroup-cimne/hypercadaster_ES/main/docs/figures/3d_building_geometry.html?v=1.4.4)
 
 *Click the image for the
-[interactive view](https://raw.githack.com/BeeGroup-cimne/hypercadaster_ES/main/docs/figures/3d_building_geometry.html)
+[interactive view](https://raw.githack.com/BeeGroup-cimne/hypercadaster_ES/main/docs/figures/3d_building_geometry.html?v=1.4.4)
 ([source file](figures/3d_building_geometry.html)).*
 
 The building as the inference sees it, in three.js: the terrain coloured by height
@@ -178,10 +178,10 @@ hc.energy.plot_idf_geometry(idf, output_path="3d_energyplus_geometry.html",
                             shading_opacity=0.6, opacity=0.8)
 ```
 
-[![EnergyPlus geometry of 1706206CG0110F: eleven storeys over a basement, shopfronts and street doors on the ground floor, balconies and awnings on the dwellings, and the neighbouring buildings as shading panels](figures/3d_energyplus_geometry.png)](https://raw.githack.com/BeeGroup-cimne/hypercadaster_ES/main/docs/figures/3d_energyplus_geometry.html)
+[![EnergyPlus geometry of 1706206CG0110F: eleven storeys over a basement, shopfronts and street doors on the ground floor, balconies and awnings on the dwellings, and the neighbouring buildings as shading panels](figures/3d_energyplus_geometry.png)](https://raw.githack.com/BeeGroup-cimne/hypercadaster_ES/main/docs/figures/3d_energyplus_geometry.html?v=1.4.4)
 
 *Click the image for the
-[interactive viewer](https://raw.githack.com/BeeGroup-cimne/hypercadaster_ES/main/docs/figures/3d_energyplus_geometry.html)
+[interactive viewer](https://raw.githack.com/BeeGroup-cimne/hypercadaster_ES/main/docs/figures/3d_energyplus_geometry.html?v=1.4.4)
 ([source file](figures/3d_energyplus_geometry.html)).*
 
 What EnergyPlus simulates, drawn from the **IDF object** (pass the object, not a

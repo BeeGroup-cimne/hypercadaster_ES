@@ -34,13 +34,13 @@ scenario is an archetype assignment and nothing else.
 
 ## 1. Geometry
 
-[![EnergyPlus geometry of the Lleida building 1706206CG0110F: eleven storeys over a basement, two shops with shopfronts and street doors on the ground floor, balconies and awnings on the dwellings, and the neighbouring buildings as shading panels](figures/3d_energyplus_geometry.png)](https://raw.githack.com/BeeGroup-cimne/hypercadaster_ES/main/docs/figures/3d_energyplus_geometry.html)
+[![EnergyPlus geometry of the Lleida building 1706206CG0110F: eleven storeys over a basement, two shops with shopfronts and street doors on the ground floor, balconies and awnings on the dwellings, and the neighbouring buildings as shading panels](figures/3d_energyplus_geometry.png)](https://raw.githack.com/BeeGroup-cimne/hypercadaster_ES/main/docs/figures/3d_energyplus_geometry.html?v=1.4.4)
 
 *Lleida, 1706206CG0110F, as it is simulated: a basement garage, two shops on the
 ground floor with shopfronts and street doors, nine storeys of dwellings around a
 communal core, an unregistered top storey, balconies, awnings and the 613
 neighbour panels around it (`filter_shading=False`). Click the image for the
-[interactive viewer](https://raw.githack.com/BeeGroup-cimne/hypercadaster_ES/main/docs/figures/3d_energyplus_geometry.html)
+[interactive viewer](https://raw.githack.com/BeeGroup-cimne/hypercadaster_ES/main/docs/figures/3d_energyplus_geometry.html?v=1.4.4)
 — rotate, zoom, and toggle each surface category in the legend
 ([source file](figures/3d_energyplus_geometry.html)).*
 
