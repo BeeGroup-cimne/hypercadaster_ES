@@ -76,6 +76,28 @@ def test_write_gdf_upsert_creates_then_preserves_untouched_columns(tmp_path):
     assert pd.isna(out.loc["C", "inferred"])
 
 
+def test_write_gdf_upsert_into_legacy_blob_column(tmp_path):
+    # Pre-1.4.2 DBs stored a nullable bool column (br__detached) as pickled
+    # BLOB; a frame now carrying it as BOOLEAN must still upsert (DuckDB has no
+    # BOOLEAN -> BLOB cast) and read back as bools.
+    con = _db.open_db(str(tmp_path))
+    keys = ("cadaster_code", "building_reference")
+    try:
+        _db.write_gdf(con, "buildings",
+                      _gdf(["A", "B"], extra={"br__detached": [
+                          _db._to_pickle_bytes(True), _db._to_pickle_bytes(False)]}),
+                      if_exists="replace")
+        _db.write_gdf(con, "buildings",
+                      _gdf(["B", "C"], extra={"br__detached": [True, None]}),
+                      if_exists="upsert", key_cols=keys)
+        out = _db.read_gdf(con, "buildings").set_index("building_reference")
+    finally:
+        con.close()
+
+    assert out.loc[["A", "B"], "br__detached"].tolist() == [True, True]
+    assert pd.isna(out.loc["C", "br__detached"])
+
+
 def test_write_gdf_upsert_inside_transaction(tmp_path):
     con = _db.open_db(str(tmp_path))
     keys = ("cadaster_code", "building_reference")

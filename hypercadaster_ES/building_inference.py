@@ -135,6 +135,22 @@ def _floor_index_at_elevation(ground_elev, elev, ground_floor_height, floor_heig
     return 1 + int((rel - ground_floor_height) // floor_height)
 
 
+def _neighbour_footprint_behind(per_floor_fp, ground_elev, elev,
+                                ground_floor_height, floor_height):
+    """Footprint of the neighbour storey behind a wall at absolute elevation
+    ``elev``, from the neighbour's ``{floor: footprint}`` and ground elevation;
+    None when the neighbour does not reach that height. Below the neighbour's
+    ground (a sloping street: it stands higher than us) the wall is backed by
+    its lowest storey and the ground under it, not by open air."""
+    if not per_floor_fp:
+        return None
+    fn = _floor_index_at_elevation(ground_elev, elev, ground_floor_height,
+                                   floor_height)
+    if fn < 0 and fn not in per_floor_fp:
+        fn = min(per_floor_fp)
+    return per_floor_fp.get(fn)
+
+
 def _buffer_polygon_to_area(poly, target_area):
     """Buffer `poly` in or out until its area ≈ `target_area` (binary search on
     the buffer distance; area grows monotonically with the distance). Used to
@@ -301,13 +317,23 @@ def _force_reset_code(results_dir, code, _db_mod):
                             pass
             except Exception:
                 pass
+            # Delete only this code's rows: DROPping the tables wiped every
+            # other municipality's results while their zone_status stayed
+            # 'ok', so their next run skipped inference and returned nothing.
+            # Schema growth is handled by ingest_shard_table's ADD COLUMN.
             for tbl in ("sbr_results", "br_results",
-                        "aux_building_parts", "aux_footprints",
-                        "_br_merged"):
+                        "aux_building_parts", "aux_footprints"):
                 try:
-                    con.execute(f'DROP TABLE IF EXISTS "main"."{tbl}"')
+                    con.execute(
+                        f'DELETE FROM "main"."{tbl}" WHERE cadaster_code = ?',
+                        [code],
+                    )
                 except Exception:
-                    pass
+                    pass  # table may not exist yet
+            try:
+                con.execute('DROP TABLE IF EXISTS "main"."_br_merged"')
+            except Exception:
+                pass
             try:
                 con.execute(
                     "DELETE FROM zone_status WHERE cadaster_code = ?", [code]
@@ -359,6 +385,99 @@ def _effective_ground_floor_height(n_floors_above_ground, ground_floor_height,
     if n >= GROUND_FLOOR_MIN_FLOORS or utils.is_tall_ground_floor_use(building_use):
         return ground_floor_height
     return floor_height
+
+
+def _building_floors_above_ground(parts):
+    """Floors above ground of a building given its building-part rows: the TALLEST
+    part's count. The first row may be a one-storey annex, and reading it would
+    drop the building's 5 m ground floor to 3 m — burying its ground-floor
+    façades in the terrain-contact test. 0 when unknown."""
+    if 'n_floors_above_ground' not in parts.columns or len(parts) == 0:
+        return 0
+    n = pd.to_numeric(parts['n_floors_above_ground'], errors='coerce').max()
+    return 0 if pd.isna(n) else n
+
+
+def _facade_ground_elevation(parts, dem_sampler, geometry_column="building_part_geometry",
+                             step=1.0, shared_tol=0.5, close=0.25, chunk=1_000_000):
+    """Ground elevation of each building as the LOWEST terrain along its façades.
+
+    The street-level storey is floor 0, and on a slope the street that floor opens
+    onto is the low side; the walls standing in higher ground are the buried ones.
+    The DEM sampled at a part's centroid says neither — and on a coarse DEM it
+    differs between the parts of one building by metres, so the building's floor
+    heights depended on which part came first.
+
+    A building here is a connected group of one reference's parts (parts closer
+    than ``2·close`` join). Its exterior ring is sampled every ``step`` metres with
+    the same bilinear ``dem_sampler`` as the terrain-contact test, leaving out the
+    stretches within ``shared_tol`` of another building (party walls are not
+    façades); a building with no free stretch uses its whole ring. Returns a
+    Series aligned with ``parts`` holding the elevation of the part's building —
+    the existing ``elevation`` where the DEM gives nothing.
+    """
+    import shapely
+    if "elevation" in parts.columns:
+        out = pd.to_numeric(parts["elevation"], errors="coerce").astype(float)
+    else:
+        out = pd.Series(np.nan, index=parts.index, dtype=float)
+    if dem_sampler is None or parts.empty:
+        return out
+    geoms = gpd.GeoSeries(parts[geometry_column].values, index=parts.index)
+    ok = geoms.notna() & ~geoms.is_empty
+    if not ok.any():
+        return out
+
+    # Buildings: dissolve each reference's (slightly grown) parts, split into
+    # connected pieces, shrink back.
+    grown = gpd.GeoDataFrame({"building_reference": parts.loc[ok, "building_reference"].values},
+                             geometry=shapely.buffer(geoms[ok].values, close))
+    comps = grown.dissolve("building_reference").reset_index()
+    comps = comps.set_geometry(comps.buffer(-close)).explode(index_parts=False)
+    comps = comps[~comps.is_empty & (comps.area > 0.5)].reset_index(drop=True)
+    if comps.empty:
+        return out
+    comp_polys = comps.geometry.values
+    tree = shapely.STRtree(comp_polys)
+
+    # Each part → the building holding its representative point (else the nearest).
+    rep = shapely.point_on_surface(geoms[ok].values)
+    part_comp = np.full(len(rep), -1)
+    pi, ci = tree.query(rep, predicate="within")
+    part_comp[pi] = ci
+    miss = np.flatnonzero(part_comp < 0)
+    if len(miss):
+        _p, _c = tree.query_nearest(rep[miss], return_distance=False)
+        part_comp[miss[_p]] = _c
+
+    # Sample every building's exterior ring.
+    rings = shapely.segmentize(shapely.get_exterior_ring(comp_polys), step)
+    pts, owner = shapely.get_coordinates(rings, return_index=True)
+    if len(pts) == 0:
+        return out
+    pp = shapely.points(pts)
+    qi, qc = tree.query(pp, predicate="dwithin", distance=shared_tol)
+    shared = np.zeros(len(pts), dtype=bool)
+    shared[qi[qc != owner[qi]]] = True
+
+    elev = np.full(len(pts), np.nan)
+    for s in range(0, len(pts), chunk):
+        try:
+            elev[s:s + chunk] = np.asarray(
+                dem_sampler(pts[s:s + chunk, 0], pts[s:s + chunk, 1]), dtype=float)
+        except Exception:
+            pass
+    df = pd.DataFrame({"comp": owner, "elev": elev, "free": ~shared}).dropna(subset=["elev"])
+    if df.empty:
+        return out
+    low_free = df[df["free"]].groupby("comp")["elev"].min()
+    low_all = df.groupby("comp")["elev"].min()
+    comp_elev = low_all.copy()
+    comp_elev.loc[low_free.index] = low_free
+
+    new = pd.Series(comp_elev.reindex(part_comp).values, index=geoms[ok].index)
+    out.loc[new.index] = new.where(new.notna(), out.loc[new.index])
+    return out
 
 
 def _wall_buried_area_fraction(segment, dem_sampler, floor_base_elev, floor_top_elev):
@@ -830,6 +949,17 @@ def process_building_parts(code, building_part_gdf_, buildings_CAT, parcels_gdf,
                     gdf_parcels_global[["building_reference","nearby_parcels"]],
                     on="building_reference", how="left")
                 gdf_global = gdf_global.set_geometry("building_part_geometry")
+                # One ground elevation per building — its lowest façade ground —
+                # in place of each part's centroid sample, so the building, its
+                # neighbours and the footprints all stand on the same level.
+                if DEM_raster_dir is not None:
+                    try:
+                        gdf_global["elevation"] = _facade_ground_elevation(
+                            gdf_global,
+                            utils.make_dem_sampler(DEM_raster_dir, gdf_global.crs))
+                    except Exception as _e:
+                        sys.stderr.write(f"Façade ground elevation skipped ({_e}); "
+                                         f"keeping the centroid DEM samples\n")
                 _aux_write("aux_building_parts", gdf_global)
             else:
                 gdf_global = _aux_read("aux_building_parts", "building_part_geometry")
@@ -892,6 +1022,12 @@ def process_building_parts(code, building_part_gdf_, buildings_CAT, parcels_gdf,
             from hypercadaster_ES import _db as _db_mod_pre
             _pre_con = _db_mod_pre.open_db(results_dir)
             try:
+                n_stale = _db_mod_pre.prune_stale_zone_status(_pre_con, code)
+                if n_stale:
+                    sys.stderr.write(
+                        f"Discarded {n_stale} 'ok' zone marks with no results in "
+                        f"the central DB; those zones will be re-inferred\n"
+                    )
                 already_in_central = _db_mod_pre.completed_zones(_pre_con, code)
             finally:
                 _pre_con.close()
@@ -1730,8 +1866,7 @@ def process_zone(gdf_zone, zone_reference, gdf_footprints_global, parcels_gdf, s
                 # industrial/agricultural buildings (the same rule as the EnergyPlus
                 # model); used for this building's shadow eye levels and wall-typing
                 # floor elevations.
-                _n_ag_bld = (building_gdf_item['n_floors_above_ground']
-                             if 'n_floors_above_ground' in building_gdf_item.columns else 0)
+                _n_ag_bld = _building_floors_above_ground(building_gdf_item)
                 _bld_use = (building_gdf_item['building_use'].iloc[0]
                             if 'building_use' in building_gdf_item.columns
                             and len(building_gdf_item) else None)
@@ -2040,12 +2175,12 @@ def process_zone(gdf_zone, zone_reference, gdf_footprints_global, parcels_gdf, s
                                         for adj_sbr, _per_floor_fp in adj_floor_footprints.items():
                                             # Which neighbour floor (by its own ground
                                             # elevation) spans our floor's mid-height?
+                                            # Below its ground: its lowest floor.
                                             _g_n = adj_ground_elev.get(
                                                 adj_sbr, current_building_elevation)
-                                            _fn = _floor_index_at_elevation(
-                                                _g_n, _floor_mid_elev,
+                                            _nb_fp = _neighbour_footprint_behind(
+                                                _per_floor_fp, _g_n, _floor_mid_elev,
                                                 ground_floor_height, floor_height)
-                                            _nb_fp = _per_floor_fp.get(_fn)
                                             if _nb_fp is None:
                                                 # Neighbour has no floor at this height.
                                                 continue

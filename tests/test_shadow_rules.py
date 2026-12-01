@@ -44,6 +44,19 @@ def test_effective_ground_floor_height_rule():
     assert bi._effective_ground_floor_height(None, 5.0, 3.0) == 3.0
 
 
+def test_building_floor_count_is_its_tallest_part():
+    # Lleida 1706206CG0110F: its first building part is a one-storey annex; the
+    # 11-storey body must still give the building its 5 m ground floor.
+    import pandas as pd
+    parts = pd.DataFrame({"n_floors_above_ground": [1, 11, 10, 10, 1, 1]})
+    n = bi._building_floors_above_ground(parts)
+    assert n == 11
+    assert bi._effective_ground_floor_height(n, 5.0, 3.0) == 5.0
+    assert bi._building_floors_above_ground(pd.DataFrame({"x": [1]})) == 0
+    assert bi._building_floors_above_ground(
+        pd.DataFrame({"n_floors_above_ground": [None]})) == 0
+
+
 def test_industrial_agricultural_force_tall_ground_floor():
     # Industrial and agricultural buildings always get the taller ground floor,
     # even single-storey (machinery / vehicle clearance).
@@ -103,3 +116,40 @@ def test_terrain_coverage_threshold_is_tunable():
     assert utils.compute_floor_shadow_region(
         bld, [], dem, eye_level=2.5, max_distance=100.0,
         terrain_coverage_threshold=0.4).area > 1000.0
+
+
+def test_building_elevation_is_its_lowest_facade_ground():
+    # Terrain rises 1 m per metre eastwards. Building A (two parts, x 0–20) has
+    # building B built against its whole west side (x -10–0), so A's lowest
+    # FAÇADE ground is not at x=0 (a party wall) but 1 m further east, and both
+    # of A's parts take that one value. B's lowest façade is its west end.
+    import geopandas as gpd
+    from shapely.geometry import box
+    parts = gpd.GeoDataFrame({
+        "building_reference": ["A", "A", "B"],
+        "elevation": [999.0, 999.0, 999.0],
+        "building_part_geometry": [box(0, 0, 10, 10), box(10, 0, 20, 10),
+                                   box(-10, 0, 0, 10)],
+    }, geometry="building_part_geometry", crs="EPSG:25831")
+    plane = lambda xs, ys: [100.0 + x for x in xs]
+    e = bi._facade_ground_elevation(parts, plane)
+    assert list(e) == pytest.approx([101.0, 101.0, 90.0], abs=0.05)
+    # Without a DEM the stored values stay.
+    assert list(bi._facade_ground_elevation(parts, None)) == [999.0] * 3
+
+
+def test_storey_below_a_higher_neighbours_ground_is_backed_by_it():
+    # Sloping street: the neighbour stands 3.3 m higher than us. Our 5 m ground
+    # floor's mid-height (2.5 m) is below its ground, so the wall is backed by its
+    # lowest storey, not by open air (it used to come out a party wall).
+    from shapely.geometry import box
+    from hypercadaster_ES.building_inference import _neighbour_footprint_behind
+    fp = {0: box(0, 0, 10, 10), 1: box(0, 0, 10, 10)}
+    assert _neighbour_footprint_behind(fp, 181.97, 178.69 + 2.5, 5.0, 3.0) is fp[0]
+    assert _neighbour_footprint_behind(fp, 181.97, 178.69 + 6.5, 5.0, 3.0) is fp[0]
+    assert _neighbour_footprint_behind(fp, 181.97, 181.97 + 6.5, 5.0, 3.0) is fp[1]
+    # Above the neighbour's top there is nothing behind the wall.
+    assert _neighbour_footprint_behind(fp, 181.97, 181.97 + 9.0, 5.0, 3.0) is None
+    # A neighbour with a basement is still matched storey by storey.
+    fpb = {-1: box(0, 0, 10, 10), 0: box(0, 0, 10, 10)}
+    assert _neighbour_footprint_behind(fpb, 181.97, 178.69 + 2.5, 5.0, 3.0) is fpb[-1]

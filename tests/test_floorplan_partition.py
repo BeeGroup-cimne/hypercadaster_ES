@@ -480,9 +480,14 @@ def test_concave_floor_forces_central_communal_and_shares_by_area():
     for z in (a, b, comm):
         assert z.geom_type == "Polygon"
 
-    # The remaining ring is shared in proportion to area (120 : 100) — the
-    # connected bisection keeps the proportion exact.
-    assert a.area / b.area == pytest.approx(120.0 / 100.0, rel=0.06)
+    # Both dwellings reach the core (their only entrance). On this C the bottom arm
+    # alone exceeds either exact share, so no straight cut is exact AND on the
+    # core: the cut may move each piece by ≤ 5 % of its own area, so the ring is
+    # shared ~in proportion (120 : 100 within ~10 %).
+    door = energy._UNIT_DOOR_SIZE[0] + 0.3
+    assert energy._hub_doors(a, comm, door) >= 1
+    assert energy._hub_doors(b, comm, door) >= 1
+    assert a.area / b.area == pytest.approx(120.0 / 100.0, rel=0.11)
 
 
 def test_communal_core_kept_off_main_facade():
@@ -607,3 +612,194 @@ def test_synthesize_space_geometry_end_to_end():
     comm = next(z for z in zones if z.get("kind") == "communal")
     assert 0 in comm["floor_polys"] and 1 in comm["floor_polys"]
     assert comm["floor_polys"][0].distance(Point(12.0, 0.0)) <= energy._CORRIDOR_WIDTH + 1e-6
+
+
+def test_every_dwelling_reaches_the_communal_core():
+    # Four dwellings round an interior core: each must share a straight wall with
+    # the core long enough for its entrance door (its only way in), while the
+    # pieces stay connected and in proportion.
+    floor = _rect(24.0, 14.0)
+    facade = _long_facades(24.0, 14.0)
+    present = [{"use_type": "Residential", "kind": "occupied", "floors": [0],
+                "area": a, "reference": r}
+               for r, a in (("A", 90.0), ("B", 80.0), ("C", 70.0), ("D", 60.0))]
+    targets = {id(s): s["area"] for s in present}
+    assign, comm, _deficit = energy._partition_floor(
+        floor, floor, present, targets, 0.0, facade, None, 30.0, 0.0, None, None,
+        False, energy._MIN_FACADE_FRONTAGE, energy._CORRIDOR_WIDTH)
+    assert comm is not None
+    door = energy._UNIT_DOOR_SIZE[0] + 0.3
+    ring = floor.area - comm.area
+    for s in present:
+        p = assign[id(s)]
+        assert p.geom_type == "Polygon"
+        assert energy._hub_doors(p, comm, door) >= 1, s["reference"]
+        assert p.area == pytest.approx(ring * s["area"] / 300.0, rel=0.06)
+
+
+def test_missing_basement_takes_the_storey_above():
+    # CAT puts a garage on floor -1 while the cadastral geometry has no basement.
+    fp = {0: _rect(20.0, 10.0), 1: _rect(16.0, 10.0)}
+    spaces = [{"floors": [-1]}, {"floors": [0]}]
+    out = energy._with_missing_basements(fp, spaces, {-1: 20.0, 1: 30.0})
+    assert sorted(out) == [-1, 0, 1]
+    assert out[-1].equals(fp[0])
+    # Nothing below ground in CAT → nothing invented.
+    assert energy._with_missing_basements(fp, [{"floors": [0]}], {-1: 20.0}) == fp
+
+
+def test_core_runs_from_the_basement_to_an_unregistered_top_storey():
+    # Garage basement (CAT only), shops on the ground floor with no communal area
+    # of their own, flats above round a core, and a set-back top storey the CAT
+    # file gives to no one.
+    fp, top = _rect(24.0, 14.0), _rect(10.0, 14.0)
+    tz = [
+        {"zone_id": "P", "kind": "non_occupied", "use_type": "Warehouse - Parking",
+         "reference": "P", "floors": [-1], "area_without_communals": 300.0},
+        {"zone_id": "S1", "kind": "occupied", "use_type": "Commercial",
+         "reference": "S1", "floors": [0], "area_without_communals": 170.0},
+        {"zone_id": "S2", "kind": "occupied", "use_type": "Commercial",
+         "reference": "S2", "floors": [0], "area_without_communals": 150.0},
+        {"zone_id": "A", "kind": "occupied", "use_type": "Residential",
+         "reference": "A", "floors": [1], "area_without_communals": 150.0},
+        {"zone_id": "B", "kind": "occupied", "use_type": "Residential",
+         "reference": "B", "floors": [1], "area_without_communals": 140.0},
+        {"zone_id": "communal_core", "kind": "communal", "use_type": "Communal",
+         "floors": [-1, 1]},
+    ]
+    row = {
+        "building_reference": "T", "cadaster_code": "00000",
+        "br__building_footprint_by_floor": [["s", 0, fp], ["s", 1, fp], ["s", 2, top]],
+        "br__thermal_zones": tz,
+        "br__wall_segments": [
+            {"geometry": LineString([(0, 0), (24, 0)]), "type": "main_facade", "floor": f}
+            for f in (0, 1)],
+        "br__communal_area_by_floor": {"Parking": {-1: 20.0}, "Residential": {1: 30.0}},
+        "postal_addresses_location": [Point(12.0, 0.0)],
+    }
+    zones = energy.synthesize_space_geometry(row, cat_shrink=False)
+    comm = next(z for z in zones if z["kind"] == "communal")["floor_polys"]
+    assert sorted(comm) == [-1, 0, 1, 2]
+    # The parking is modelled on the synthesized basement, beside the shaft.
+    park = next(z for z in zones if z.get("reference") == "P")["floor_polys"]
+    assert park[-1].area + comm[-1].area == pytest.approx(fp.area, rel=0.02)
+    # One shaft: the basement and ground-floor core sit under the floor-1 core …
+    assert comm[-1].intersection(comm[1]).area == pytest.approx(comm[1].area, rel=0.05)
+    assert comm[0].intersection(comm[1]).area == pytest.approx(comm[1].area, rel=0.05)
+    # … and on the ground floor it is the lobby, reaching the street door.
+    assert comm[0].geom_type == "Polygon"
+    assert comm[0].distance(Point(12.0, 0.0)) <= energy._CORRIDOR_WIDTH
+    # The unregistered top storey is common elements, whole.
+    assert comm[2].area == pytest.approx(top.area, rel=0.02)
+
+
+def test_shops_are_cut_side_by_side_along_their_own_street():
+    # The street is the SHORT west side. A cut normal to the preferred angle (0°)
+    # splits the floor front/back, leaving the back shop with no street at all;
+    # given the façade, both shops keep a share of it.
+    floor = _rect(30.0, 12.0)
+    street = LineString([(0, 0), (0, 12)])
+    shops = [{"reference": r} for r in ("A", "B")]
+    blind = energy._bisect_connected(floor, shops, [1.0, 1.0], 0.0)
+    assert min(energy._facade_frontage(p, street) for p in blind.values()) == 0.0
+    regs = energy._bisect_connected(floor, shops, [1.0, 1.0], 0.0,
+                                    facade_lines=street,
+                                    min_frontage=energy._MIN_FACADE_FRONTAGE)
+    for p in regs.values():
+        assert p.geom_type == "Polygon"
+        assert energy._facade_frontage(p, street) >= energy._MIN_FACADE_FRONTAGE
+        assert p.area == pytest.approx(180.0, rel=0.01)
+
+
+def test_pivot_cut_gives_the_exact_share_through_a_core_wall_point():
+    # A 20×10 floor whose only core wall is a 2 m stretch of its bottom edge: a
+    # cut through that stretch's midpoint at the exact 64/36 share exists, and
+    # both halves keep a piece of the stretch.
+    floor = _rect(20.0, 10.0)
+    hub = Polygon([(14, -2), (16, -2), (16, 0), (14, 0)])
+    cuts = energy._pivot_cuts(floor, 0.64, Point(15.0, 0.0))
+    assert cuts
+    for a, b in cuts:
+        assert a.area / floor.area == pytest.approx(0.64, abs=0.002)
+        assert a.area + b.area == pytest.approx(floor.area)
+        assert energy._hub_contact(a, hub) > 0.1 and energy._hub_contact(b, hub) > 0.1
+
+
+def test_envelope_walls_follow_the_zones():
+    # The 3-D plot's walls are the zones' envelope: a synthesized basement gets
+    # terrain-contact walls, a segment through the middle of a storey (an
+    # interior wall) is dropped, and a stretch of outline without a segment takes
+    # the type of the nearest storey's segment there.
+    box = _rect(20.0, 10.0)
+    halves = [Polygon([(0, 0), (10, 0), (10, 10), (0, 10)]),
+              Polygon([(10, 0), (20, 0), (20, 10), (10, 10)])]
+    zones = [{"kind": "non_occupied", "floor_polys": {-1: box}},
+             {"kind": "occupied", "floor_polys": {0: halves[0], 1: box}},
+             {"kind": "occupied", "floor_polys": {0: halves[1]}}]
+    seg = lambda a, b, t, f: {"geometry": LineString([a, b]), "type": t, "floor": f}
+    row = {"br__wall_segments": [
+        seg((0, 0), (20, 0), "main_facade", 0), seg((20, 0), (20, 10), "party_wall", 0),
+        seg((20, 10), (0, 10), "party_wall", 0), seg((0, 10), (0, 0), "party_wall", 0),
+        seg((10, 0), (10, 10), "main_facade", 0),          # runs inside the storey
+        seg((0, 0), (20, 0), "main_facade", 1)]}
+    walls = energy.envelope_wall_segments(row, zones=zones)
+
+    def length(fl, t=None):
+        return sum(w["geometry"].length for w in walls
+                   if w["floor"] == fl and (t is None or w["type"] == t))
+
+    assert length(-1) == pytest.approx(60.0) == length(-1, "terrain_contact")
+    assert length(0) == pytest.approx(60.0, abs=0.5)         # outline only
+    assert length(1) == pytest.approx(60.0, abs=0.5)
+    assert length(1, "party_wall") == pytest.approx(40.0, abs=0.5)
+
+
+def test_wall_is_split_where_the_zone_behind_it_changes():
+    from hypercadaster_ES import utils
+    zones = [("A", Polygon([(0, 0), (8, 0), (8, 10), (0, 10)])),
+             ("B", Polygon([(8, 0), (20, 0), (20, 10), (8, 10)]))]
+    parts = utils._split_wall_by_zones(LineString([(0, 0), (20, 0)]), zones)
+    assert [(k, round(a[0], 3), round(b[0], 3)) for k, a, b in parts] == \
+        [("A", 0.0, 8.0), ("B", 8.0, 20.0)]
+
+
+def test_3d_plot_tags_walls_and_slabs_with_their_zones(tmp_path):
+    import json
+    import re
+    import pandas as pd
+    from hypercadaster_ES import utils
+    fp = _rect(24.0, 14.0)
+    tz = [{"zone_id": "S", "kind": "occupied", "use_type": "Commercial",
+           "reference": "S", "floors": [0], "area_without_communals": 300.0},
+          {"zone_id": "A", "kind": "occupied", "use_type": "Residential",
+           "reference": "A", "floors": [1], "area_without_communals": 150.0},
+          {"zone_id": "B", "kind": "occupied", "use_type": "Residential",
+           "reference": "B", "floors": [1], "area_without_communals": 150.0}]
+    seg = lambda a, b, f: {"geometry": LineString([a, b]), "type": "main_facade", "floor": f}
+    ring = [(0, 0), (24, 0), (24, 14), (0, 14), (0, 0)]
+    row = {"building_reference": "T", "cadaster_code": "00000",
+           "br__building_footprint_by_floor": [["s", 0, fp], ["s", 1, fp]],
+           "br__thermal_zones": tz,
+           "br__wall_segments": [seg(a, b, f) for f in (0, 1)
+                                 for a, b in zip(ring[:-1], ring[1:])],
+           "postal_addresses_location": [Point(12.0, 0.0)]}
+    view = utils.plot_building_3d_geometry(pd.DataFrame([row]), "T",
+                                           output_path=str(tmp_path / "t.html"))
+    data = json.loads(re.search(r'id="hc-data">(.*?)</script>', view.html, re.S)
+                      .group(1).replace("<\\/", "</"))
+    cat = {z["id"]: z["cat"] for z in data["zones"]}
+    walls = [p for p in data["pieces"] if p["type"].startswith("Wall")]
+    assert walls and all(p["zones"] for p in walls)
+    outer = [p for p in walls if p["type"] != "Wall: interior"]
+    # Floor 0: the shop and the lobby of the core that serves the flats above.
+    assert {cat[z] for p in outer if p["floors"] == [0] for z in p["zones"]} \
+        == {"Commercial", "Communal core"}
+    # Interior walls (between two zones of a storey) are drawn, each tagged with
+    # BOTH zones; so are the interior slabs.
+    inner = [p for p in walls if p["type"] == "Wall: interior"]
+    assert inner and all(len(p["zones"]) == 2 for p in inner)
+    slabs = [p for p in data["pieces"] if p["type"] == "Slab: interior"]
+    assert slabs and all(len(p["zones"]) == 2 for p in slabs)
+    roof = [p for p in data["pieces"] if p["type"] == "Slab: roof"]
+    assert roof and all(p["floors"] == [1] for p in roof)
+    assert {c["name"] for c in data["categories"]} >= {"Commercial", "Residential"}

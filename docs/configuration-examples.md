@@ -460,10 +460,10 @@ shading:
                           # horizon everywhere, in the N/NE/NW sector (no direct
                           # sun in the northern hemisphere), or hidden behind a
                           # nearer panel
-    max_panels: 200       # cap on what survives, largest first; null = no cap
+    max_panels: 200       # cap on what survives, largest first; null or -1 = no cap
 ```
 
-Override per call — `build_energy_model(..., filter_shading=False, max_shading=None)`
+Override per call — `build_energy_model(..., filter_shading=False, max_shading=-1)`
 keeps every obstruction. The building's own shading — footprint remainders,
 balconies, awnings, exterior blinds, window reveals — is never filtered **and
 never counted against the cap**: `max_shading` budgets neighbour context only.

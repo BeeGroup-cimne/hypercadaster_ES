@@ -34,14 +34,126 @@ scenario is an archetype assignment and nothing else.
 
 ## 1. Geometry
 
+[![EnergyPlus geometry of the Lleida building 1706206CG0110F: eleven storeys over a basement, two shops with shopfronts and street doors on the ground floor, balconies and awnings on the dwellings, and the neighbouring buildings as shading panels](figures/3d_energyplus_geometry.png)](https://raw.githack.com/BeeGroup-cimne/hypercadaster_ES/main/docs/figures/3d_energyplus_geometry.html)
+
+*Lleida, 1706206CG0110F, as it is simulated: a basement garage, two shops on the
+ground floor with shopfronts and street doors, nine storeys of dwellings around a
+communal core, an unregistered top storey, balconies, awnings and the 2,510
+neighbour panels around it (`filter_shading=False`). Click the image for the
+[interactive viewer](https://raw.githack.com/BeeGroup-cimne/hypercadaster_ES/main/docs/figures/3d_energyplus_geometry.html)
+— rotate, zoom, and toggle each surface category in the legend
+([source file](figures/3d_energyplus_geometry.html)).*
+
+```python
+idf = hc.energy.build_energy_model(gdf, "1706206CG0110F", wd=wd, weather_year=2021,
+                                   filter_shading=False, max_shading=-1)
+hc.energy.plot_idf_geometry(idf, output_path="3d_energyplus_geometry.html",
+                            shading_opacity=0.6, opacity=0.8)
+```
+
+### Footprint, storeys and terrain
+
 | step | what happens |
 |---|---|
-| Footprint | Cadastral parcel geometry, optionally eroded to the CAT built area (`geometry.cat_area_shrink`); the leftover ring becomes self-shading |
-| Storeys | `floors.floor_height`, with a taller ground floor for buildings of ≥ `ground_floor_min_floors` |
-| Thermal zones | One per **dwelling/premise per floor**, from the double-loaded-corridor floorplan partition — façade-fronted dwellings, an interior communal corridor, an entrance corridor on floor 0 |
-| Cell complex | Watertight space snapping with shared-face walls, slabs and roofs (`topology.py`), so adjacent dwellings share one surface rather than two coincident ones |
-| Windows | Equally-spaced panes sized to the WWR (`windows.*`), skipping parking façades, party walls and doors; each gets a reveal shade |
-| Shading | Balconies and awnings by construction period and orientation; neighbour panels filtered to those that can actually shade this building (`shading.neighbours`) |
+| Footprint | The rationalized cadastral footprint of each storey; the zones tile it exactly (nothing is eroded to the CAT built area) |
+| Storeys | `floors.floor_height`, with a `ground_floor_height` storey for buildings of ≥ `ground_floor_min_floors` — counted on the building's **tallest** part, not its first |
+| Elevation | Each building stands on its **lowest façade ground**: the minimum of the bilinear DEM along its exterior ring, leaving out stretches shared with another building. All its parts and its neighbours' view of it use that value |
+| Terrain contact | A wall ≥ 75 % below the DEM is `terrain_contact` (Ground boundary, no windows or doors); every wall wholly below z = 0 is Ground too |
+| Missing storeys | A basement the CAT file uses but the geometry does not report takes the footprint of the storey above. A storey no CAT space is on (set-back top floor, machine rooms) becomes part of the unconditioned communal zone instead of being left out |
+
+### Thermal zones: the floorplan
+
+One zone per **dwelling/premise per floor**, from a double-loaded-corridor
+partition of each storey (`_partition_floor`):
+
+- Dwellings front the façade (≥ 3 m each) around an **interior communal core**;
+  the areas are corrected for appendages so the zones tile the floor exactly.
+- **Every unit touches the core** with room for one door on a straight wall: the
+  bisection only takes cuts that keep both halves on the core, tries every
+  grouping of up to 5 units, rejects sub-0.8 m slivers, and, when no proportional
+  cut works, turns the cut about a point of a core wall (`_pivot_cuts`).
+- Each floor is laid out against **its own main façade**. Spaces that need the
+  street (shops, garages) are cut side by side along it, so each keeps a frontage.
+- **One continuous core**: floors without a core of their own take the shaft of
+  the nearest floor that has one. On the ground floor it becomes the **lobby**,
+  joined to the main entrance by a corridor.
+
+### Surfaces: the cell complex
+
+`topology.py` (MIT, shapely + networkx) builds a watertight cell complex from the
+zones: neighbours are snapped onto each other (2 cm, on a 1 mm grid), each shared
+wall is **one** face with two cells (an interzone pair in the IDF) — also round a
+space standing in a hole of another, such as a core inside a basement garage —
+while a patio void stays open with exterior walls round it. Slabs,
+roofs and exposed floors are cut from the same snapped plan. A roof is whatever
+part of a zone's top no zone above covers — every piece of it, also when the
+storey above is narrower and leaves several separate pieces.
+
+### Doors
+
+| door | where |
+|---|---|
+| Main (`doors.main`) | On the street, into the ground-floor lobby |
+| Unit (`doors.unit`, 0.9 × 2.1 m) | **One per unit**, on its longest straight wall onto the core, as an interzone pair; a duplex gets one, on its lowest floor |
+| Street | A non-residential unit on the ground floor (a shop) gets its door on its street wall, preferring the main façade, instead of onto the core |
+| Parking (`doors.parking`) | One vehicle door per parking zone, on an exterior wall wide enough for it |
+
+### Windows
+
+| rule | what happens |
+|---|---|
+| Panes | Equally-spaced panes sized to the WWR (`windows.*`, per use in `wwr_by_use`), clear of doors and wall ends; none on party walls, terrain contact, parking façades or walls onto the core |
+| Commercial | Glazed on the main façade only (`shading.commercial_main_facade_only`) |
+| **Shopfronts** | A ground-floor shop's main-façade wall is glazed as a shopfront: panes up to 3 m wide across the whole wall, 2.5–3 m tall (the tallest the storey allows) on a 0.3 m sill, 0.15 m mullions (`windows.shopfront`) |
+| Reveals | Every exterior window and door gets a reveal shade around it (`reveal_depth`, the wall thickness); interior doors get none |
+
+### Façade shading
+
+By construction period and orientation (`shading.*`):
+
+- **Balconies** project at least 1.5 m (`balcony.by_period`). Only the windows
+  opening onto the slab become 2 m balcony doors, at most `balcony.max_doors` per
+  balcony; the rest stay ordinary windows.
+- **Awnings** on E–W-facing windows (`awning.orientations`), adopted by column
+  with a probability driven by income and conservation status.
+- **Persianas** (exterior roller blinds) as window shading materials, operated by
+  the occupant model (§4).
+- Windows onto **patios** get neither awnings nor persianas.
+
+### Neighbour shading
+
+Every `br__shadows` segment becomes a `Shade_F{floor}_{n}` panel. With
+`filter_shading=True` (`shading.neighbours.filter`) a panel is kept only if it
+can shade the building, judged from the middle of **every exterior wall** at its
+own height:
+
+- it is above that wall's horizon;
+- it is outside the sun-free northern sector, whose half-width is the
+  solstice-sunrise azimuth at the site latitude (`acos(sin 23.44° / cos φ)`,
+  57.9° at 41.6° N), capped at `sun_exclude_halfwidth`;
+- it is not hidden behind nearer panels (`occlusion`, 1° az × el bins).
+
+`max_shading` / `max_panels` caps what survives (`-1` or `None` = no cap). On the
+building above, 587 of the 2,510 panels can shade it; `filter_shading=False` keeps
+all of them, at an EnergyPlus run-time cost and almost no extra shading.
+
+### Viewing the model
+
+`hc.energy.plot_idf_geometry(idf, output_path=...)` writes the self-contained
+three.js page above from the **IDF object** you simulate, so what you see is what
+runs. The envelope is opaque (`envelope_opacity`); `opacity` applies to the
+interior surfaces and the building's own shading, `shading_opacity` to the
+neighbours. Toggle an envelope category off in the legend to look inside.
+`hc.utils.plot_building_thermal_zones` draws the per-floor 2-D partition
+([all the plots, with figures](visualisation.md)).
+`hc.utils.plot_building_3d_geometry` is the same kind of three.js page for the
+inference side: terrain, neighbour shades, the zones' envelope (walls typed by
+the inference; a synthesized basement shows terrain-contact walls), the interior
+walls between zones, the slabs and the thermal zones. Its **View** switch flips
+between the envelope, the zones or both. Every surface belongs to the zone(s) it
+bounds — an interior wall or slab to both of its sides — so the right-hand pane
+filters them by zone (or zone category) and storey: e.g. one dwelling's walls,
+floor and ceiling, or only the shops' main façade and roof on floor 0.
 
 Only **residential, office and commercial** uses are thermally modelled. A building
 whose spaces are all parking/agricultural/communal has no thermal model at all.
@@ -255,7 +367,8 @@ seeing.
 
 | you want to change | edit |
 |---|---|
-| storey heights, footprint erosion, glazing | `floors`, `geometry`, `windows` |
+| storey heights, glazing, shopfronts | `floors`, `windows` |
+| door sizes | `doors` |
 | envelope U-values by period | `archetype_envelope`, `insulation` |
 | balconies, awnings, persianas, neighbour shading | `shading` |
 | setpoints and HVAC limits | `hvac`, `comfort_zone.setpoints`, `income_setpoints` |

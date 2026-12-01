@@ -4,6 +4,260 @@ All notable changes to hypercadaster_ES will be documented in this file. The for
 
 ## [Unreleased]
 
+## [1.4.3] - 2026-12-01
+
+### 🐛 `buildings` upsert failed on DBs written before 1.4.2
+
+1.4.2 writes nullable boolean columns such as `br__detached` as BOOLEAN, but a
+`buildings` table created by an earlier release stores them as pickled BLOB, and
+DuckDB has no BOOLEAN → BLOB cast (`Conversion Error: Unimplemented type for
+cast (BOOLEAN -> BLOB) when casting from source column br__detached`). When the
+table column is BLOB and the frame's is not castable to it, `write_gdf` now
+pickles the frame column to match; `read_gdf` decodes it either way.
+
+### ✨ `max_shading=-1` keeps every neighbour-shading panel
+
+`build_energy_model(max_shading=-1)` (or `shading.neighbours.max_panels: -1`)
+now means "no cap", like `None`.
+
+### ✨ IDF viewer: the envelope is opaque
+
+`plot_idf_geometry` draws exterior, party, adiabatic and ground walls, roofs and
+exposed/ground floors at the new `envelope_opacity` (default 1.0), so they hide
+the partitions and slabs behind them; `opacity` now applies to the interior
+surfaces and the building's own shading. Toggle an envelope category off in the
+legend to look inside.
+
+### 🐛 3-D plot: no roof over a top storey without thermal zones
+
+`plot_building_3d_geometry` built the slabs from the thermal zones only, so a
+storey with walls but no CAT space (e.g. a setback top floor) was drawn without
+a floor or a roof, and the full roof was put on the storey below. Such a storey
+now takes its gross footprint, clipped to the floor below.
+
+### ✨ Façade shading: bigger balconies, real balcony doors, nothing in patios
+
+- Balconies project at least 1.5 m (`shading.balcony.by_period` depths 1.5 / 1.5
+  / 1.6 / 1.8 m; pre-1980 length fraction 0.35 → 0.5).
+- Only the windows opening onto the balcony slab become 2 m balcony doors — at
+  most `shading.balcony.max_doors` (default 2) per balcony, nearest its centre.
+  The other windows on the wall stay ordinary windows and can take an awning.
+- Windows on patio walls (typed `patios` by the inference, or facing an enclosed
+  patio) get neither awnings nor persianas.
+
+### ✨ Every unit reaches the communal core, through one door
+
+- The apartment layout now keeps EVERY dwelling in contact with the communal
+  core: the bisection that shares the ring only takes cuts that leave each half
+  room for one door per unit on a straight wall onto the core, tries every
+  grouping of up to 5 units, and rejects sub-0.8 m slivers. When no exactly
+  proportional cut does it, the cut may move each piece by ≤ 5 % of its area.
+- `build_energy_model` adds ONE entrance door per unit (`doors.unit`, 0.9 × 2.1 m)
+  on its longest wall onto the core, as an interzone pair; a duplex gets one, on
+  its lowest floor. Interior doors get no reveal shading.
+
+### 🐛 Dwelling↔core walls became exterior walls with windows
+
+Neighbouring zones whose shared edge was nearly but not exactly collinear left a
+hair-thin sliver in the cell complex's planar arrangement, which was discarded,
+so both sides of the shared wall came out as Outdoors walls — with windows. The
+arrangement now snaps neighbours onto each other (2 cm) on a 1 mm grid before
+noding, keeps any remaining sliver, and cuts slabs/roofs from the same snapped
+plan as the walls (fewer zones reported as not fully enclosed).
+
+### ✨ Missing storeys: synthesized basement, unregistered top storey, ground-floor lobby
+
+- **Basement.** When the CAT file puts spaces below ground (typically a garage on
+  floor -1) but the cadastral geometry reports no floors below ground, the
+  storey used to be dropped without a word. It now takes the footprint of the
+  storey above; its walls are Ground (every wall wholly below z = 0 now is).
+- **Storeys no CAT space is on** (a set-back top floor, machine and storage
+  rooms) become part of the communal zone — the building's common elements,
+  unconditioned — instead of being left out of the model.
+- **One continuous core.** Floors without a core of their own take the shaft of
+  the nearest floor that has one: a basement when the CAT file gives it
+  communal area, and always the ground floor, where it is joined to the
+  entrance as the lobby. The main door opens into the lobby.
+- **Street doors.** A non-residential unit on the ground floor (a shop) gets its
+  one door on its street wall, preferring the main façade; dwellings and offices
+  keep their door onto the core. A ground-floor unit with neither gets none.
+- The entrance is placed on the lowest storey at or above ground, not on a
+  basement; the corridor to it no longer leaves the lobby in two pieces when it
+  meets the core at a slant.
+
+### 🐛 Ground-floor façades typed as terrain contact; building elevation = lowest façade ground
+
+The wall typing read the building's floor count from its FIRST building part.
+When that part is a one-storey annex (Lleida 1706206CG0110F: parts of 1, 11, 10,
+10, 1 and 1 storeys) the building lost its 5 m ground floor (≥ 5 floors rule)
+and the terrain test measured the buried fraction over 3 m instead — so street
+façades 2–3 m below the coarse DEM's ground came out ≥ 75 % buried and were typed
+`terrain_contact` (no windows, no doors, Ground boundary). The tallest part's
+count is used now; the shadow eye levels of such buildings move up accordingly.
+The DEM sampler also warns when it falls back from bilinear to nearest-pixel
+sampling, which on a coarse DEM shifts terrain heights by metres.
+
+The building's ground `elevation` was likewise its first part's DEM sample at the
+part's centroid (nearest pixel) — and on a ~30 m DEM a building's parts differed
+by metres (178.98 vs 182.99 m on 1706206CG0110F). Each building (a connected group
+of one reference's parts) now stands on its LOWEST FAÇADE GROUND: the minimum of
+the bilinear DEM along its exterior ring, leaving out stretches within 0.5 m of
+another building. All its parts, its neighbours' view of it and the footprints
+share that value. On Lleida (25900) elevations move by a median −0.5 m (p5 −3.4,
+p95 +0.5), so floor heights, shadow eye levels and the terrain test follow. Needs
+a re-merge with `force_update` (the parts table is cached) to take effect.
+
+### ✨ Shopfronts on ground-floor commercial premises
+
+A shop's main-façade wall at street level is now glazed as a shopfront instead of
+taking the commercial WWR's few square panes: panes up to 3 m wide across the
+whole wall (clear of its door and the wall ends, 0.15 m mullions), 2.5–3 m tall
+— the tallest the storey allows — on a 0.3 m sill (`windows.shopfront`). Upper
+floors and walls off the main façade keep the ordinary rule.
+
+### 🐛 Shading filter dropped panels that do shade the building
+
+The neighbour-shading filter judged "north of the building" from the building's
+centroid with a fixed 67.5° half-sector, and "hidden behind nearer panels" from
+the centroid and four bounding-box corners at mid-height only. A neighbour
+north-east of the middle of a 35 m building can stand south-east of its east
+wall, and at 41.6° N the summer sun rises 57.9° from north. Both tests now look
+from the middle of EVERY exterior wall at its own height, and the north sector
+is the sun-free one for the site latitude (`acos(sin 23.44° / cos φ)`, capped at
+`sun_exclude_halfwidth`). On 1706206CG0110F (Lleida) 587 of its 2,510 neighbour
+panels are kept, up from 524; the rest are hidden behind nearer buildings from
+every wall (≈ 1,080) or where the sun never is (844).
+
+### 🐛 Ground-floor layout and core access after the terrain fix
+
+- Each floor is laid out against its OWN main façade (the ground floor's street
+  front can be a party wall upstairs and vice versa); before, frontage claimed on
+  an upper-floor façade left a shop with no street at all.
+- Spaces that need the street (shops, garages) are cut side by side along it:
+  cuts giving every piece its frontage win over merely connected ones, and the
+  ground-floor corridor to the street door is carved after the split.
+- When no straight cut placed by angle keeps both halves of a split on the core,
+  the cut is turned about a point of a core wall (`_pivot_cuts`), which always
+  finds the exact area share.
+
+### 🧊 `plot_building_3d_geometry` draws with three.js, filtered by thermal zone
+
+The 3-D inference plot moves from plotly to the three.js viewer behind
+`plot_idf_geometry` (a 1.1 MB page instead of 5.7 MB for 1706206CG0110F). It
+returns an `IDFGeometryView` (`.html`, `.show()`, inline in Jupyter) instead of
+a plotly figure; without `output_path` it opens in the browser, as before.
+
+- A **View** switch flips between the envelope (walls and slabs), the thermal
+  zones, or both — no more hiding every wall type and showing every zone
+  category by hand.
+- **Interior walls** are drawn too (`Wall: interior`): the edges two zones of a
+  storey share, from the same planar arrangement the EnergyPlus cell complex
+  uses.
+- Every surface lists the thermal zone(s) it bounds: an exterior wall is split
+  where the zone behind it changes, an interior wall or slab belongs to the two
+  zones on either side. The right-hand pane filters by **zone** — a category
+  row toggles all its zones and unfolds into them — and by **storey**, and a
+  surface shows while any of its zones is selected: e.g. one dwelling's walls,
+  floor and ceiling, or only the shops' main façade and roof on floor 0. The
+  left-hand legend toggles each wall/slab type, the terrain and the neighbour
+  shades.
+- Hovering names the surface type, its zone and storey. Slabs are triangulated
+  with constrained Delaunay (shapely ≥ 2.1), so concave slabs and patios are
+  filled exactly.
+
+### 🐛 Ground-floor wall against an uphill neighbour typed party wall
+
+The adiabatic test looks for the neighbour storey at the mid-height of ours,
+from each building's own ground. On a sloping street a neighbour standing
+higher has no storey there — our ground floor's mid-height is below its ground
+— so the wall fell through to `party_wall` (an exposed, windowless façade)
+while the floors above were adiabatic. Such a wall is now backed by the
+neighbour's lowest storey (`_neighbour_footprint_behind`). On 1706206CG0110F
+(Lleida) the 25 m north wall of the ground floor, against 1706207CG0110F standing
+3.3 m higher, is now adiabatic like the floors above it. Needs a re-merge with
+`force_update`.
+
+### 🐛 Walls inside the building and a missing basement in the 3-D plot
+
+`plot_building_3d_geometry` drew its walls on an outline shrunk to the CAT built
+area, a step the thermal zones no longer take (they tile the gross footprint).
+On 1706206CG0110F the ground-floor street façade was drawn running through the
+shops and the entrance lobby, and 8.8 m of the real façade at the entrance had no
+wall. The plot now draws the zones' envelope (`energy.envelope_wall_segments`):
+the inferred walls minus any stretch inside a storey, plus walls for a storey the
+inference has none for — the synthesized basement shows its terrain-contact
+walls. `shrunk_wall_segments` remains as an alias.
+
+The same retired shrink still added its setback ring to the EnergyPlus model as
+`CatShade_*` shading, which now lay inside the building (a 57 m² panel at the top
+of the ground floor). It is no longer added; `geometry.cat_area_shrink` and
+`buffer_distance` are ignored.
+
+### 🐛 A space inside a hole of another got exterior walls
+
+The cell complex read only the outer ring of each face, so a space standing in a
+hole of another — the communal core inside the basement garage — had its walls
+typed exterior (Ground) on both sides instead of one interior wall. Holes are
+read now, and a real face no space covers (a patio void) is kept as a void with
+exterior walls round it, rather than handed to the nearest space. On
+1706206CG0110F every wall facing another zone is now interior, and EnergyPlus
+reports 2 zones not fully enclosed (was 3).
+
+### 📝 Energy-model docs: geometry section and 3-D figure
+
+`docs/energy-model.md` §1 now covers everything the geometry builder does: storeys
+and terrain, the floorplan, the cell complex, doors, windows and shopfronts, façade
+and neighbour shading, and the viewer. It also shows the simulated model of
+1706206CG0110F (`docs/figures/3d_energyplus_geometry.png`), linked to the
+interactive viewer `docs/figures/3d_energyplus_geometry.html`.
+
+### 🐛 Roof missing over part of a zone
+
+When the part of a zone not covered by the storey above fell apart into several
+pieces, for example a ground-floor shop around a narrower upper block, only the
+largest piece became roof; the rest of the zone was left open to the sky.
+`CellComplex.from_prisms` and `_add_horizontal` now keep every piece of a slab,
+roof or exposed floor. On 1706206CG0110F the two shops had 18 and 41 m² of
+unroofed ceiling, and unenclosed zones in EnergyPlus dropped from 6 to 3.
+
+### 📝 Visualisation docs with every plot
+
+New `docs/visualisation.md` shows each plot the library draws on 1706206CG0110F,
+with the call that makes it and what to read in it:
+
+- the building on the map;
+- the terrain;
+- wall types and thermal zones by storey;
+- the static and interactive shadow analysis;
+- the 3-D building geometry, in envelope and thermal-zone views, with its
+  interactive page `docs/figures/3d_building_geometry.html`;
+- the 3-D EnergyPlus model;
+- the scenario report.
+
+The diagnostic plots are listed without figures. The page is linked from the
+README.
+
+### 🐛 `plot_building_reference` drew "Access blocked" tiles
+
+OpenStreetMap refuses contextily's anonymous random user agent, so the basemap
+came back as a grid of "Access blocked" tiles. The plot now identifies itself as
+hypercadaster_ES.
+
+Other fixes to the plot:
+
+- parcel, footprint, centroids and addresses get distinct colours and a legend;
+- a plain DataFrame takes `crs=`;
+- `output_path=None` no longer raises a `NameError`.
+
+### 🐛 Interactive shadow plot: polar axis was not a compass
+
+`plot_building_shadows_analysis(..., output_path="*.html")` passed the
+orientations as text. Plotly treated them as 72 categories counter-clockwise
+from east, with a label on every one. They are now numeric bearings, with north
+up, clockwise and a label every 45°, as in the static polar page. The terrain
+contour panel's colour scale is flipped to match the static DEM: low ground
+blue, high ground brown.
+
 ## [1.4.2] - 2026-11-25
 
 ### 🐛 Buildings lost their CRS with `building_parts_inference=True`

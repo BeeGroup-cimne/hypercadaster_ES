@@ -421,6 +421,30 @@ def completed_zones(con: duckdb.DuckDBPyConnection, cadaster_code: str) -> set:
     return {r[0] for r in rows}
 
 
+def prune_stale_zone_status(con: duckdb.DuckDBPyConnection, cadaster_code: str) -> int:
+    """Delete ``'ok'`` marks for zones of a municipality that have no
+    ``br_results`` rows, so they are re-inferred and re-ingested instead of
+    skipped. Heals DBs where the result tables were wiped (pre-1.4.3
+    ``force_update`` dropped them for every code) but ``zone_status`` kept its
+    marks. Returns the number of marks removed."""
+    if not _table_exists(con, "zone_status"):
+        return 0
+    if _table_exists(con, "br_results"):
+        stale_sql = (
+            "cadaster_code = ? AND state = 'ok' AND zone_reference NOT IN ("
+            '    SELECT DISTINCT zone_reference FROM "main"."br_results"'
+            "    WHERE cadaster_code = ?)"
+        )
+        params = [cadaster_code, cadaster_code]
+    else:
+        stale_sql = "cadaster_code = ? AND state = 'ok'"
+        params = [cadaster_code]
+    n = fetch_first(con, f"SELECT count(*) FROM zone_status WHERE {stale_sql}", params)[0]
+    if n:
+        con.execute(f"DELETE FROM zone_status WHERE {stale_sql}", params)
+    return int(n)
+
+
 # ---------------------------------------------------------------------------
 # (Geo)DataFrame ↔ DuckDB
 # ---------------------------------------------------------------------------
@@ -517,11 +541,28 @@ def write_gdf(con: duckdb.DuckDBPyConnection, table: str, gdf: gpd.GeoDataFrame,
         A column created from an all-None frame column gets DuckDB's "NULL"
         type, which nothing can be cast into; once a frame carries a real type
         for it, the table column is retyped to that type.
+
+        A table column already stored as pickled BLOB (e.g. ``br__detached``
+        in DBs written before nullable bools were kept BOOLEAN) can't receive
+        BOOLEAN / numeric values — DuckDB has no such cast — so the frame
+        column is pickled to match; `read_gdf` unpickles it either way.
         """
+        nonlocal df
         existing = {r[0]: str(r[1])
                     for r in con.execute(f'DESCRIBE "{table}"').fetchall()}
         tmp_types = {r[0]: str(r[1])
                      for r in con.execute('DESCRIBE _tmp_write_gdf').fetchall()}
+        to_blob = [c for c in df.columns
+                   if c not in geom_set and existing.get(c) == "BLOB"
+                   and tmp_types.get(c) not in ("BLOB", "VARCHAR")
+                   and not _is_null_type(tmp_types.get(c, "NULL"))]
+        if to_blob:
+            df = df.assign(**{
+                c: [None if _is_null(v) else _to_pickle_bytes(v) for v in df[c]]
+                for c in to_blob})
+            con.unregister("_tmp_write_gdf")
+            con.register("_tmp_write_gdf", df)
+            tmp_types.update({c: "BLOB" for c in to_blob})
         for c in df.columns:
             _ty = 'GEOMETRY' if c in geom_set else tmp_types.get(c, 'VARCHAR')
             if c not in existing:

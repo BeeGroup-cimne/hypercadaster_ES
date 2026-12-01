@@ -4,7 +4,7 @@ A comprehensive Python library for downloading, processing, and analyzing Spanis
 
 [![Python Version](https://img.shields.io/badge/python-3.12+-blue.svg)](https://python.org)
 [![License](https://img.shields.io/badge/license-EUPL%20v1.2-blue.svg)](https://joinup.ec.europa.eu/collection/eupl/eupl-text-eupl-12)
-[![Version](https://img.shields.io/badge/version-1.4.2-green.svg)](https://github.com/BeeGroup-cimne/hypercadaster_ES)
+[![Version](https://img.shields.io/badge/version-1.4.3-green.svg)](https://github.com/BeeGroup-cimne/hypercadaster_ES)
 
 ## 🎯 Overview
 
@@ -31,6 +31,7 @@ A comprehensive Python library for downloading, processing, and analyzing Spanis
 ### Library Reference
 - [**Energy Model & Scenarios**](docs/energy-model.md) - How the EnergyPlus model is built, the occupant-behaviour model, and the scenarios
 - [**Library Structure**](docs/library-structure.md) - Module overview and key entry points
+- [**Visualisation**](docs/visualisation.md) - Every plot the library draws, with figures: maps, terrain, wall types, thermal zones, shadows, the 3-D views and the scenario report
 - [**Data Sources & Coverage**](docs/data-sources-coverage.md) - Available datasets and geographic coverage
 - [**Output Data Schema**](docs/output-schema.md) - Complete data structure and column reference
 - **API Reference** - Generated from docstrings with [pdoc](https://pdoc.dev): run `./scripts/build_api_docs.sh` and open `docs/api/index.html`
@@ -131,4 +132,4 @@ This project is licensed under the **EUPL v1.2**. See the [license](https://join
 
 *hypercadaster_ES - Built with ❤️ for the Spanish urban analysis and building research community*
 
-*Last updated: November 2026 | Version 1.4.2*
+*Last updated: December 2026 | Version 1.4.3*

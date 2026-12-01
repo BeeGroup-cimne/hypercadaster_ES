@@ -1543,8 +1543,12 @@ def make_dem_sampler(dem_raster_dir, source_crs):
         if nodata is not None:
             _band[_band == nodata] = np.nan
         _inv = ~rds.transform   # (x, y) -> fractional (col, row)
-    except Exception:
+    except Exception as _e:
         _band = None
+        # Nearest-pixel sampling steps by metres between neighbouring pixels on a
+        # coarse DEM, which flips the terrain-contact typing — say so.
+        sys.stderr.write(f"DEM sampler: bilinear interpolation unavailable ({_e}); "
+                         f"falling back to nearest-pixel sampling\n")
 
     def sampler(xs, ys):
         if not same_crs:
@@ -4479,6 +4483,9 @@ def _create_interactive_shadow_plot(building_row, building_reference, output_pat
 
     orientations = shadow_data['orientations']
     orient_keys = [str(int(o)) for o in orientations]
+    # Numeric compass bearings: string keys would make plotly lay the polar
+    # axis out as 72 evenly spaced categories counter-clockwise from east.
+    theta = [float(o) for o in orientations]
     contour = shadow_data.get('contour_distances') or [0.0] * len(orientations)
     sh = shadow_data.get('shadows', {})
     max_floors = int(shadow_data.get('max_neighbor_floors', 1) or 1)
@@ -4502,7 +4509,7 @@ def _create_interactive_shadow_plot(building_row, building_reference, output_pat
     # ----- Panel 1: building contour + per-floor shadow distances (polar) -----
     fig.add_trace(go.Scatterpolar(
         r=contour + [contour[0]],
-        theta=orient_keys + [orient_keys[0]],
+        theta=theta + [theta[0]],
         mode='lines', name='Building contour',
         line=dict(color='black', width=2),
         fill='toself', fillcolor='rgba(0,0,0,0.05)',
@@ -4520,7 +4527,7 @@ def _create_interactive_shadow_plot(building_row, building_reference, output_pat
         is_neighbor_extra = floor_idx >= bldg_floors
         fig.add_trace(go.Scatterpolar(
             r=r_total + [r_total[0]],
-            theta=orient_keys + [orient_keys[0]],
+            theta=theta + [theta[0]],
             mode='lines+markers',
             name=f'Floor {floor_idx}' + (' (neighbor only)' if is_neighbor_extra else ''),
             line=dict(color=cmap[floor_idx], width=1.5,
@@ -4563,7 +4570,7 @@ def _create_interactive_shadow_plot(building_row, building_reference, output_pat
         gy = np.arange(ny) * cell - cy_off
         fig.add_trace(go.Contour(
             x=gx, y=gy, z=elev,
-            colorscale='Earth',
+            colorscale='Earth', reversescale=True,   # low = blue, high = brown
             contours=dict(showlines=True, coloring='heatmap'),
             colorbar=dict(title='Elev (m)', x=0.46, len=0.4, y=0.22),
             hovertemplate='x=%{x:.0f} m<br>y=%{y:.0f} m<br>elev=%{z:.1f} m<extra></extra>',
@@ -4576,6 +4583,9 @@ def _create_interactive_shadow_plot(building_row, building_reference, output_pat
                f'  (building floors: {bldg_floors}, max floor seen: {max_floors})'),
         height=900, width=1200, showlegend=True,
         legend=dict(orientation='v', x=1.02, y=1.0),
+        # Compass convention, as the static polar page: 0° = north, clockwise.
+        polar=dict(angularaxis=dict(rotation=90, direction='clockwise',
+                                    dtick=45, thetaunit='degrees')),
     )
     fig.update_xaxes(title_text='Orientation (°)', row=1, col=2)
     fig.update_yaxes(title_text='Shadow distance (m)', row=1, col=2)
@@ -5822,7 +5832,8 @@ def plot_building_reference(
     building_geom_col="building_geometry",
     buffer_m=100,
     output_path=None,
-    dpi=200
+    dpi=200,
+    crs=None
 ):
     """
     Plot parcel, building footprint, centroids and addresses over OSM
@@ -5831,13 +5842,21 @@ def plot_building_reference(
     Parameters
     ----------
     gdf : GeoDataFrame
-    idx : int
+    building_reference : str
+    buffer_m : float
+        Margin around the parcel, in metres.
     output_path : str or None
-        If None → auto-generate filename
+        If None → ``building_{building_reference}.png``
     dpi : int
         Image resolution
+    crs : str, optional
+        CRS of the geometry columns, for a plain DataFrame (e.g. a pickled
+        row); defaults to ``gdf.crs``.
     """
 
+    crs = crs or getattr(gdf, "crs", None)
+    if crs is None:
+        raise ValueError("plot_building_reference: gdf has no CRS; pass crs=")
     row = gdf[gdf['building_reference'] == building_reference].iloc[0]
 
     # --------------------------------------------------
@@ -5873,7 +5892,7 @@ def plot_building_reference(
     plot_gdf = gpd.GeoDataFrame(
         [{"type": t, "geometry": g} for t, g in geoms],
         geometry="geometry",
-        crs=gdf.crs
+        crs=crs
     )
 
     # --------------------------------------------------
@@ -5886,12 +5905,28 @@ def plot_building_reference(
     # --------------------------------------------------
     fig, ax = plt.subplots(figsize=(10, 10))
 
-    plot_gdf[plot_gdf["type"] == "parcel"].plot(ax=ax, alpha=0.3)
-    plot_gdf[plot_gdf["type"] == "building"].plot(ax=ax, alpha=0.6)
-
-    plot_gdf[plot_gdf["type"] == "building_centroid"].plot(ax=ax, markersize=80)
-    plot_gdf[plot_gdf["type"] == "parcel_centroid"].plot(ax=ax, markersize=80)
-    plot_gdf[plot_gdf["type"] == "address"].plot(ax=ax, markersize=40)
+    styles = {
+        "parcel": dict(color="#F2C14E", alpha=0.35, edgecolor="#B8860B", linewidth=1.5),
+        "building": dict(color="#4C72B0", alpha=0.6, edgecolor="#1F3A60", linewidth=1.2),
+        "building_centroid": dict(color="#C0392B", markersize=80, marker="o", zorder=5),
+        "parcel_centroid": dict(color="#E67E22", markersize=80, marker="s", zorder=5),
+        "address": dict(color="#27AE60", markersize=50, marker="^", edgecolor="black", zorder=6),
+    }
+    labels = {"parcel": "Parcel", "building": "Building footprint",
+              "building_centroid": "Building centroid",
+              "parcel_centroid": "Parcel centroid", "address": "Postal address"}
+    handles = []
+    for kind, style in styles.items():
+        sub = plot_gdf[plot_gdf["type"] == kind]
+        if sub.empty:
+            continue
+        sub.plot(ax=ax, **style)
+        if kind in ("parcel", "building"):
+            handles.append(patches.Patch(facecolor=style["color"], alpha=style["alpha"],
+                                         edgecolor=style["edgecolor"], label=labels[kind]))
+        else:
+            handles.append(plt.Line2D([], [], linestyle="", marker=style["marker"],
+                                      color=style["color"], markersize=8, label=labels[kind]))
 
     # --------------------------------------------------
     # 5️⃣ Extent
@@ -5905,6 +5940,12 @@ def plot_building_reference(
     # --------------------------------------------------
     # 6️⃣ Basemap
     # --------------------------------------------------
+    # The OSM tile servers refuse contextily's anonymous random user agent
+    # (they answer with an "Access blocked" tile), so identify the library.
+    from hypercadaster_ES import __version__
+    import contextily.tile as _ctx_tile
+    _ctx_tile.USER_AGENT = (f"hypercadaster_ES/{__version__} "
+                            "(+https://github.com/BeeGroup-cimne/hypercadaster_ES)")
     ctx.add_basemap(
         ax,
         source=ctx.providers.OpenStreetMap.Mapnik,
@@ -5912,6 +5953,8 @@ def plot_building_reference(
     )
 
     ax.set_axis_off()
+    if handles:
+        ax.legend(handles=handles, loc="upper right", framealpha=0.9)
 
     title = f"Building: {row["building_reference"]}" if "building_reference" in row else "Building"
     plt.title(title)
@@ -5920,7 +5963,7 @@ def plot_building_reference(
     # 7️⃣ Output path
     # --------------------------------------------------
     if output_path is None:
-        building_ref = row.get("building_reference", f"idx_{idx}")
+        building_ref = row.get("building_reference", "unknown")
         output_path = f"building_{building_ref}.png"
 
     os.makedirs(os.path.dirname(output_path), exist_ok=True) if os.path.dirname(output_path) else None
@@ -5944,7 +5987,7 @@ def plot_building_reference(
         main_geom = plot_gdf.unary_union
 
     # Convert to GeoSeries to project
-    main_geom = gpd.GeoSeries([main_geom], crs=gdf.crs).to_crs(epsg=3857).iloc[0]
+    main_geom = gpd.GeoSeries([main_geom], crs=crs).to_crs(epsg=3857).iloc[0]
 
     # Buffer in meters (correct in EPSG:3857)
     buffered = main_geom.buffer(buffer_m)
@@ -7205,54 +7248,147 @@ def plot_building_thermal_zones(gdf, building_reference, output_path=None, wd=No
     return fig
 
 
+def _mesh_triangles(region):
+    """(verts, tris) of a 2-D (multi)polygon, holes respected. Constrained
+    Delaunay (shapely ≥ 2.1) follows every edge, so concave slabs and patios are
+    filled exactly; older shapely falls back to ``_triangulate_polygon_xy``."""
+    import shapely
+    if not hasattr(shapely, 'constrained_delaunay_triangles'):
+        return _triangulate_polygon_xy(region)
+    verts, tris, vidx = [], [], {}
+
+    def _vi(pt):
+        key = (round(pt[0], 4), round(pt[1], 4))
+        if key not in vidx:
+            vidx[key] = len(verts)
+            verts.append(key)
+        return vidx[key]
+
+    for p in (list(region.geoms) if hasattr(region, 'geoms') else [region]):
+        if p is None or p.is_empty or not hasattr(p, 'exterior'):
+            continue
+        try:
+            for tri in shapely.constrained_delaunay_triangles(p).geoms:
+                cc = list(tri.exterior.coords)[:3]
+                tris.append((_vi(cc[0]), _vi(cc[1]), _vi(cc[2])))
+        except Exception:
+            continue
+    return verts, tris
+
+
+def _split_wall_by_zones(seg, zpolys, tol=0.3, far=1.5):
+    """Split a wall polyline where the zones behind it change. ``zpolys`` is a
+    list of ``(key, polygon)``; returns ``[(key, (x0, y0), (x1, y1))]`` with
+    ``key`` None where no zone is within ``far`` m. The split points are the
+    zone-outline vertices lying on the wall (where a partition meets it)."""
+    from shapely.geometry import LineString, Point
+    out = []
+    cs = [c[:2] for c in seg.coords]
+    for a, b in zip(cs[:-1], cs[1:]):
+        e = LineString([a, b])
+        L = e.length
+        if L < 0.05:
+            continue
+        ts = {0.0, 1.0}
+        near = [(k, p) for k, p in zpolys if p.distance(e) <= tol]
+        for _k, p in near:
+            for g in (list(p.geoms) if hasattr(p, 'geoms') else [p]):
+                for ring in [g.exterior, *g.interiors]:
+                    for v in ring.coords:
+                        pt = Point(v[:2])
+                        if e.distance(pt) <= tol:
+                            t = e.project(pt) / L
+                            if 1e-6 < t < 1 - 1e-6:
+                                ts.add(t)
+        ts = sorted(ts)
+        cands = near or zpolys
+        for t0, t1 in zip(ts[:-1], ts[1:]):
+            if (t1 - t0) * L < 0.02:
+                continue
+            mid = e.interpolate((t0 + t1) / 2, normalized=True)
+            key = None
+            if cands:
+                k, p = min(cands, key=lambda kp: kp[1].distance(mid))
+                key = k if p.distance(mid) <= far else None
+            p0 = e.interpolate(t0, normalized=True)
+            p1 = e.interpolate(t1, normalized=True)
+            if out and out[-1][0] == key and out[-1][2] == (p0.x, p0.y):
+                out[-1] = (key, out[-1][1], (p1.x, p1.y))
+            else:
+                out.append((key, (p0.x, p0.y), (p1.x, p1.y)))
+    return out
+
+
+# Terrain colour ramp (low → high, relative to the building's ground).
+_TERRAIN_RAMP = [(0.0, (140, 90, 43)), (0.5, (237, 230, 180)), (1.0, (46, 139, 154))]
+
+
+def _terrain_rgb(t):
+    t = min(1.0, max(0.0, t))
+    for (t0, c0), (t1, c1) in zip(_TERRAIN_RAMP[:-1], _TERRAIN_RAMP[1:]):
+        if t <= t1:
+            f = (t - t0) / (t1 - t0) if t1 > t0 else 0.0
+            return [round((c0[i] + f * (c1[i] - c0[i])) / 255.0, 3) for i in range(3)]
+    return [round(v / 255.0, 3) for v in _TERRAIN_RAMP[-1][1]]
+
+
 def plot_building_3d_geometry(gdf, building_reference, output_path=None, wd=None,
-                               floor_height=3.0, ground_floor_height=5.0,
-                               show_thermal_zones=True, terrain_interp='tin'):
-    """Interactive 3-D view of a building's geometry with terrain and neighbour shadows.
+                              floor_height=3.0, ground_floor_height=5.0,
+                              show_thermal_zones=True, terrain_interp='tin',
+                              show=False):
+    """Interactive 3-D view (three.js) of a building's geometry with terrain,
+    neighbour shadows, its envelope and its thermal zones.
+
+    Layers:
+      1. **Terrain** — ``br__terrain_grid`` as a height-coloured TIN
+         (``terrain_interp='tin'``/``'adaptive'``) or a smoothed surface.
+      2. **Neighbour shades** — ``br__shadows`` per-floor blocked-region outlines
+         from neighbouring buildings, extruded over each storey.
+      3. **Walls** — the envelope of the thermal zones
+         (``energy.envelope_wall_segments``), coloured by inferred wall type.
+      4. **Slabs** — terrain / interior / exposed floor / roof, classified by the
+         thermal-zone volumetry.
+      5. **Thermal zones** — the per-space 3-D zones that feed the EnergyPlus
+         model (``energy.synthesize_space_geometry``).
+
+    Every wall and slab piece is attributed to the thermal zone(s) it bounds, so
+    the right-hand pane filters the walls and slabs as well as the zones — by
+    zone category and by storey: e.g. only the commercial zones' main façade
+    and roof on floor 0. The **View** switch flips between the envelope (walls
+    + slabs), the zones, or both; the left-hand legend toggles each wall/slab
+    type, the terrain and the neighbour shades.
 
     ``ground_floor_height`` (default 5.0 m) is the TALLER ground storey; upper
-    storeys use ``floor_height`` (default 3.0 m). All heights come from
-    ``floor_base_elevation`` so the shades/zones/walls sit at the SAME elevations
-    the shadow analysis used (which assumes a 5 m ground floor) — otherwise the
-    neighbour-shadow contours render too low.
-
-    Renders three layers in a single plotly scene:
-      1. **Terrain**  — ``br__terrain_grid`` as a coloured heightmap surface
-         (recentred on the building centroid).
-      2. **Building shades** — ``br__shadows`` per-floor blocked-region polygons
-         from neighbouring buildings, shown as semi-transparent planes at each
-         floor's slab elevation (``floor_base_elevation``, taller ground floor).
-      3. **Wall segments** — ``br__wall_segments`` extruded into vertical rectangles
-         spanning each floor's slab to the one above (``floor_base_elevation``),
-         coloured by wall type.
-
-    All three axes use the same metre scale (1:1:1 aspect ratio).
-
-    Output
-    ------
-    Always saves as an interactive HTML file.  If *output_path* has a
-    non-``.html`` extension it is replaced automatically.
-    Pass ``output_path=None`` to open directly in the default browser.
+    storeys use ``floor_height`` (default 3.0 m), with heights from
+    ``floor_base_elevation`` so shades/zones/walls sit at the elevations the
+    shadow analysis used. All axes share one metre scale.
 
     Parameters
     ----------
     gdf : DataFrame / GeoDataFrame
     building_reference : str
-    output_path : str, optional
-    wd : str, optional
-        Working directory — used to auto-fetch heavy BLOB columns
-        (``br__wall_segments``, ``br__shadows``, ``br__terrain_grid``).
+    output_path : str, optional — saves a standalone ``.html`` (any other
+        extension is replaced). Without it the page opens in the browser.
+    wd : str, optional — working directory, used to auto-fetch the heavy BLOB
+        columns (``br__wall_segments``, ``br__shadows``, ``br__terrain_grid``, …).
     floor_height : float, default 3.0
-        Height of each storey in metres.
+    show : bool — also open the saved page in the browser.
+
+    Returns an ``energy.IDFGeometryView`` (``.html`` is the page, ``.show()``
+    opens it, and it renders inline in Jupyter). three.js is loaded from the
+    jsDelivr CDN, so opening the page needs an internet connection.
 
     Notes
     -----
     Patio walls and the "no slab over an open patio" rule are resolved during
-    building inference (see ``building_inference`` patio-void handling), so this
-    function simply renders ``br__wall_segments`` / ``br__structural_floors`` as
-    produced. Re-run inference to pick up changes to that logic.
+    building inference, so this function renders ``br__wall_segments`` /
+    ``br__structural_floors`` as produced. Re-run inference to pick up changes.
     """
-    import plotly.graph_objects as go
+    import html as _html
+    import json
+    from shapely import wkb as _swkb
+    from shapely.ops import unary_union as _uu
+    from hypercadaster_ES import energy as _energy
 
     building_data = gdf[gdf['building_reference'] == building_reference]
     if building_data.empty:
@@ -7293,126 +7429,133 @@ def plot_building_3d_geometry(gdf, building_reference, output_path=None, wd=None
                 break
         except (TypeError, ValueError):
             pass
-    # Fallback: centre cell of the terrain grid (computed below if needed)
 
-    # ---- Determine building centroid (for terrain grid alignment) -------------
+    # ---- Building centroid: all scene X/Y are centroid-relative ---------------
     centroid_x, centroid_y = None, None
     bfg = row.get('br__building_footprint_geometry')
-    if bfg is not None and isinstance(bfg, (bytes, bytearray, memoryview)):
+    if isinstance(bfg, (bytes, bytearray, memoryview)):
         try:
-            from shapely import wkb as _swkb
             bfg = _swkb.loads(bytes(bfg))
         except Exception:
             bfg = None
-    if bfg is not None and not (hasattr(bfg, 'is_empty') and bfg.is_empty):
+    if bfg is not None and not getattr(bfg, 'is_empty', True):
         centroid_x, centroid_y = bfg.centroid.x, bfg.centroid.y
-    # Fallback: centre of wall-segment bounding box
     if centroid_x is None:
         seg_xs, seg_ys = [], []
         for seg in wall_segments:
-            geom = seg.get('geometry')
-            if geom is None:
-                continue
             try:
-                for x, y, *_ in geom.coords:
+                for x, y, *_ in seg['geometry'].coords:
                     seg_xs.append(x); seg_ys.append(y)
             except Exception:
                 pass
         if seg_xs:
             centroid_x = (min(seg_xs) + max(seg_xs)) / 2
             centroid_y = (min(seg_ys) + max(seg_ys)) / 2
-
-    import numpy as np
-
-    # ---- Coordinate offsets: all scene coords are centroid-relative (X, Y)
-    # and ground-relative (Z) so the building fills the view regardless of
-    # absolute UTM values or absolute elevation.
     ox = centroid_x if centroid_x is not None else 0.0
     oy = centroid_y if centroid_y is not None else 0.0
 
-    traces = []
-    all_x, all_y, all_z = [], [], []   # relative coords for range calc
-    tz_cat_traces = {}                  # category -> [trace_index] for the zone menu
-    tz_cat_shown = set()                # categories already given a legend entry
-    _shade_legend_shown = set()         # collapse per-floor shades to one entry
-    terrain_trace_idx = None            # index of the terrain surface trace
+    # ---- Scene pieces --------------------------------------------------------
+    # One piece = one mesh (+ its outline) sharing a layer, a type, a colour and
+    # the zone categories / storeys it belongs to, which the page filters on.
+    pieces = {}
 
-    # ---- Layer 1: Terrain DEM surface (smooth thin-plate spline, no pixels) --
+    def _piece(layer, typ, color, opacity, zones=(), floors=(), hover=None,
+               edge_opacity=0.6, vertex_colors=False):
+        key = (layer, typ, color, tuple(sorted(set(zones))),
+               tuple(sorted(set(floors))), hover)
+        p = pieces.get(key)
+        if p is None:
+            p = pieces[key] = {
+                'layer': layer, 'type': typ, 'color': color, 'opacity': opacity,
+                'zones': list(key[3]), 'floors': list(key[4]),
+                'hover': hover or typ, 'edge_opacity': edge_opacity,
+                'positions': [], 'indices': [], 'edges': [],
+                'colors': [] if vertex_colors else None}
+        return p
+
+    def _r(v):
+        return round(float(v), 3)
+
+    def _add_quad(p, x0, y0, x1, y1, z0, z1):
+        b = len(p['positions']) // 3
+        for (x, y, z) in ((x0, y0, z0), (x1, y1, z0), (x1, y1, z1), (x0, y0, z1)):
+            p['positions'] += [_r(x - ox), _r(y - oy), _r(z)]
+        p['indices'] += [b, b + 1, b + 2, b, b + 2, b + 3]
+        for (ax, ay, az), (bx, by, bz) in (
+                ((x0, y0, z0), (x1, y1, z0)), ((x1, y1, z0), (x1, y1, z1)),
+                ((x1, y1, z1), (x0, y0, z1)), ((x0, y0, z1), (x0, y0, z0))):
+            p['edges'] += [_r(ax - ox), _r(ay - oy), _r(az),
+                           _r(bx - ox), _r(by - oy), _r(bz)]
+
+    def _add_flat(p, region, z, outline=True):
+        verts, tris = _mesh_triangles(region)
+        if not verts or not tris:
+            return False
+        b = len(p['positions']) // 3
+        for (vx, vy) in verts:
+            p['positions'] += [_r(vx - ox), _r(vy - oy), _r(z)]
+        for (i, j, k) in tris:
+            p['indices'] += [b + i, b + j, b + k]
+        if outline:
+            for g in (list(region.geoms) if hasattr(region, 'geoms') else [region]):
+                if not hasattr(g, 'exterior'):
+                    continue
+                for ring in [g.exterior, *g.interiors]:
+                    cc = list(ring.coords)
+                    for (ax, ay, *_), (bx, by, *_) in zip(cc[:-1], cc[1:]):
+                        p['edges'] += [_r(ax - ox), _r(ay - oy), _r(z),
+                                       _r(bx - ox), _r(by - oy), _r(z)]
+        return True
+
+    # ---- Layer 1: Terrain --------------------------------------------------
+    terrain_range = None
     terrain_grid = row.get('br__terrain_grid')
     if isinstance(terrain_grid, dict) and terrain_grid.get('elev'):
         try:
             cell = float(terrain_grid['cell_size'])
-            tnx = int(terrain_grid['nx'])
-            tny = int(terrain_grid['ny'])
+            tnx, tny = int(terrain_grid['nx']), int(terrain_grid['ny'])
             elev = np.array(terrain_grid['elev'], dtype=float)
-
-            cx_off = (tnx - 1) * cell / 2.0
-            cy_off = (tny - 1) * cell / 2.0
-            # lx/ly are each pixel's CENTROID coordinate (centroid-relative).
-            lx = np.arange(tnx) * cell - cx_off
-            ly = np.arange(tny) * cell - cy_off
-
-            # Use terrain centre elevation as ground_z fallback
+            lx = np.arange(tnx) * cell - (tnx - 1) * cell / 2.0
+            ly = np.arange(tny) * cell - (tny - 1) * cell / 2.0
             if ground_z is None:
                 ground_z = float(elev[tny // 2, tnx // 2])
-            oz = ground_z
-
-            # DEM height legend along the BOTTOM of the plot.
-            _terrain_cbar = dict(title='Height above ground (m)',
-                                 orientation='h', thickness=12, len=0.6,
-                                 x=0.5, xanchor='center', y=0.0, yanchor='top')
-
             if terrain_interp in ('tin', 'linear', 'adaptive'):
-                # Treat the DEM as a point cloud and Delaunay-triangulate it
-                # into a TIN — faithful planar facets, every vertex a real
-                # sample, no fabricated undulation.
                 tx, ty, tz, tris = _build_terrain_tin(
                     elev, lx, ly, adaptive=(terrain_interp == 'adaptive'))
-                zs = tz - oz
-                mesh_kw = (dict(i=tris[:, 0], j=tris[:, 1], k=tris[:, 2])
-                           if tris is not None else dict(delaunayaxis='z'))
-                traces.append(go.Mesh3d(
-                    x=tx, y=ty, z=zs,
-                    intensity=zs, colorscale='earth', showscale=True,
-                    colorbar=_terrain_cbar,
-                    opacity=0.85, name='Terrain', flatshading=True,
-                    hovertemplate='ΔX=%{x:.1f} m<br>ΔY=%{y:.1f} m<br>h=%{z:.1f} m<extra></extra>',
-                    **mesh_kw,
-                ))
-                terrain_trace_idx = len(traces) - 1
-                all_x.extend([float(tx.min()), float(tx.max())])
-                all_y.extend([float(ty.min()), float(ty.max())])
-                all_z.extend([float(np.nanmin(zs)), float(np.nanmax(zs))])
+                if tris is None:
+                    from scipy.spatial import Delaunay
+                    tris = Delaunay(np.column_stack([tx, ty])).simplices
             else:
-                # Smooth thin-plate-spline surface through the pixel centroids.
                 lx_f, ly_f, elev_f = _smooth_terrain_surface(elev, lx, ly, upsample=4)
-                elev_rel = elev_f - oz       # height above building ground
                 GX, GY = np.meshgrid(lx_f, ly_f)
-                traces.append(go.Surface(
-                    x=GX, y=GY, z=elev_rel,
-                    colorscale='earth', showscale=True,
-                    colorbar=_terrain_cbar,
-                    opacity=0.85,
-                    name='Terrain',
-                    hovertemplate='ΔX=%{x:.1f} m<br>ΔY=%{y:.1f} m<br>h=%{z:.1f} m<extra></extra>',
-                ))
-                terrain_trace_idx = len(traces) - 1
-                all_x.extend([float(lx_f[0]), float(lx_f[-1])])
-                all_y.extend([float(ly_f[0]), float(ly_f[-1])])
-                all_z.extend([float(np.nanmin(elev_rel)), float(np.nanmax(elev_rel))])
+                tx, ty, tz = GX.ravel(), GY.ravel(), np.asarray(elev_f).ravel()
+                nxf = len(lx_f)
+                tris = []
+                for jy in range(len(ly_f) - 1):
+                    for ix in range(nxf - 1):
+                        a = jy * nxf + ix
+                        tris += [(a, a + 1, a + nxf + 1), (a, a + nxf + 1, a + nxf)]
+                tris = np.array(tris)
+            zs = np.asarray(tz, dtype=float) - ground_z
+            ok = np.isfinite(zs)
+            lo, hi = float(np.nanmin(zs)), float(np.nanmax(zs))
+            terrain_range = [round(lo, 1), round(hi, 1)]
+            p = _piece('terrain', 'Terrain', '#ffffff', 0.85, edge_opacity=0.0,
+                       vertex_colors=True)
+            for x, y, z, good in zip(tx, ty, zs, ok):
+                # tx/ty are already centroid-relative: undo the offset _r adds.
+                p['positions'] += [_r(x), _r(y), _r(z if good else 0.0)]
+                p['colors'] += _terrain_rgb((z - lo) / (hi - lo) if hi > lo and good else 0.5)
+            for (i, j, k) in np.asarray(tris):
+                if ok[i] and ok[j] and ok[k]:
+                    p['indices'] += [int(i), int(j), int(k)]
         except Exception:
             pass  # terrain is nice-to-have
-
     if ground_z is None:
         ground_z = 0.0
-    oz = ground_z
 
-    # Floor slab elevations (ground-relative): the ground floor is taller, matching
-    # the shadow analysis and the EnergyPlus ``_floor_z`` — a flat ``fl*floor_height``
-    # would place every upper floor (and its shadow contour) too low. The taller
-    # ground floor applies to buildings with >= 5 floors above ground OR to
-    # industrial/agricultural buildings (the same rule the EnergyPlus model uses);
-    # other smaller buildings use ``floor_height`` for every storey.
+    # Storey elevations (ground-relative), taller ground floor as in the shadow
+    # analysis and the EnergyPlus model.
     try:
         _n_ag = int(row.get('br__floors_above_ground'))
     except (TypeError, ValueError):
@@ -7425,30 +7568,22 @@ def plot_building_3d_geometry(gdf, building_reference, output_path=None, wd=None
     def _fb(fl):
         return floor_base_elevation(0.0, fl, _eff_gfh, floor_height)
 
-    # ---- Layer 2: Shadow boundary panels (buffer circle edges excluded) -------
-    # Each floor's shadow polygon boundary is extruded between the floor's slab and
-    # the one above.  Segments that lie on the analysis buffer circle (artefacts of
-    # the search radius, not real buildings) are filtered out.
+    # ---- Layer 2: Neighbour shades (buffer-circle artefacts excluded) --------
     shadows_geom = row.get('br__shadows')
     if isinstance(shadows_geom, dict) and shadows_geom:
         try:
-            # Distances of every shadow vertex from the centroid.
             _radii = []
             for poly in shadows_geom.values():
-                if poly is None or (hasattr(poly, 'is_empty') and poly.is_empty):
+                if poly is None or getattr(poly, 'is_empty', True):
                     continue
                 for g in (list(poly.geoms) if hasattr(poly, 'geoms') else [poly]):
                     if hasattr(g, 'exterior'):
                         for xp, yp, *_ in g.exterior.coords:
                             _radii.append(math.hypot(xp - ox, yp - oy))
             shadow_radius = max(_radii) if _radii else 0.0
-
-            # In open-sky directions the shadow polygon runs all the way out to
-            # the analysis buffer, forming a dense outer band near the search
-            # radius that is separated from the real, blocker-cast shadows by a
-            # radial gap. Find the largest gap in the outer region (> 0.85 R)
-            # and cut there, so the buffer-circle band AND the spokes reaching
-            # it are dropped entirely; fall back to trimming the outer 2 %.
+            # Open-sky directions run out to the analysis buffer: cut at the
+            # largest radial gap beyond 0.85 R (else trim the outer 2 %), so the
+            # buffer-circle band and the spokes reaching it are dropped.
             cut_radius = shadow_radius * 0.98 if shadow_radius > 0 else 0.0
             if shadow_radius > 0:
                 _outer = sorted(r for r in _radii if r > 0.85 * shadow_radius)
@@ -7459,433 +7594,533 @@ def plot_building_3d_geometry(gdf, building_reference, output_path=None, wd=None
                         _best_gap, _best_at = _g, _outer[_i]
                 if _best_at is not None and _best_gap >= 3.0:
                     cut_radius = _best_at + 1e-6
-
-            def _on_circle(x0, y0, x1, y1):
-                # A segment is a buffer-circle artefact if EITHER endpoint lies
-                # beyond the cut radius (drops both the arc and its spokes).
-                return (math.hypot(x0 - ox, y0 - oy) > cut_radius or
-                        math.hypot(x1 - ox, y1 - oy) > cut_radius)
-
-            shade_colours = ['#7F8C8D', '#95A5A6', '#BDC3C7', '#909090',
-                             '#808B96', '#778899', '#A9A9A9', '#696969']
             for floor_idx, poly in sorted(shadows_geom.items()):
-                if poly is None or (hasattr(poly, 'is_empty') and poly.is_empty):
+                if poly is None or getattr(poly, 'is_empty', True):
                     continue
-                z_bot_rel = _fb(floor_idx)
-                z_top_rel = _fb(floor_idx + 1)
-                z_mid_rel = (z_bot_rel + z_top_rel) / 2
-                colour = shade_colours[floor_idx % len(shade_colours)]
-
-                geoms_list = list(poly.geoms) if hasattr(poly, 'geoms') else [poly]
-                sx, sy, sz = [], [], []
-                si, sj, sk = [], [], []
-                for g in geoms_list:
+                z0, z1 = _fb(floor_idx), _fb(floor_idx + 1)
+                p = _piece('shades', 'Neighbour shades', '#8a9599', 0.35,
+                           hover=f'Neighbour shade · floor {floor_idx}',
+                           edge_opacity=0.25)
+                for g in (list(poly.geoms) if hasattr(poly, 'geoms') else [poly]):
                     if not hasattr(g, 'exterior'):
                         continue
                     ring = list(g.exterior.coords)
-                    for ci in range(len(ring) - 1):
-                        x0, y0 = ring[ci][:2]
-                        x1, y1 = ring[ci + 1][:2]
-                        if _on_circle(x0, y0, x1, y1):
+                    for (x0, y0, *_), (x1, y1, *_) in zip(ring[:-1], ring[1:]):
+                        if (math.hypot(x0 - ox, y0 - oy) > cut_radius
+                                or math.hypot(x1 - ox, y1 - oy) > cut_radius):
                             continue
-                        rx0, ry0 = x0 - ox, y0 - oy
-                        rx1, ry1 = x1 - ox, y1 - oy
-                        base = len(sx)
-                        sx.extend([rx0, rx1, rx1, rx0])
-                        sy.extend([ry0, ry1, ry1, ry0])
-                        sz.extend([z_bot_rel, z_bot_rel, z_top_rel, z_top_rel])
-                        si.extend([base,     base])
-                        sj.extend([base + 1, base + 2])
-                        sk.extend([base + 2, base + 3])
-                        all_x.extend([rx0, rx1])
-                        all_y.extend([ry0, ry1])
-                        all_z.extend([z_bot_rel, z_top_rel])
-
-                if sx:
-                    traces.append(go.Mesh3d(
-                        x=sx, y=sy, z=sz,
-                        i=si, j=sj, k=sk,
-                        color=colour, opacity=0.35,
-                        name='Neighbour shades', legendgroup='shades',
-                        showlegend=('shades' not in _shade_legend_shown),
-                        flatshading=True,
-                        hovertemplate=f'Floor {floor_idx}<br>h={z_mid_rel:.1f} m<extra></extra>',
-                    ))
-                    _shade_legend_shown.add('shades')
+                        _add_quad(p, x0, y0, x1, y1, z0, z1)
         except Exception:
             pass  # shades are nice-to-have
 
-    # ---- Layer 3: Wall segments (centroid-relative X/Y, ground-relative Z) ---
-    # Draw the SHRUNK wall segments (free façades moved inward to the CAT built
-    # area, party/adiabatic anchored) so the plotted envelope coincides with the
-    # thermal zones (Layer 5) and the EnergyPlus model — one single volumetry.
+    # ---- The thermal zones (single volumetry for walls, slabs and zones) ------
     try:
-        from hypercadaster_ES import energy as _energy
-        wall_segments_draw = _energy.shrunk_wall_segments(row) or wall_segments
-    except Exception:
-        wall_segments_draw = wall_segments
-    type_verts = {}
-    _wall_x, _wall_y, _wall_z = [], [], []   # wall-only coords for scene span
-    for seg in wall_segments_draw:
-        if not isinstance(seg, dict):
-            continue
-        geom = seg.get('geometry')
-        wtype = seg.get('type')
-        floor = seg.get('floor', 0)
-        try:
-            floor = int(floor)
-        except (TypeError, ValueError):
-            floor = 0
-        if geom is None:
-            continue
-        try:
-            coords = list(geom.coords)
-        except Exception:
-            continue
-
-        z_bot_rel = _fb(floor)
-        z_top_rel = _fb(floor + 1)
-
-        bucket = type_verts.setdefault(wtype, {'x': [], 'y': [], 'z': [],
-                                                'i': [], 'j': [], 'k': []})
-        for ci in range(len(coords) - 1):
-            x0, y0 = coords[ci][:2]
-            x1, y1 = coords[ci + 1][:2]
-            rx0, ry0 = x0 - ox, y0 - oy
-            rx1, ry1 = x1 - ox, y1 - oy
-            base = len(bucket['x'])
-            bucket['x'].extend([rx0, rx1, rx1, rx0])
-            bucket['y'].extend([ry0, ry1, ry1, ry0])
-            bucket['z'].extend([z_bot_rel, z_bot_rel, z_top_rel, z_top_rel])
-            bucket['i'].extend([base,     base])
-            bucket['j'].extend([base + 1, base + 2])
-            bucket['k'].extend([base + 2, base + 3])
-            all_x.extend([rx0, rx1])
-            all_y.extend([ry0, ry1])
-            all_z.extend([z_bot_rel, z_top_rel])
-            _wall_x.extend([rx0, rx1])
-            _wall_y.extend([ry0, ry1])
-            _wall_z.extend([z_bot_rel, z_top_rel])
-
-    for wtype, b in type_verts.items():
-        colour = _WALL_TYPE_COLOURS.get(wtype, _WALL_TYPE_DEFAULT)
-        label = (wtype or 'unknown').replace('_', ' ').title()
-        traces.append(go.Mesh3d(
-            x=b['x'], y=b['y'], z=b['z'],
-            i=b['i'], j=b['j'], k=b['k'],
-            color=colour, opacity=1.0,
-            name=label, showlegend=True, flatshading=True,
-        ))
-
-    # ---- Layer 4: Structural floor/roof slabs -------------------------------
-    # Classify each horizontal slab region by the SHRUNK thermal-zone volumetry
-    # (the single geometry shared with the EnergyPlus model), NOT the gross
-    # footprint: terrain (lowest base), interior (slab between two stacked zones),
-    # roof (top with no zone above → exposed to air), floor (underside with no
-    # zone below → exposed to air). Using the zones is what makes air-contact
-    # slabs show correctly instead of being lumped into the interior ("adiabatic")
-    # category. The zones are computed ONCE here and reused by Layer 5.
-    try:
-        from hypercadaster_ES import energy as _energy
         _space_zones = _energy.synthesize_space_geometry(row)
     except Exception:
         _space_zones = []
-    _zone_floor_union = {}
-    for _z in _space_zones:
-        if _z.get('is_pool'):
-            continue                                   # pools are not enclosed slabs
-        for _fl, _poly in (_z.get('floor_polys') or {}).items():
-            if _poly is not None and not getattr(_poly, 'is_empty', True):
-                _zone_floor_union.setdefault(int(_fl), []).append(_poly)
+    zone_info = {}                         # zone index -> (category, label, colour)
+    zones_on = {}                          # floor -> [(zone index, polygon)]
+    for zi, z in enumerate(_space_zones):
+        kind = z.get('kind', 'occupied')
+        colour = (_THERMAL_ZONE_COMMUNAL_COLOUR if kind == 'communal'
+                  else _THERMAL_ZONE_NON_OCCUPIED_COLOUR if kind == 'non_occupied'
+                  else _THERMAL_ZONE_PALETTE[zi % len(_THERMAL_ZONE_PALETTE)])
+        ref = str(z.get('reference') or z.get('zone_id') or '')
+        label = f"{z.get('use_type') or kind} {ref[-6:]}".strip()
+        zone_info[zi] = (_zone_legend_category(z), label, colour)
+        if z.get('is_pool'):
+            continue
+        for fl, poly in (z.get('floor_polys') or {}).items():
+            if poly is not None and not getattr(poly, 'is_empty', True):
+                zones_on.setdefault(int(fl), []).append((zi, poly.buffer(0)))
 
-    fp_by_floor = row.get('br__building_footprint_by_floor')
-    if _zone_floor_union or (isinstance(fp_by_floor, list) and fp_by_floor):
+    def _names(zis):
+        return ' / '.join(zone_info[zi][1] for zi in zis) or 'no zone'
+
+    # ---- Layer 3: Walls — the zones' envelope, split per zone behind it ------
+    try:
+        wall_segments_draw = (_energy.envelope_wall_segments(row, zones=_space_zones)
+                              or wall_segments)
+    except Exception:
+        wall_segments_draw = wall_segments
+    for seg in wall_segments_draw:
+        if not isinstance(seg, dict) or seg.get('geometry') is None:
+            continue
         try:
-            from shapely.ops import unary_union as _uu_floor
-            from shapely import wkb as _swkb_floor
+            fl = int(seg.get('floor', 0))
+        except (TypeError, ValueError):
+            fl = 0
+        wtype = seg.get('type') or 'unknown'
+        label = 'Wall: ' + wtype.replace('_', ' ')
+        colour = _WALL_TYPE_COLOURS.get(wtype, _WALL_TYPE_DEFAULT)
+        z0, z1 = _fb(fl), _fb(fl + 1)
+        for zi, a, b in _split_wall_by_zones(seg['geometry'], zones_on.get(fl, [])):
+            zis = [zi] if zi is not None else []
+            p = _piece('envelope', label, colour, 1.0, zones=zis, floors=[fl],
+                       hover=f'{label} · {_names(zis)} · floor {fl}')
+            _add_quad(p, a[0], a[1], b[0], b[1], z0, z1)
 
-            def _decode_floor_geom(g):
-                if isinstance(g, (bytes, bytearray, memoryview)):
-                    try:
-                        return _swkb_floor.loads(bytes(g))
-                    except Exception:
-                        return None
-                return g
-
-            # Per-floor union from the thermal zones (single volumetry); fall back
-            # to the gross footprint only if no zones were synthesized.
-            floor_union = {}
-            if _zone_floor_union:
-                for _fl, _polys in _zone_floor_union.items():
-                    try:
-                        floor_union[_fl] = _uu_floor(_polys)
-                    except Exception:
-                        floor_union[_fl] = _polys[0] if _polys else None
-            else:
-                for rec in fp_by_floor:
-                    try:
-                        # records are [group, floor, geometry]
-                        _fl = int(rec[1]); _g = _decode_floor_geom(rec[2])
-                    except Exception:
-                        continue
-                    if _g is None or getattr(_g, 'is_empty', True):
-                        continue
-                    floor_union.setdefault(_fl, []).append(_g)
-                for _fl in list(floor_union):
-                    try:
-                        floor_union[_fl] = _uu_floor(floor_union[_fl])
-                    except Exception:
-                        floor_union[_fl] = None
-
-            above_floors = [f for f in floor_union if f >= 0]
-            max_floor = max(above_floors) if above_floors else -1
-            min_floor = min(floor_union) if floor_union else 0
-
-            # region (polygon), type, z-elevation
-            struct_regions = []
-
-            def _safe_diff(a, b):
-                try:
-                    return a.difference(b)
-                except Exception:
-                    return None
-
-            def _safe_inter(a, b):
-                try:
-                    return a.intersection(b)
-                except Exception:
-                    return None
-
-            # Terrain: base of the lowest floor (slab on/under ground). For a
-            # building with basements this is the deepest underground floor;
-            # otherwise floor 0 at ground level (z = 0).
-            base_lowest = floor_union.get(min_floor)
-            if base_lowest is not None and not base_lowest.is_empty:
-                struct_regions.append((base_lowest, 'terrain', _fb(min_floor)))
-
-            # Iterate every interface from the lowest floor up to the roof,
-            # below-ground floors included.
-            for _f in range(min_floor, max_floor + 1):
-                a = floor_union.get(_f)
-                if a is None or a.is_empty:
-                    continue
-                z_top = _fb(_f + 1)                    # top-of-floor slab level
-                above = floor_union.get(_f + 1)
-                if above is None or above.is_empty:
-                    # Topmost present floor — its top is roof (above ground) or
-                    # the ground slab to floor 0 (below ground).
-                    stype = 'terrain' if _f < 0 else 'roof'
-                    struct_regions.append((a, stype, z_top))
-                    continue
-                inter = _safe_inter(a, above)
-                roof_reg = _safe_diff(a, above)        # not covered above → roof
-                over_reg = _safe_diff(above, a)        # overhang underside → floor
-                if inter is not None and not inter.is_empty:
-                    struct_regions.append((inter, 'interior', z_top))
-                if roof_reg is not None and not roof_reg.is_empty:
-                    # Below ground a "not covered above" slab is still earth-
-                    # covered, so it is terrain rather than sky-facing roof.
-                    struct_regions.append((roof_reg, 'terrain' if _f < 0 else 'roof', z_top))
-                if over_reg is not None and not over_reg.is_empty:
-                    struct_regions.append((over_reg, 'floor', z_top))
-
-            # Accumulate triangulated meshes per type so each type is a single
-            # toggleable legend trace.
-            struct_buckets = {}
-            for region, stype, z_val in struct_regions:
-                verts, tris = _triangulate_polygon_xy(region)
-                if not verts or not tris:
-                    continue
-                bkt = struct_buckets.setdefault(
-                    stype, {'x': [], 'y': [], 'z': [], 'i': [], 'j': [], 'k': []})
-                base = len(bkt['x'])
-                for (vx, vy) in verts:
-                    rx, ry = vx - ox, vy - oy
-                    bkt['x'].append(rx); bkt['y'].append(ry); bkt['z'].append(z_val)
-                    all_x.append(rx); all_y.append(ry); all_z.append(z_val)
-                for (ti, tj, tk) in tris:
-                    bkt['i'].append(base + ti)
-                    bkt['j'].append(base + tj)
-                    bkt['k'].append(base + tk)
-
-            for stype, b in struct_buckets.items():
-                colour = _STRUCTURAL_FLOOR_COLOURS.get(stype, _STRUCTURAL_FLOOR_DEFAULT)
-                label = f'Slab: {stype}'
-                traces.append(go.Mesh3d(
-                    x=b['x'], y=b['y'], z=b['z'],
-                    i=b['i'], j=b['j'], k=b['k'],
-                    color=colour, opacity=0.85,
-                    name=label, showlegend=True, flatshading=True,
-                    hovertemplate=f'{label}<extra></extra>',
-                ))
-
-            # ---- Layer 5: Thermal zones (one per building space) ------------
-            # Render the exact per-space 3-D zones that feed the EnergyPlus model
-            # (energy.synthesize_space_geometry, computed once above): one prism
-            # per (space, floor). Pools → shallow basin from their real footprint;
-            # parking/warehouse → grey end block; communal core → brown; occupied
-            # → palette. Zones start hidden and are toggled via the checkbox menu.
-            if show_thermal_zones:
-                for _zi, _zone in enumerate(_space_zones):
-                    _kind = _zone.get('kind', 'occupied')
-                    if _kind == 'communal':
-                        colour = _THERMAL_ZONE_COMMUNAL_COLOUR
-                    elif _kind == 'non_occupied':
-                        colour = _THERMAL_ZONE_NON_OCCUPIED_COLOUR
-                    else:
-                        colour = _THERMAL_ZONE_PALETTE[_zi % len(_THERMAL_ZONE_PALETTE)]
-                    bkt = {'x': [], 'y': [], 'z': [], 'i': [], 'j': [], 'k': []}
-                    is_pool = bool(_zone.get('is_pool'))
-                    for _fl, _poly in sorted(_zone.get('floor_polys', {}).items()):
-                        if is_pool:                       # water surface at floor level
-                            _zt = _fb(_fl)            # water surface at floor level
-                            _append_prism_mesh(bkt, _poly, _zt - 1.2, _zt, ox, oy)
-                        else:
-                            _append_prism_mesh(bkt, _poly, _fb(_fl), _fb(_fl + 1), ox, oy)
-                    if not bkt['x']:
-                        continue
-                    # Group zones by CATEGORY in the legend/menu (one entry per use
-                    # type / role) — a per-zone legend of hundreds of items would
-                    # squeeze the 3-D scene to nothing. Only the first zone of each
-                    # category carries the legend entry; the whole group toggles
-                    # together (legend ``groupclick`` + the per-category menu).
-                    _cat = _zone_legend_category(_zone)
-                    _hover = f"{_zone.get('use_type')}|{_zone.get('reference', '')}"
-                    traces.append(go.Mesh3d(
-                        x=bkt['x'], y=bkt['y'], z=bkt['z'],
-                        i=bkt['i'], j=bkt['j'], k=bkt['k'],
-                        color=colour, opacity=0.45,
-                        name=_cat, legendgroup=_cat,
-                        showlegend=(_cat not in tz_cat_shown), flatshading=True,
-                        visible='legendonly',   # start hidden; toggle via menu/legend
-                        hovertemplate=f'{_hover}<extra></extra>',
-                    ))
-                    all_x.extend(bkt['x']); all_y.extend(bkt['y']); all_z.extend(bkt['z'])
-                    tz_cat_shown.add(_cat)
-                    tz_cat_traces.setdefault(_cat, []).append(len(traces) - 1)
+    # Interior walls: the edges two zones of a storey share, from the same planar
+    # arrangement the EnergyPlus cell complex uses. Each belongs to BOTH zones.
+    from hypercadaster_ES import topology as _topo
+    _iw_colour = _energy._IDF_VIEW_COLORS.get('Wall: interior', '#f0e68c')
+    for fl, zs in sorted(zones_on.items()):
+        if len(zs) < 2:
+            continue
+        try:
+            _snapped, _walls = _topo._arrange_floor(zs)
         except Exception:
-            pass  # structural slabs are nice-to-have
+            continue
+        z0, z1 = _fb(fl), _fb(fl + 1)
+        for ka, kb, line in _walls:
+            if kb is None:
+                continue
+            p = _piece('envelope', 'Wall: interior', _iw_colour, 1.0,
+                       zones=[ka, kb], floors=[fl],
+                       hover=f'Wall: interior · {_names([ka, kb])} · floor {fl}')
+            cc = [c[:2] for c in line.coords]
+            for (xa, ya), (xb, yb) in zip(cc[:-1], cc[1:]):
+                if math.hypot(xb - xa, yb - ya) > 0.05:
+                    _add_quad(p, xa, ya, xb, yb, z0, z1)
 
-    # ---- XY window matched to plot_building_shadows_analysis -----------------
-    # Use the SAME fixed ±extent window the shadow-analysis spatial panels draw
-    # (SHADOW_PLOT_EXTENT_R), centred on the building footprint centroid. Scene
-    # coords are already centroid-relative, so the centre is (0, 0). Z spans the
-    # building height; aspectmode 'data' (set below) keeps a TRUE 1:1:1 metre
-    # scale across X/Y/Z regardless of how the ranges differ.
-    if _wall_z:
-        half = SHADOW_PLOT_EXTENT_R
-        x_range = [-half, half]
-        y_range = [-half, half]
-        # Z must span EVERYTHING drawn (terrain dips well below the building's
-        # base across the 150 m window, plus shadow panels and the building
-        # itself), otherwise the terrain surface is clipped at low altitudes.
-        _zs = all_z if all_z else _wall_z
-        zmin, zmax = min(_zs), max(_zs)
-        zpad = max((zmax - zmin) * 0.05, 0.5)
-        z_range = [zmin - zpad, zmax + zpad]
-    else:
-        x_range = y_range = z_range = [-SHADOW_PLOT_EXTENT_R, SHADOW_PLOT_EXTENT_R]
+    # ---- Layer 4: Slabs, classified by the zone volumetry and split per zone --
+    floor_union = {fl: _uu([pl for _zi, pl in zs]) for fl, zs in zones_on.items()}
+    # A storey with walls but no thermal zone still has a floor and a roof: take
+    # its gross footprint, clipped to the storey below.
+    fp_by_floor = row.get('br__building_footprint_by_floor')
+    gross_union = {}
+    for rec in (fp_by_floor if isinstance(fp_by_floor, list) else []):
+        try:
+            _fl = int(rec[1]); _g = rec[2]
+            if isinstance(_g, (bytes, bytearray, memoryview)):
+                _g = _swkb.loads(bytes(_g))
+        except Exception:
+            continue
+        if _g is not None and not getattr(_g, 'is_empty', True):
+            gross_union.setdefault(_fl, []).append(_g)
+    for _fl, _gs in sorted(gross_union.items()):
+        if _fl in floor_union:
+            continue
+        _g = _uu(_gs)
+        _below = floor_union.get(_fl - 1)
+        if _below is not None and not _below.is_empty:
+            _clip = _g.intersection(_below)
+            if not _clip.is_empty and _clip.area > 0:
+                _g = _clip
+        floor_union[_fl] = _g
 
-    # ---- Title: building ref + first 3 (unique) full addresses --------------
-    # Street labels live per-address; after address compaction the cell holds a
-    # list (e.g. ['CL LLOBERA, 47', 'CL NOU, 40', ...]). Keep the COMPLETE
-    # address (street + house number), de-duplicate, take the first 3.
+    def _slab(region, stype, z, owners):
+        """Draw ``region`` split by ``owners`` = list of [(zone, polygon)] lists,
+        one per storey it bounds; each piece is tagged with the zones on every
+        side. Whatever no zone covers is drawn untagged."""
+        if region is None or region.is_empty or region.area < 0.05:
+            return
+        colour = _STRUCTURAL_FLOOR_COLOURS.get(stype, _STRUCTURAL_FLOOR_DEFAULT)
+        label = f'Slab: {stype}'
+        combos = [((), (), region)]
+        for fl_owners in owners:
+            if not fl_owners[1]:
+                continue                     # a storey without zones tags nothing
+            nxt = []
+            for zis, fls, reg in combos:
+                for zi, pl in fl_owners[1]:
+                    try:
+                        part = reg.intersection(pl)
+                    except Exception:
+                        continue
+                    if not part.is_empty and part.area > 0.05:
+                        nxt.append((zis + (zi,), fls + (fl_owners[0],), part))
+            combos = nxt
+        covered = []
+        for zis, fls, reg in combos:
+            p = _piece('envelope', label, colour, 1.0, zones=zis, floors=fls,
+                       hover=f'{label} · {_names(zis)}')
+            if _add_flat(p, reg, z):
+                covered.append(reg)
+        rest = region.difference(_uu(covered)) if covered else region
+        if not rest.is_empty and rest.area > 0.05:
+            floors = [fo[0] for fo in owners]
+            _add_flat(_piece('envelope', label, colour, 1.0, floors=floors,
+                             hover=f'{label} · no zone'), rest, z)
+
+    if floor_union:
+        min_floor = min(floor_union)
+        max_floor = max([f for f in floor_union if f >= 0], default=-1)
+        _slab(floor_union[min_floor], 'terrain', _fb(min_floor),
+              [(min_floor, zones_on.get(min_floor, []))])
+        for _f in range(min_floor, max_floor + 1):
+            a = floor_union.get(_f)
+            if a is None or a.is_empty:
+                continue
+            z_top = _fb(_f + 1)
+            below = (_f, zones_on.get(_f, []))
+            above = floor_union.get(_f + 1)
+            if above is None or above.is_empty:
+                _slab(a, 'terrain' if _f < 0 else 'roof', z_top, [below])
+                continue
+            above_o = (_f + 1, zones_on.get(_f + 1, []))
+            _slab(a.intersection(above), 'interior', z_top, [below, above_o])
+            # Not covered above → roof (earth-covered below ground); overhang
+            # underside → exposed floor.
+            _slab(a.difference(above), 'terrain' if _f < 0 else 'roof', z_top, [below])
+            _slab(above.difference(a), 'floor', z_top, [above_o])
+
+    # ---- Layer 5: Thermal-zone volumes ---------------------------------------
+    if show_thermal_zones:
+        for zi, z in enumerate(_space_zones):
+            cat, zlabel, colour = zone_info[zi]
+            for fl, poly in sorted((z.get('floor_polys') or {}).items()):
+                if poly is None or getattr(poly, 'is_empty', True):
+                    continue
+                fl = int(fl)
+                z0, z1 = ((_fb(fl) - 1.2, _fb(fl)) if z.get('is_pool')
+                          else (_fb(fl), _fb(fl + 1)))
+                p = _piece('zones', 'Thermal zone', colour, 0.45, zones=[zi],
+                           floors=[fl], hover=f'{zlabel} · floor {fl}',
+                           edge_opacity=0.35)
+                _add_flat(p, poly, z0)
+                _add_flat(p, poly, z1)
+                for g in (list(poly.geoms) if hasattr(poly, 'geoms') else [poly]):
+                    if not hasattr(g, 'exterior'):
+                        continue
+                    for ring in [g.exterior, *g.interiors]:
+                        cc = list(ring.coords)
+                        for (x0, y0, *_), (x1, y1, *_) in zip(cc[:-1], cc[1:]):
+                            _add_quad(p, x0, y0, x1, y1, z0, z1)
+
+    # ---- Title: building reference + first 3 (unique) full addresses ---------
     _street_names = []
     for _scol in ('postal_addresses_with_extensions', 'postal_addresses_clean'):
         if _scol in building_data.columns:
             for _v in building_data[_scol].dropna():
                 for _it in (_v if isinstance(_v, (list, tuple)) else [_v]):
-                    if _it is None:
-                        continue
-                    _s = str(_it).strip()
+                    _s = str(_it).strip() if _it is not None else ''
                     if _s and _s not in _street_names:
                         _street_names.append(_s)
             if _street_names:
                 break
-    _title = f'3-D building geometry — {building_reference}'
-    if _street_names:
-        _title += '<br>' + ' · '.join(_street_names[:3])
 
-    fig = go.Figure(data=traces)
-    fig.update_layout(
-        title=_title,
-        scene=dict(
-            xaxis=dict(title='ΔX (m)', range=x_range),
-            yaxis=dict(title='ΔY (m)', range=y_range),
-            zaxis=dict(title='Height above ground (m)', range=z_range),
-            # 'data' keeps a true 1:1:1 metre scale derived from the (possibly
-            # unequal) X/Y/Z ranges, so the XY frame matches the 2-D plot while
-            # the Z axis still spans the full building height.
-            aspectmode='data',
-            camera=dict(eye=dict(x=1.5, y=-1.5, z=1.0)),
-        ),
-        legend=dict(title='Layer', x=0.01, y=0.99, groupclick='togglegroup',
-                    itemsizing='constant'),
-        margin=dict(l=0, r=0, b=60, t=40),
-    )
+    # Legend entries in a stable order; zone categories with their colour.
+    _type_order = (['Terrain', 'Neighbour shades']
+                   + ['Wall: ' + t.replace('_', ' ') for t in _WALL_TYPE_COLOURS]
+                   + ['Wall: interior']
+                   + [f'Slab: {s}' for s in ('terrain', 'interior', 'floor', 'roof')])
+    types, seen = [], set()
+    for p in sorted(pieces.values(),
+                    key=lambda p: (_type_order.index(p['type'])
+                                   if p['type'] in _type_order else 99, p['type'])):
+        if p['layer'] == 'zones' or p['type'] in seen:
+            continue
+        seen.add(p['type'])
+        types.append({'name': p['type'], 'color': p['color'], 'layer': p['layer']})
+    cats, zones_out = {}, []
+    for zi, (cat, zlabel, colour) in zone_info.items():
+        cats.setdefault(cat, {'name': cat, 'color': colour, 'count': 0})
+        cats[cat]['count'] += 1
+        zfl = sorted(int(f) for f in (_space_zones[zi].get('floor_polys') or {}))
+        zones_out.append({'id': zi, 'name': zlabel, 'cat': cat, 'color': colour,
+                          'floors': zfl})
+    floors = sorted({f for p in pieces.values() for f in p['floors']})
 
-    updatemenus = []
-    annotations = []
-
-    # ---- Terrain visibility toggle ------------------------------------------
-    # Single checkbox-style button: first click hides the terrain surface,
-    # next click shows it again (args / args2 alternate).
-    if terrain_trace_idx is not None:
-        updatemenus.append(dict(
-            type='buttons', direction='down', showactive=True,
-            x=1.02, xanchor='left', y=0.98, yanchor='top',
-            pad={'r': 4, 't': 4, 'b': 4, 'l': 4},
-            bgcolor='#FFFFFF', bordercolor='#CCCCCC', borderwidth=1,
-            font=dict(size=10),
-            buttons=[dict(
-                label='Terrain on/off', method='restyle',
-                args=[{'visible': False}, [terrain_trace_idx]],
-                args2=[{'visible': True}, [terrain_trace_idx]],
-            )],
-        ))
-
-    # ---- Thermal-zone checkbox menu -----------------------------------------
-    # Each zone gets a toggle button: `args` shows it, `args2` hides it again
-    # (Plotly applies args/args2 on alternating clicks → checkbox behaviour).
-    if tz_cat_traces:
-        # One toggle per CATEGORY (use type / role), not per zone — otherwise the
-        # menu is a scroll-list of hundreds of buttons that hides the plot.
-        all_idx = [i for idxs in tz_cat_traces.values() for i in idxs]
-        zone_buttons = [
-            dict(label='✓ Show all zones', method='restyle',
-                 args=[{'visible': True}, all_idx]),
-            dict(label='✗ Hide all zones', method='restyle',
-                 args=[{'visible': 'legendonly'}, all_idx]),
-        ] + [dict(label=cat, method='restyle',
-                  args=[{'visible': True}, idxs],
-                  args2=[{'visible': 'legendonly'}, idxs])
-             for cat, idxs in tz_cat_traces.items()]
-        updatemenus.append(dict(
-            type='buttons', direction='down', showactive=False,
-            x=1.02, xanchor='left', y=0.85, yanchor='top',
-            pad={'r': 4, 't': 4, 'b': 4, 'l': 4},
-            bgcolor='#FFFFFF', bordercolor='#CCCCCC', borderwidth=1,
-            font=dict(size=10),
-            buttons=zone_buttons,
-        ))
-        annotations.append(dict(
-            x=1.02, y=0.87, xref='paper', yref='paper',
-            xanchor='left', yanchor='bottom', showarrow=False,
-            text='<b>Thermal zones</b>', font=dict(size=11),
-        ))
-
-    if updatemenus:
-        fig.update_layout(updatemenus=updatemenus)
-    if annotations:
-        fig.update_layout(annotations=annotations)
+    data = {
+        'title': building_reference,
+        'subtitle': ' · '.join(_street_names[:3]),
+        'terrain_range': terrain_range,
+        'types': types,
+        'categories': list(cats.values()),
+        'zones': zones_out,
+        'floors': floors,
+        'pieces': [p for p in pieces.values() if p['indices']],
+    }
+    data = json.dumps(data, separators=(",", ":")).replace("</", "<\\/")
+    page = (_BUILDING_3D_VIEW_HTML
+            .replace("__TITLE__", _html.escape(f'3-D building geometry — {building_reference}'))
+            .replace("__V__", _energy._THREEJS_VERSION)
+            .replace("__DATA__", data))
 
     if output_path:
         ext = output_path.rsplit('.', 1)[-1].lower() if '.' in output_path else ''
         if ext != 'html':
             output_path = (output_path.rsplit('.', 1)[0] + '.html'
                            if '.' in output_path else output_path + '.html')
-        fig.write_html(output_path)
+        os.makedirs(os.path.dirname(output_path) or '.', exist_ok=True)
+        with open(output_path, 'w', encoding='utf-8') as fh:
+            fh.write(page)
         print(f"3-D geometry plot saved to {output_path}")
-    else:
-        fig.show()
-    return fig
+    view = _energy.IDFGeometryView(page, output_path or None)
+    if show or not output_path:
+        view.show()
+    return view
+
+
+# Standalone three.js page for plot_building_3d_geometry (three.js from the
+# jsDelivr CDN, pinned to energy._THREEJS_VERSION).
+_BUILDING_3D_VIEW_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #ffffff;
+               font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; color: #222; }
+  #view { position: absolute; inset: 0; }
+  .pane { position: absolute; top: 10px; max-height: calc(100% - 20px); overflow: auto;
+          background: rgba(255,255,255,0.92); border: 1px solid #ddd; border-radius: 6px;
+          padding: 8px 10px; box-shadow: 0 1px 4px rgba(0,0,0,0.08); }
+  #panel { left: 10px; max-width: 260px; }
+  #filter { right: 10px; max-width: 230px; }
+  h1 { font-size: 14px; margin: 0; }
+  .sub { color: #666; font-size: 11px; margin: 2px 0 6px; }
+  h2 { font-size: 12px; margin: 8px 0 4px; color: #444; }
+  .hint { color: #777; font-size: 11px; margin-top: 6px; }
+  .row { display: flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; padding: 1px 0; }
+  .sw { width: 14px; height: 14px; border: 1px solid rgba(0,0,0,0.35); border-radius: 2px; flex: none; }
+  .row.off { opacity: 0.4; }
+  .row.part { opacity: 0.7; font-style: italic; }
+  details { margin: 0; } summary { list-style: none; cursor: pointer; }
+  summary::-webkit-details-marker { display: none; }
+  .zrow { margin-left: 22px; font-size: 12px; }
+  .tw { width: 12px; color: #888; font-size: 10px; flex: none; }
+  .seg { display: flex; border: 1px solid #bbb; border-radius: 4px; overflow: hidden; }
+  .seg button { flex: 1; border: 0; background: #fff; padding: 3px 6px; font: inherit; font-size: 12px; cursor: pointer; }
+  .seg button + button { border-left: 1px solid #bbb; }
+  .seg button.on { background: #2b6cb0; color: #fff; }
+  .links { font-size: 11px; } .links a { color: #2b6cb0; cursor: pointer; margin-right: 8px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 3px; }
+  .chip { border: 1px solid #bbb; border-radius: 3px; padding: 0 5px; font-size: 11px; cursor: pointer; user-select: none; }
+  .chip.on { background: #2b6cb0; border-color: #2b6cb0; color: #fff; }
+  .ramp { height: 8px; border-radius: 2px; margin: 2px 0 0 20px;
+          background: linear-gradient(to right, rgb(140,90,43), rgb(237,230,180), rgb(46,139,154)); }
+  .ramplbl { display: flex; justify-content: space-between; font-size: 10px; color: #666; margin-left: 20px; }
+  #tip { position: absolute; pointer-events: none; display: none; background: rgba(30,30,30,0.85);
+         color: #fff; padding: 3px 6px; border-radius: 3px; font-size: 12px; white-space: nowrap; }
+</style>
+</head>
+<body>
+<div id="view"></div>
+<div id="panel" class="pane">
+  <h1 id="ttl"></h1><div class="sub" id="sub"></div>
+  <h2>View</h2>
+  <div class="seg" id="viewseg">
+    <button data-v="envelope" class="on">Envelope</button><button data-v="zones">Thermal zones</button><button data-v="both">Both</button>
+  </div>
+  <h2>Layers</h2>
+  <div id="types"></div>
+  <div class="hint">Drag: rotate · Right-drag: pan · Wheel: zoom<br>Click a layer to toggle it</div>
+</div>
+<div id="filter" class="pane">
+  <h1>Filter by thermal zone</h1>
+  <div class="sub">Applies to the walls and slabs too</div>
+  <h2>Thermal zones</h2>
+  <div class="links"><a id="catall">all</a><a id="catnone">none</a></div>
+  <div id="cats"></div>
+  <h2>Storey</h2>
+  <div class="links"><a id="flall">all</a><a id="flnone">none</a></div>
+  <div class="chips" id="floors"></div>
+</div>
+<div id="tip"></div>
+<script type="application/json" id="hc-data">__DATA__</script>
+<script>
+  function hcFail(msg) {
+    const d = document.createElement("div");
+    d.style.cssText = "color:#b00020;margin-top:6px;max-width:240px";
+    d.textContent = "Viewer error: " + msg;
+    document.getElementById("panel").appendChild(d);
+  }
+  window.addEventListener("error", (e) => hcFail(e.message || "could not load three.js (offline?)"), true);
+  window.addEventListener("unhandledrejection", (e) => hcFail(String(e.reason)));
+</script>
+<script type="importmap">
+{"imports": {"three": "https://cdn.jsdelivr.net/npm/three@__V__/build/three.module.js",
+             "three/addons/": "https://cdn.jsdelivr.net/npm/three@__V__/examples/jsm/"}}
+</script>
+<script type="module">
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+
+const DATA = JSON.parse(document.getElementById("hc-data").textContent);
+document.getElementById("ttl").textContent = DATA.title || "";
+document.getElementById("sub").textContent = DATA.subtitle || "";
+
+const view = document.getElementById("view");
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(window.devicePixelRatio);
+renderer.setSize(view.clientWidth, view.clientHeight);
+view.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xffffff);
+scene.add(new THREE.AmbientLight(0xffffff, 1.6));
+const sun = new THREE.DirectionalLight(0xffffff, 1.4);
+sun.position.set(1, -1.5, 2);
+scene.add(sun);
+
+// What is shown: the view (envelope / zones), the layer toggles, and the zone
+// category + storey filters, which apply to every piece tagged with them.
+// Each wall/slab piece lists the zone(s) it bounds (an interior wall or slab has
+// two): it is shown while ANY of them is selected.
+const state = { envelope: true, zones: false, types: {}, zone: {}, floors: {} };
+for (const t of DATA.types) state.types[t.name] = true;
+for (const z of DATA.zones) state.zone[z.id] = true;
+for (const f of DATA.floors) state.floors[f] = true;
+const zonesOf = {};
+for (const z of DATA.zones) (zonesOf[z.cat] ||= []).push(z);
+
+const box = new THREE.Box3(), focus = new THREE.Box3();
+const groups = [], meshes = [];
+for (const p of DATA.pieces) {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.Float32BufferAttribute(p.positions, 3));
+  if (p.colors) g.setAttribute("color", new THREE.Float32BufferAttribute(p.colors, 3));
+  g.setIndex(p.indices);
+  const flat = g.toNonIndexed();
+  flat.computeVertexNormals();
+  const see = p.opacity < 1;
+  const mat = new THREE.MeshLambertMaterial({
+    color: p.colors ? 0xffffff : new THREE.Color(p.color), vertexColors: !!p.colors,
+    side: THREE.DoubleSide, transparent: see, opacity: p.opacity, depthWrite: !see,
+    polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
+  });
+  const mesh = new THREE.Mesh(flat, mat);
+  // The terrain is blended last, so the basement under it still shows.
+  mesh.renderOrder = p.layer === "terrain" ? 3 : (see ? 1 : 0);
+  mesh.userData.hover = p.hover;
+  const group = new THREE.Group();
+  group.add(mesh);
+  if (p.edges.length && p.edge_opacity > 0) {
+    const eg = new THREE.BufferGeometry();
+    eg.setAttribute("position", new THREE.Float32BufferAttribute(p.edges, 3));
+    group.add(new THREE.LineSegments(eg, new THREE.LineBasicMaterial({
+      color: 0x282828, transparent: true, opacity: p.edge_opacity })));
+  }
+  group.userData = p;
+  scene.add(group);
+  groups.push(group); meshes.push(mesh);
+  flat.computeBoundingBox();
+  box.union(flat.boundingBox);
+  if (p.layer === "envelope" || p.layer === "zones") focus.union(flat.boundingBox);
+}
+
+const allZones = () => DATA.zones.every((z) => state.zone[z.id]);
+function shown(p) {
+  if (p.layer === "terrain" || p.layer === "shades") return state.types[p.type];
+  if (p.layer === "zones" ? !state.zones : !(state.envelope && state.types[p.type])) return false;
+  // A piece no zone bounds (a sliver, a storey without zones) shows only while
+  // no zone is filtered out.
+  if (p.zones.length ? !p.zones.some((z) => state.zone[z]) : !allZones()) return false;
+  if (p.floors.length && !p.floors.some((f) => state.floors[f])) return false;
+  return true;
+}
+function refresh() {
+  for (const g of groups) g.visible = shown(g.userData);
+  for (const r of document.querySelectorAll("#types .row")) r.classList.toggle("off", !state.types[r.dataset.k]);
+  for (const r of document.querySelectorAll("#cats .crow")) {
+    const zs = zonesOf[r.dataset.k] || [], n = zs.filter((z) => state.zone[z.id]).length;
+    r.classList.toggle("off", n === 0); r.classList.toggle("part", n > 0 && n < zs.length);
+  }
+  for (const r of document.querySelectorAll("#cats .zrow")) r.classList.toggle("off", !state.zone[r.dataset.k]);
+  for (const c of document.querySelectorAll("#floors .chip")) c.classList.toggle("on", !!state.floors[c.dataset.k]);
+  for (const b of document.querySelectorAll("#viewseg button"))
+    b.classList.toggle("on", b.dataset.v === (state.envelope && state.zones ? "both" : state.zones ? "zones" : "envelope"));
+}
+
+function row(parent, key, color, text) {
+  const r = document.createElement("div");
+  r.className = "row"; r.dataset.k = key;
+  const sw = document.createElement("span");
+  sw.className = "sw"; sw.style.background = color;
+  const l = document.createElement("span"); l.textContent = text;
+  r.append(sw, l); parent.appendChild(r);
+  return r;
+}
+const typesEl = document.getElementById("types");
+for (const t of DATA.types) {
+  const sw = t.layer === "terrain" ? "linear-gradient(rgb(46,139,154),rgb(140,90,43))" : t.color;
+  row(typesEl, t.name, sw, t.name).addEventListener("click", () => { state.types[t.name] = !state.types[t.name]; refresh(); });
+  if (t.layer === "terrain" && DATA.terrain_range) {
+    const ramp = document.createElement("div"); ramp.className = "ramp";
+    const lbl = document.createElement("div"); lbl.className = "ramplbl";
+    lbl.innerHTML = `<span>${DATA.terrain_range[0]} m</span><span>height above ground</span><span>${DATA.terrain_range[1]} m</span>`;
+    typesEl.append(ramp, lbl);
+  }
+}
+// One row per category (toggles all its zones), unfolding into its zones.
+const catsEl = document.getElementById("cats");
+for (const c of DATA.categories) {
+  const det = document.createElement("details");
+  const sum = document.createElement("summary");
+  const r = row(sum, c.name, c.color, `${c.name} (${c.count})`);
+  r.classList.add("crow");
+  const tw = document.createElement("span"); tw.className = "tw"; tw.textContent = "▸";
+  r.prepend(tw);
+  tw.addEventListener("click", (ev) => { ev.stopPropagation(); ev.preventDefault();
+    det.open = !det.open; tw.textContent = det.open ? "▾" : "▸"; });
+  r.addEventListener("click", (ev) => { ev.preventDefault();
+    const zs = zonesOf[c.name] || [], on = !zs.every((z) => state.zone[z.id]);
+    for (const z of zs) state.zone[z.id] = on; refresh(); });
+  det.appendChild(sum);
+  for (const z of zonesOf[c.name] || []) {
+    const fl = z.floors.length > 1 ? `F${z.floors[0]}–${z.floors[z.floors.length - 1]}` : `F${z.floors[0]}`;
+    const zr = row(det, z.id, z.color, `${z.name} · ${fl}`);
+    zr.classList.add("zrow");
+    zr.addEventListener("click", () => { state.zone[z.id] = !state.zone[z.id]; refresh(); });
+  }
+  catsEl.appendChild(det);
+}
+const flEl = document.getElementById("floors");
+for (const f of DATA.floors) {
+  const c = document.createElement("span");
+  c.className = "chip"; c.dataset.k = f; c.textContent = f;
+  c.addEventListener("click", () => { state.floors[f] = !state.floors[f]; refresh(); });
+  flEl.appendChild(c);
+}
+const setAll = (obj, v) => { for (const k in obj) obj[k] = v; refresh(); };
+document.getElementById("catall").onclick = () => setAll(state.zone, true);
+document.getElementById("catnone").onclick = () => setAll(state.zone, false);
+document.getElementById("flall").onclick = () => setAll(state.floors, true);
+document.getElementById("flnone").onclick = () => setAll(state.floors, false);
+for (const b of document.querySelectorAll("#viewseg button"))
+  b.addEventListener("click", () => {
+    state.envelope = b.dataset.v !== "zones"; state.zones = b.dataset.v !== "envelope"; refresh();
+  });
+refresh();
+
+// True 1:1:1 metre scale, z up; the camera frames the building.
+if (focus.isEmpty()) focus.copy(box);
+const size = focus.getSize(new THREE.Vector3());
+const center = focus.getCenter(new THREE.Vector3());
+const span = Math.max(size.x, size.y, size.z, 1);
+const all = box.getSize(new THREE.Vector3());
+const camera = new THREE.PerspectiveCamera(40, view.clientWidth / view.clientHeight, span / 1000, Math.max(span, all.x, all.y) * 100);
+camera.up.set(0, 0, 1);
+camera.position.copy(center).add(new THREE.Vector3(1.5, -1.5, 1.0).normalize().multiplyScalar(span * 1.8));
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.copy(center);
+controls.enableDamping = true;
+controls.update();
+
+const tip = document.getElementById("tip");
+const ray = new THREE.Raycaster();
+const ndc = new THREE.Vector2();
+renderer.domElement.addEventListener("pointermove", (ev) => {
+  const r = renderer.domElement.getBoundingClientRect();
+  ndc.set(((ev.clientX - r.left) / r.width) * 2 - 1, -((ev.clientY - r.top) / r.height) * 2 + 1);
+  ray.setFromCamera(ndc, camera);
+  const hit = ray.intersectObjects(meshes.filter((m) => m.parent.visible && m.parent.userData.layer !== "terrain"), false)[0];
+  if (hit) {
+    tip.textContent = hit.object.userData.hover;
+    tip.style.left = `${ev.clientX + 12}px`; tip.style.top = `${ev.clientY + 12}px`;
+    tip.style.display = "block";
+  } else tip.style.display = "none";
+});
+renderer.domElement.addEventListener("pointerleave", () => { tip.style.display = "none"; });
+window.addEventListener("resize", () => {
+  camera.aspect = view.clientWidth / view.clientHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(view.clientWidth, view.clientHeight);
+});
+renderer.setAnimationLoop(() => { controls.update(); renderer.render(scene, camera); });
+</script>
+</body>
+</html>
+"""

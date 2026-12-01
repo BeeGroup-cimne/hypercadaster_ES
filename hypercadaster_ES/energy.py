@@ -145,6 +145,7 @@ def _apply_config(cfg):
     g["_WIN_REVEAL"] = float(win.get("reveal_depth", 0.3))
     g["_WIN_INFILTRATION"] = dict(win.get("infiltration", {}))
     g["_WWR_BY_USE"] = dict(win.get("wwr_by_use", {}))
+    g["_SHOPFRONT"] = dict(win.get("shopfront", {}) or {})
     g["_SHADING"] = dict(cfg.get("shading", {}) or {})
     nb = dict(g["_SHADING"].get("neighbours", {}) or {})
     g["_SHADE_NEIGHBOURS"] = nb
@@ -153,7 +154,9 @@ def _apply_config(cfg):
 
     dr = cfg.get("doors", {})
     md, pd_ = dr.get("main", {}), dr.get("parking", {})
+    ud = dr.get("unit", {})
     g["_MAIN_DOOR_SIZE"] = (float(md.get("width", 1.0)), float(md.get("height", 2.1)))
+    g["_UNIT_DOOR_SIZE"] = (float(ud.get("width", 0.9)), float(ud.get("height", 2.1)))
     g["_PARKING_DOOR_SIZE"] = (float(pd_.get("width", 3.0)), float(pd_.get("height", 2.1)))
 
     g["_MATERIALS"] = {n: tuple(v) for n, v in cfg.get("materials", {}).items()}
@@ -469,6 +472,32 @@ def _communal_area_by_floor(row):
     return out
 
 
+def _with_missing_basements(fp_by_floor, spaces, communal_by_floor=None):
+    """Footprints for the below-ground storeys the CAT file uses but the cadastral
+    geometry lacks.
+
+    The two sources disagree routinely: the CAT file lists a garage on floor -1
+    while the INSPIRE building reports no floors below ground, so there is no
+    footprint to put it on and the space would vanish from the model. A missing
+    basement takes the footprint of the storey right above it — the usual case is
+    a garage under the whole building. Floors above ground are never invented here.
+    """
+    if not fp_by_floor:
+        return fp_by_floor
+    wanted = {f for s in spaces for f in (s.get("floors") or []) if f < 0}
+    wanted |= {f for f, a in (communal_by_floor or {}).items()
+               if f < 0 and wanted and a > 0.5}
+    missing = sorted((f for f in wanted if f not in fp_by_floor), reverse=True)
+    if not missing:
+        return fp_by_floor
+    out = dict(fp_by_floor)
+    for f in missing:                       # -1 first, so -2 copies -1, and so on
+        above = min((k for k in out if k > f), default=None)
+        if above is not None:
+            out[f] = out[above]
+    return out
+
+
 # --------------------------------------------------------------------------- #
 # Footprint rationalization
 # --------------------------------------------------------------------------- #
@@ -585,6 +614,22 @@ def _carve_interior_core(poly, target_area, facade_lines, angle, setback):
     return core, _mp_clean(poly.difference(core))
 
 
+def _stacked_core(poly, core_above, target_area, facade_lines, angle, setback):
+    """The vertical core continued onto a floor that has none of its own: the
+    neighbouring floor's core where it lands inside ``poly``, so the shaft lines
+    up. When it does not land (a smaller or shifted storey) a fresh interior core
+    of the same size is carved instead. Returns a Polygon or None."""
+    try:
+        c = _largest_piece(_mp_clean(core_above.intersection(poly)))
+    except Exception:
+        c = None
+    if c is not None and c.area >= 0.5 * core_above.area:
+        return c
+    core, _rem = _carve_interior_core(poly, max(target_area, core_above.area),
+                                      facade_lines, angle, setback)
+    return core
+
+
 def _cut_at_angle(poly, frac, angle):
     """Split ``poly`` by ONE straight line into ``(a, b)`` where ``a`` carries
     ~``frac`` of the area. The cut is perpendicular to ``angle`` (deg); ``a`` is the
@@ -611,7 +656,187 @@ def _cut_at_angle(poly, frac, angle):
     return a, b
 
 
-def _bisect_connected(poly, spaces, weights, prefer_angle=0.0):
+def _hub_contact(piece, hub, tol=0.05):
+    """Length (m) of ``hub``'s boundary shared with ``piece`` — how much wall a
+    zone has onto the communal core."""
+    try:
+        return hub.boundary.intersection(piece.buffer(tol)).length
+    except Exception:
+        return 0.0
+
+
+def _hub_doors(piece, hub, door_len, tol=0.05):
+    """How many ``door_len``-wide doors fit on the STRAIGHT walls ``piece`` shares
+    with ``hub``. Each straight run takes ``floor(len / door_len)``: contact that
+    wraps round a corner of the core in two short legs holds no door at all,
+    however long it is in total."""
+    from shapely.geometry import LineString
+    try:
+        shared = hub.boundary.intersection(piece.buffer(tol))
+    except Exception:
+        return 0
+    n = 0
+    for ln in _lines(shared):
+        cc = list(ln.simplify(tol).coords)          # drop near-collinear kinks
+        for i in range(len(cc) - 1):
+            n += int(LineString([cc[i], cc[i + 1]]).length // door_len)
+    return n
+
+
+# Up to this many spaces, the hub-constrained bisection tries EVERY bipartition of
+# them (2^(n-1) - 1); beyond it, only the weight-ordered contiguous splits.
+_HUB_EXHAUSTIVE = 5
+# Half the narrowest strip that still counts as room (m): thinner arms are slivers.
+_MIN_ROOM_HALFWIDTH = 0.4
+# Area slack the hub-constrained cut may take, as a fraction of the SMALLER half's
+# share (so no half moves by more than 5 % of its own area). Tried only when no
+# exactly proportional cut keeps every half connected AND on the hub.
+_HUB_FRAC_SLACK = (0.0, 0.025, -0.025, 0.05, -0.05)
+
+
+def _has_sliver(piece, r=_MIN_ROOM_HALFWIDTH, tol=0.2):
+    """True when ``piece`` has an arm narrower than ``2·r`` holding > ``tol`` m²
+    (morphological opening with mitred joins: square corners survive, slivers
+    vanish)."""
+    try:
+        opened = piece.buffer(-r, join_style=2).buffer(r, join_style=2)
+        return piece.area - opened.area > tol
+    except Exception:
+        return False
+
+
+def _hub_runs(piece, hub, min_len=0.0, tol=0.05):
+    """The STRAIGHT runs of wall ``piece`` shares with ``hub`` (LineStrings at
+    least ``min_len`` long), as ``_hub_doors`` counts them."""
+    from shapely.geometry import LineString
+    try:
+        shared = hub.boundary.intersection(piece.buffer(tol))
+    except Exception:
+        return []
+    out = []
+    for ln in _lines(shared):
+        cc = list(ln.simplify(tol).coords)
+        for i in range(len(cc) - 1):
+            seg = LineString([cc[i], cc[i + 1]])
+            if seg.length >= min_len:
+                out.append(seg)
+    return out
+
+
+def _pivot_cuts(poly, frac, pivot, step=3.0):
+    """Cuts of ``poly`` by a straight line THROUGH ``pivot`` giving one side
+    ``frac`` of the area: ``[(a, b), ...]``, one per direction where it does.
+
+    A cut placed by angle alone (``_cut_at_angle``) lands wherever the area falls,
+    which can miss a short stretch of core wall entirely. Turning a line about a
+    point ON that wall sweeps the area of one side continuously from its share to
+    the complement, so a cut through the point with the exact share always
+    exists — and both halves then keep the wall on either side of it."""
+    from shapely.geometry import Polygon as _P
+    minx, miny, maxx, maxy = poly.bounds
+    R = 2.0 * max(maxx - minx, maxy - miny) + 10.0
+    px, py = pivot.x, pivot.y
+    A = poly.area
+    if A <= 0:
+        return []
+
+    def _side(th):
+        dx, dy = math.cos(th), math.sin(th)
+        nx, ny = -dy, dx
+        hp = _P([(px - dx * R, py - dy * R), (px + dx * R, py + dy * R),
+                 (px + dx * R + nx * R, py + dy * R + ny * R),
+                 (px - dx * R + nx * R, py - dy * R + ny * R)])
+        return poly.intersection(hp)
+
+    ths = [math.radians(d) for d in np.arange(0.0, 360.0, step)]
+    vals = [_side(t).area / A - frac for t in ths]
+    out = []
+    for i in range(len(ths)):
+        t0, v0 = ths[i], vals[i]
+        t1 = ths[i + 1] if i + 1 < len(ths) else ths[0] + 2.0 * math.pi
+        v1 = vals[(i + 1) % len(ths)]
+        if v0 == 0.0 or v0 * v1 < 0:
+            lo, hi, vlo = t0, t1, v0
+            for _ in range(30):
+                if vlo == 0.0:
+                    break
+                mid = (lo + hi) / 2.0
+                vm = _side(mid).area / A - frac
+                if (vlo < 0) == (vm < 0):
+                    lo, vlo = mid, vm
+                else:
+                    hi = mid
+            a = _side(lo)
+            a, b = _mp_clean(a), _mp_clean(poly.difference(a))
+            if a is not None and b is not None:
+                out.append((a, b))
+    return out
+
+
+def _hub_split(sub, sps, wts, hub, min_contact, prefer_angle):
+    """One step of the hub-constrained bisection: the best ``((a, idx_a),
+    (b, idx_b))`` split of ``sub`` among the spaces (see ``_bisect_connected``),
+    or ``None`` when no cut works. Candidates are ranked by: contact rule met,
+    both halves connected and sliver-free, connected, sliver-free, contact ratio,
+    exactness of the area shares, then the most balanced split. Shares are exact
+    unless no exact cut is both connected and on the hub; then the cut may move by
+    up to 5 % of the smaller half's area (``_HUB_FRAC_SLACK``)."""
+    k = len(sps)
+    tot = float(sum(wts)) or 1.0
+    if k <= _HUB_EXHAUSTIVE:
+        groups = [[i for i in range(k - 1) if mask >> i & 1]
+                  for mask in range(1, 1 << (k - 1))]
+    else:
+        order = sorted(range(k), key=lambda i: -wts[i])
+        groups = [order[:m] for m in range(1, k)]
+    groups.sort(key=lambda g: abs(sum(wts[i] for i in g) / tot - 0.5))
+    maj = _major_axis_angle(sub)
+    angles = [prefer_angle, prefer_angle + 90.0, maj, maj + 90.0] \
+        + [x * 7.5 for x in range(24)]
+    best, best_key = None, None
+    for slack in _HUB_FRAC_SLACK:
+        for ga in groups:
+            gb = [i for i in range(k) if i not in ga]
+            share = sum(wts[i] for i in ga) / tot
+            frac = share + slack * min(share, 1.0 - share)
+            if not 0.05 < frac < 0.95:
+                continue
+            for ang in angles:
+                a, b = _cut_at_angle(sub, frac, ang)
+                if a is None or b is None or a.is_empty or b.is_empty:
+                    continue
+                connected = len(_polys(a)) + len(_polys(b)) == 2
+                fat = not (_has_sliver(a) or _has_sliver(b))
+                ratio = min(_hub_doors(a, hub, min_contact) / len(ga),
+                            _hub_doors(b, hub, min_contact) / len(gb))
+                key = (ratio >= 1.0, connected and fat, connected, fat,
+                       min(ratio, 1.0), -abs(slack), -abs(share - 0.5))
+                if best_key is None or key > best_key:
+                    best_key, best = key, ((a, ga), (b, gb))
+                if key[:2] == (True, True):      # least slack, most balanced
+                    return best                  # groups come first
+    # No straight cut placed by angle keeps both halves on the core: turn the cut
+    # about a point of each straight core wall instead (exact shares).
+    for ga in groups:
+        gb = [i for i in range(k) if i not in ga]
+        share = sum(wts[i] for i in ga) / tot
+        for run in _hub_runs(sub, hub, 2.0 * min_contact):
+            for a, b in _pivot_cuts(sub, share, run.interpolate(0.5, normalized=True)):
+                connected = len(_polys(a)) + len(_polys(b)) == 2
+                fat = not (_has_sliver(a) or _has_sliver(b))
+                ratio = min(_hub_doors(a, hub, min_contact) / len(ga),
+                            _hub_doors(b, hub, min_contact) / len(gb))
+                key = (ratio >= 1.0, connected and fat, connected, fat,
+                       min(ratio, 1.0), 0.0, -abs(share - 0.5))
+                if best_key is None or key > best_key:
+                    best_key, best = key, ((a, ga), (b, gb))
+                if key[:2] == (True, True):
+                    return best
+    return best
+
+
+def _bisect_connected(poly, spaces, weights, prefer_angle=0.0, hub=None,
+                      min_contact=0.0, facade_lines=None, min_frontage=0.0):
     """Partition ``poly`` among ``spaces`` into pieces that are BOTH ~proportional
     to ``weights`` in AREA and each a SINGLE CONNECTED polygon — the two properties
     a good thermal zone needs. Recursive area-balanced bisection: at each step the
@@ -620,6 +845,22 @@ def _bisect_connected(poly, spaces, weights, prefer_angle=0.0):
     (``prefer_angle`` — normal to the main façade — is tried first, so ground-floor
     pieces still front the street). Because every cut is complementary the areas
     stay exactly proportional and the floor tiles exactly. Returns ``{id: Polygon}``.
+
+    ``hub`` (the communal core the pieces surround) adds an ACCESS constraint: a
+    cut is only taken when each half keeps room for one ``min_contact``-wide door
+    per space it will hold on its STRAIGHT walls onto the hub (``_hub_doors``), so
+    every final piece touches the core with a wall that fits its entrance door. To find such cuts more groupings of the spaces are
+    tried (every bipartition for up to ``_HUB_EXHAUSTIVE`` spaces, the most
+    balanced first), and halves that are connected and free of slivers narrower
+    than ``2·_MIN_ROOM_HALFWIDTH`` (a thin arm along the core "buys" contact but
+    is no room) are preferred; when nothing meets the contact rule, the cut
+    leaving the most contact per space wins.
+
+    ``facade_lines`` (without a hub) adds a FRONTAGE preference: a cut whose
+    halves each keep ``min_frontage`` of main façade per space they will hold
+    wins over one that is merely connected — so ground-floor shops and garages
+    are cut side by side along the street, not front and back, whatever the
+    lobby or core has taken out of the floor.
     """
     result = {}
 
@@ -628,6 +869,15 @@ def _bisect_connected(poly, spaces, weights, prefer_angle=0.0):
             return
         if len(sps) == 1:
             result[id(sps[0])] = sub
+            return
+        if hub is not None:
+            split = _hub_split(sub, sps, wts, hub, min_contact, prefer_angle)
+            if split is None:                    # degenerate — keep whole piece
+                result[id(sps[0])] = sub
+                return
+            (a, ia), (b, ib) = split
+            _rec(a, [sps[i] for i in ia], [wts[i] for i in ia])
+            _rec(b, [sps[i] for i in ib], [wts[i] for i in ib])
             return
         order = sorted(range(len(sps)), key=lambda i: -wts[i])
         sps = [sps[i] for i in order]
@@ -644,15 +894,19 @@ def _bisect_connected(poly, spaces, weights, prefer_angle=0.0):
         maj = _major_axis_angle(sub)
         cands = [prefer_angle, prefer_angle + 90.0, maj, maj + 90.0] \
             + list(range(0, 180, 15))
-        best, best_n = None, 1 << 30
+        best, best_key = None, None
         for ang in cands:
             a, b = _cut_at_angle(sub, frac, ang)
             if a is None or b is None or a.is_empty or b.is_empty:
                 continue
             n = len(_polys(a)) + len(_polys(b))
-            if n < best_n:
-                best_n, best = n, (a, b)
-            if n == 2:                           # both halves already connected
+            fronted = facade_lines is None or (
+                _facade_frontage(a, facade_lines) >= min_frontage * m
+                and _facade_frontage(b, facade_lines) >= min_frontage * (len(sps) - m))
+            key = (n == 2 and fronted, fronted, -n)
+            if best_key is None or key > best_key:
+                best_key, best = key, (a, b)
+            if key[0]:                           # connected and both on the street
                 break
         if best is None:                         # degenerate — keep whole piece
             result[id(sps[0])] = sub
@@ -1095,6 +1349,9 @@ def _entrance_corridor(communal_poly, floor_poly, door_xy, width, assign):
         qpt = cb.interpolate(cb.project(bpt))           # nearest core boundary pt
         corr = LineString([(qpt.x, qpt.y), (bpt.x, bpt.y)]).buffer(
             width / 2.0, cap_style=2)
+        # A flat end meeting the core at a slant touches it at one point only,
+        # which leaves the lobby in two pieces; round that end so it overlaps.
+        corr = corr.union(qpt.buffer(width / 2.0))
         corr = corr.intersection(floor_poly)
         if corr is None or corr.is_empty:
             return communal_poly, assign
@@ -1642,7 +1899,8 @@ def _specific_postal(postal):
 
 def _partition_floor(floor_poly, gross_poly, present, targets, facade_angle,
                      facade_lines, pool_union, communal_area, major_angle,
-                     street_dir, door_xy, is_ground, min_frontage, corridor_w):
+                     street_dir, door_xy, is_ground, min_frontage, corridor_w,
+                     stack_core=None):
     """Partition one floor into per-space polygons (requirements #1/#3/#4).
 
     Two layouts. When the spaces have distinct, spread-out address anchors (many
@@ -1662,7 +1920,12 @@ def _partition_floor(floor_poly, gross_poly, present, targets, facade_angle,
     to its per-floor area (the sharing weight). Returns ``(assign, communal_poly,
     deficit)`` where ``assign`` maps ``id(space)`` to a (Multi)Polygon and
     ``deficit`` is the set of ``id(space)`` that could not reach ``min_frontage``
-    of main façade."""
+    of main façade.
+
+    ``stack_core`` is the core of the nearest floor that has one. A floor without
+    its own core (shops only, a garage) still lets the stair/lift shaft through:
+    it is carved here when the CAT file gives the floor communal area, and always
+    on the ground floor, where it is joined to the street door as the lobby."""
     from shapely.affinity import rotate as _rot
     assign, deficit = {}, set()
     work = floor_poly
@@ -1717,16 +1980,34 @@ def _partition_floor(floor_poly, gross_poly, present, targets, facade_angle,
     #    garages each reach the street. No central core here.
     if not anchor_occ and (comm_val <= 0.5 or not occ):
         band = occ + noc
+        lobby = None
+        if stack_core is not None and (comm_val > 0.5 or (is_ground and door_xy is not None)):
+            lobby = _stacked_core(work, stack_core, comm_val, facade_lines,
+                                  facade_angle, min_frontage)
+            if lobby is not None and not lobby.is_empty:
+                rest = _mp_clean(work.difference(lobby))
+                if rest is not None and not rest.is_empty:
+                    work = rest
+                else:
+                    lobby = None
         if not band:
-            return assign, None, deficit
+            return assign, lobby, deficit
         regs = _bisect_connected(
-            work, band, [targets.get(id(s), 0.0) for s in band], facade_angle)
+            work, band, [targets.get(id(s), 0.0) for s in band], facade_angle,
+            facade_lines=facade_lines, min_frontage=min_frontage)
         for s in band:
             reg = regs.get(id(s))
             if reg is not None and not reg.is_empty:
                 assign[id(s)] = reg
-                _flag_frontage(id(s), reg)
-        return assign, None, deficit
+        # Ground floor: the corridor from the shaft to the street door is cut out
+        # of the spaces AFTER they are shared out, so it cannot break the street
+        # front into pieces before the split (as on the apartment floors).
+        if lobby is not None and is_ground and door_xy is not None:
+            lobby, assign = _entrance_corridor(lobby, floor_poly, door_xy,
+                                               corridor_w, assign)
+        for s in band:
+            _flag_frontage(id(s), assign.get(id(s)))
+        return assign, lobby, deficit
 
     # 3) RESIDENTIAL floor with a communal core. Parking (if any) is carved first as
     #    a façade-fronting block (its vehicle door reaches the street); the dwellings
@@ -1783,8 +2064,11 @@ def _partition_floor(floor_poly, gross_poly, present, targets, facade_angle,
             core_poly, ring = core, rem
     communal_poly = core_poly
 
+    # Every dwelling must reach the core: it is the only way in (one entrance
+    # door per unit, onto the landing).
     regs = _bisect_connected(
-        ring, occ, [targets.get(id(s), 0.0) for s in occ], facade_angle)
+        ring, occ, [targets.get(id(s), 0.0) for s in occ], facade_angle,
+        hub=core_poly, min_contact=_UNIT_DOOR_SIZE[0] + 0.3)
     for s in occ:
         reg = regs.get(id(s))
         if reg is not None and not reg.is_empty:
@@ -1800,7 +2084,8 @@ def _partition_floor(floor_poly, gross_poly, present, targets, facade_angle,
 
 
 def _layout_building(ufp, unit_spaces, facade_lines, communal_by_floor, info,
-                     door_xy, ground_floor, min_frontage, corridor_w, pool_union):
+                     door_xy, ground_floor, min_frontage, corridor_w, pool_union,
+                     facade_by_floor=None):
     """Tile ONE physical building into vertical space COLUMNS, cut PERPENDICULAR to
     its main façade and ALIGNED across floors.
 
@@ -1860,13 +2145,43 @@ def _layout_building(ufp, unit_spaces, facade_lines, communal_by_floor, info,
     column_like = max_pf > 0 and len(all_refs) <= 1.5 * max_pf
 
     if not column_like:
-        for fl in floors:
+        # Floors that carry their own core first: the others (a ground floor of
+        # shops, a garage basement) then take the stair/lift shaft from the nearest
+        # of them, so the core runs continuously from the lowest storey up.
+        def _has_core(fl):
+            return (communal_by_floor.get(fl, 0.0) > 0.5
+                    and any(s.get("kind") == "occupied"
+                            for s in col_spaces if fl in s["floors"]))
+        core_at = {}
+        for fl in sorted(floors, key=lambda f: not _has_core(f)):
             comp = fp_use.get(fl)
             present = [s for s in col_spaces if fl in s["floors"]]
-            if comp is None or comp.is_empty or not present:
+            if comp is None or comp.is_empty:
                 continue
+            if not present:
+                # Floor area the CAT file gives to no one (a set-back top storey,
+                # machine rooms, storage rooms) is the building's common elements:
+                # an unconditioned communal zone, rather than a hole in the model.
+                comm_pieces.setdefault(fl, []).append(comp)
+                continue
+            stack = None
+            if core_at and not _has_core(fl):
+                near = min(core_at, key=lambda f: (abs(f - fl), f == ground_floor))
+                stack = core_at[near]
             major = _major_axis_angle(comp)
-            fangle = _facade_angle(facade_lines, fallback=major)
+            # This floor's own main façade: the street front of a ground floor
+            # can differ from the storeys above (a party wall below, a façade
+            # above), and frontage claimed on the wrong one is no frontage at all.
+            fl_lines = facade_lines
+            own = (facade_by_floor or {}).get(fl)
+            if own is not None and facade_lines is not None:
+                try:
+                    cl = own.intersection(comp.buffer(2.0))
+                    if not cl.is_empty:
+                        fl_lines = cl
+                except Exception:
+                    pass
+            fangle = _facade_angle(fl_lines, fallback=major)
             occ_ids = {id(s) for s in present if s.get("kind") == "occupied"}
             base = {id(s): max(float(s.get("area") or 0.0) / max(1, len(s["floors"])), 0.0)
                     for s in present}
@@ -1878,8 +2193,9 @@ def _layout_building(ufp, unit_spaces, facade_lines, communal_by_floor, info,
                              if (sid in occ_ids and priv > 1e-9) else base[sid])
                        for sid in base}
             a_fl, c_fl, d_fl = _partition_floor(
-                comp, comp, present, targets, fangle, facade_lines, pool_union, cc,
-                major, None, door_xy, fl == ground_floor, min_frontage, corridor_w)
+                comp, comp, present, targets, fangle, fl_lines, pool_union, cc,
+                major, None, door_xy, fl == ground_floor, min_frontage, corridor_w,
+                stack_core=stack)
             for s in present:
                 p = a_fl.get(id(s))
                 if p is not None and not getattr(p, "is_empty", True):
@@ -1888,6 +2204,8 @@ def _layout_building(ufp, unit_spaces, facade_lines, communal_by_floor, info,
                     deficit.add(id(s))
             if c_fl is not None and not c_fl.is_empty:
                 comm_pieces.setdefault(fl, []).append(c_fl)
+                if _has_core(fl):
+                    core_at[fl] = c_fl
         for fl, pieces in comm_pieces.items():
             g = unary_union(pieces)
             if g is not None and not g.is_empty:
@@ -2032,6 +2350,8 @@ def synthesize_space_geometry(row, simplify_tol=0.3, cat_shrink=None,
     spaces = _zones_from_thermal_zones(row) or _building_spaces(row)
     if not spaces:
         return []
+    communal = _communal_area_by_floor(row)
+    fp_raw = _with_missing_basements(fp_raw, spaces, communal)
 
     # A cadastral reference can hold SEVERAL physical buildings (detached / semi-
     # detached blocks). Each is a "unit"; the building spaces must be distributed
@@ -2069,7 +2389,6 @@ def synthesize_space_geometry(row, simplify_tol=0.3, cat_shrink=None,
 
     pools = _pool_geoms(row)
     pool_union = unary_union(pools) if pools else None
-    communal = _communal_area_by_floor(row)
     facade_by_floor = _facade_lines_by_floor(row)
     all_facade = (unary_union([g for g in facade_by_floor.values()])
                   if facade_by_floor else None)
@@ -2101,7 +2420,10 @@ def synthesize_space_geometry(row, simplify_tol=0.3, cat_shrink=None,
     unit_fp = {u: _rationalize_floors(m, simplify_tol) for u, m in unit_fp_raw.items()}
 
     floors_all = sorted(fp_raw)
-    ground_floor = floors_all[0] if floors_all else 0
+    # The street-level storey, not the lowest one: a basement is never where the
+    # entrance is.
+    ground_floor = min((f for f in floors_all if f >= 0),
+                       default=floors_all[0] if floors_all else 0)
     floor_priv = {fl: sum(_base(s) for s in spaces if fl in s["floors"]
                           and s["kind"] == "occupied" and not _is_pool(s))
                   for fl in floors_all}
@@ -2112,12 +2434,20 @@ def synthesize_space_geometry(row, simplify_tol=0.3, cat_shrink=None,
         if not ufp or not u_spaces:
             continue
         # This building's share of each floor's communal (pro-rata by occupied area).
+        # A floor with no dwellings (a garage basement) shares its communal area
+        # among the buildings that have spaces on it.
         unit_comm = {}
         for fl in ufp:
             up = sum(_base(s) for s in u_spaces if fl in s["floors"]
                      and s["kind"] == "occupied" and not _is_pool(s))
-            unit_comm[fl] = (communal.get(fl, 0.0) * up / floor_priv[fl]
-                             if floor_priv.get(fl, 0.0) > 1e-9 else 0.0)
+            if floor_priv.get(fl, 0.0) > 1e-9:
+                unit_comm[fl] = communal.get(fl, 0.0) * up / floor_priv[fl]
+            elif any(fl in s["floors"] for s in u_spaces):
+                n_here = len({unit_of_space.get(id(s)) for s in spaces
+                              if fl in s["floors"]}) or 1
+                unit_comm[fl] = communal.get(fl, 0.0) / n_here
+            else:
+                unit_comm[fl] = 0.0
         # This building's main-façade lines (drive the perpendicular cut axis).
         ufp_union = unary_union(list(ufp.values()))
         ufacade = None
@@ -2130,7 +2460,8 @@ def synthesize_space_geometry(row, simplify_tol=0.3, cat_shrink=None,
 
         a_u, c_u, d_u = _layout_building(
             ufp, u_spaces, ufacade, unit_comm, info, door_xy, ground_floor,
-            _MIN_FACADE_FRONTAGE, _CORRIDOR_WIDTH, pool_union)
+            _MIN_FACADE_FRONTAGE, _CORRIDOR_WIDTH, pool_union,
+            facade_by_floor=facade_by_floor)
 
         for s in u_spaces:
             m = a_u.get(id(s))
@@ -2643,10 +2974,14 @@ def _add_horizontal(idf, name, stype, zone, poly, z, bc, bc_obj, down):
     excludes the voids. When that splits an inter-zone adjacency into several
     pieces, the paired surface's BC object is suffixed identically — both sides
     triangulate the SAME polygon deterministically, so piece i pairs with piece
-    i (keeping floor↔ceiling adjacency resolvable)."""
-    poly = orient(_clean(poly), sign=1.0)
-    if poly is None:
+    i (keeping floor↔ceiling adjacency resolvable). EVERY piece of a
+    MultiPolygon is kept: a roof that falls apart around a narrower storey above
+    is several pieces, and keeping only the largest left the rest unroofed."""
+    pieces = [orient(g, sign=1.0) for g in _polys(_mp_clean(poly))
+              if g.geom_type == "Polygon"]
+    if not pieces:
         return
+    poly = pieces[0] if len(pieces) == 1 else MultiPolygon(pieces)
     rings = [r for r in _horizontal_rings(poly) if len(r) >= 3]
     multi = len(rings) > 1
     for n, ring in enumerate(rings):
@@ -2710,11 +3045,11 @@ def build_energy_model(gdf, building_reference, wd=None, output_path=None,
         building — below its horizon from every vantage, in the N/NE/NW sector
         (no direct sun in the northern hemisphere), or hidden behind a nearer
         panel (``_filter_relevant_shading``). The building's own self-shading
-        (``CatShade_*``, balconies, awnings, reveals) is always kept. ``None``
+        (balconies, awnings, reveals) is always kept. ``None``
         (default) follows ``shading.neighbours.filter`` in the config.
     max_shading : hard cap on the neighbour panels surviving the filter, largest
-        first (E+ runtime grows with panel count); ``None`` = no cap, default
-        follows ``shading.neighbours.max_panels``.
+        first (E+ runtime grows with panel count); ``None`` or ``-1`` = no cap,
+        default follows ``shading.neighbours.max_panels``.
 
     Both are applied **here, as the model is built**, so the ``.idf`` written to
     ``output_path``, the geometry :func:`plot_idf_geometry` draws and the panels
@@ -2794,16 +3129,6 @@ def build_energy_model(gdf, building_reference, wd=None, output_path=None,
     eff_gfh = utils.effective_ground_floor_height(
         _n_floors_ag, ground_floor_height, floor_height, row.get("building_use"))
 
-    # The zones were already tiled over the shrunk footprint in synthesis; here
-    # we only need the leftover setback (gross − walled) per floor, emitted as
-    # self-shading, from the SAME shared volumetry.
-    cat_remainders = {}
-    if cat_shrink:
-        try:
-            _w, _g, cat_remainders, _dy = _walled_footprint_by_floor(row, buffer_distance)
-        except Exception as _e:
-            sys.stderr.write(f"  cat-shrink: skipped ({_e})\n")
-
     # One EnergyPlus zone per (space, floor) prism; the thermal-zone identity
     # (``br__thermal_zones`` reference/zone_id) is kept in the name so a
     # multi-floor dwelling → stacked zones sharing that identity with inter-floor
@@ -2831,9 +3156,6 @@ def build_energy_model(gdf, building_reference, wd=None, output_path=None,
         idf, row, zone_meta, floor_height, eff_gfh, origin=(ox, oy))
     # Neighbour shading obstructions (same as the 3-D plot's shade panels).
     n_shade = _add_shading(idf, shadows, ox, oy, floor_height, eff_gfh)
-    # Footprint area not covered by the (shrunk) walled zones → self-shading.
-    if cat_remainders:
-        _add_cat_shading(idf, cat_remainders, ox, oy, eff_gfh, floor_height)
 
     # Resolve the per-building window-to-wall ratio (constant default, or a
     # predictor via ``wwr_model``).
@@ -2850,6 +3172,11 @@ def build_energy_model(gdf, building_reference, wd=None, output_path=None,
         _add_entry_doors(idf, anchor, zone_meta, skip_walls=party_walls)
     except Exception as _e:
         sys.stderr.write(f"  doors: could not place entrance doors ({_e})\n")
+    # Each unit's own entrance: one door onto the communal core.
+    try:
+        _add_unit_doors(idf, zone_meta, main_facade_walls=main_facade_walls)
+    except Exception as _e:
+        sys.stderr.write(f"  doors: could not place unit doors ({_e})\n")
 
     # Realistic windows: equally-spaced square panes sized to meet the WWR
     # (~one per ``area_per_window`` m² of glazing), skipping parking façades,
@@ -3072,18 +3399,33 @@ def _refine_exterior_bcs(idf, row, zone_meta, floor_height, ground_floor_height,
         temperature) → Adiabatic, no heat transfer, window/door-free (returned so
         windows/doors skip it); gets the HC_PartyWall construction via the
         Adiabatic BC mapping;
-      * ``terrain_contact`` → Ground;
+      * ``terrain_contact`` → Ground, as is every wall wholly below z = 0;
       * ``main_facade`` (or unmatched) → left Outdoors (gets windows).
     ``origin`` (ox, oy) matches the local-origin shift of the surfaces. Returns
     ``(party_wall_names, main_facade_names)`` — the latter are the street-facing
-    exterior walls (used for balconies + commercial glazing)."""
+    exterior walls (used for balconies + commercial glazing). The ``patios``
+    walls stay Outdoors with windows; their names are recorded on the IDF as
+    ``_hc_patio_walls`` so the awnings and persianas skip them
+    (``_patio_wall_names``)."""
     from shapely import affinity
     from shapely.geometry import LineString
     party_names = set()
     main_facade_names = set()
+    patio_names = set()
+    idf._hc_patio_walls = patio_names
+    # A wall wholly below street level is in the earth whatever the typing says
+    # (a basement the cadastral geometry does not know about has no typing at all).
+    for srf in idf.idfobjects["BUILDINGSURFACE:DETAILED"]:
+        if (srf.Surface_Type == "Wall"
+                and srf.Outside_Boundary_Condition.lower() == "outdoors"
+                and max(float(c[2]) for c in srf.coords) <= 1e-3):
+            srf.Outside_Boundary_Condition = "Ground"
+            srf.Outside_Boundary_Condition_Object = ""
+            srf.Sun_Exposure = "NoSun"
+            srf.Wind_Exposure = "NoWind"
     typed_raw = _typed_wall_segments(row)
     if not typed_raw:
-        return party_names
+        return party_names, main_facade_names
     ox, oy = origin
     # Buffer each typed segment for hit-testing, in the surfaces' local origin.
     typed = {}
@@ -3114,9 +3456,11 @@ def _refine_exterior_bcs(idf, row, zone_meta, floor_height, ground_floor_height,
         best_t = max(overlaps, key=overlaps.get) if overlaps else None
         if best_t is not None and overlaps[best_t] < 0.3 * wl:
             best_t = None                             # no dominant type
-        if best_t in (None, "main_facade"):
+        if best_t in (None, "main_facade", "patios"):
             if best_t == "main_facade":
                 main_facade_names.add(srf.Name)       # street-facing → balconies
+            elif best_t == "patios":
+                patio_names.add(str(srf.Name))        # light well → no awning/persiana
             continue                                  # stays Outdoors + windows
         if best_t == "party_wall":
             srf.Outside_Boundary_Condition = "Adiabatic"   # neighbour at similar T
@@ -3206,193 +3550,8 @@ def _floor_at_z(z, ground_floor_height, floor_height):
 
 
 # --------------------------------------------------------------------------- #
-# CAT-area shrink: walls follow the CAT built area, the rest becomes shading
+# Envelope walls of the zone volumetry (drawn by the 3-D plot)
 # --------------------------------------------------------------------------- #
-def _cat_area_by_floor(row):
-    """Target walled area per floor (m²) = building-spaces area of that floor PLUS
-    its communal share, i.e. the sum of ``area_with_communals`` per floor, summed
-    over uses, EXCLUDING open-air pools (their ``Sports facilities`` area is
-    OtherConstruction, not walled). This is the restriction the CAT shrink erodes
-    the footprint toward.
-
-    Prefers the direct per-floor total ``br__area_with_communals_by_floor``;
-    falls back to reconstructing it from
-    ``br__mean_building_space_area_with_communals_by_floor`` × space count
-    (``br__building_spaces_by_floor``) when the direct column is absent."""
-    drop_sports = len(_pool_geoms(row)) > 0
-    out = {}
-
-    direct = row.get("br__area_with_communals_by_floor")
-    if isinstance(direct, dict) and direct:
-        for use, by_fl in direct.items():
-            if drop_sports and _use_category(use) == "sports":
-                continue
-            if not isinstance(by_fl, dict):
-                continue
-            for fl, a in by_fl.items():
-                try:
-                    out[int(fl)] = out.get(int(fl), 0.0) + float(a)
-                except (TypeError, ValueError):
-                    continue
-        return out
-
-    mean = row.get("br__mean_building_space_area_with_communals_by_floor")
-    if not isinstance(mean, dict):
-        return {}
-    counts = row.get("br__building_spaces_by_floor")
-    for use, by_fl in mean.items():
-        if drop_sports and _use_category(use) == "sports":
-            continue
-        if not isinstance(by_fl, dict):
-            continue
-        cnt_use = counts.get(use, {}) if isinstance(counts, dict) else {}
-        for fl, m in by_fl.items():
-            try:
-                c = float(cnt_use.get(fl, 1) or 1) if isinstance(cnt_use, dict) else 1.0
-                out[int(fl)] = out.get(int(fl), 0.0) + float(m) * c
-            except (TypeError, ValueError):
-                continue
-    return out
-
-
-def _fixed_wall_union_by_floor(row):
-    """{floor: union of adiabatic + party_wall segment geometries} from the typed
-    ``br__wall_segments`` — the walls abutting/facing a neighbour, which must stay
-    ANCHORED to the footprint boundary (never moved by the CAT shrink)."""
-    typed = _typed_wall_segments(row)
-    out = {}
-    for fl, items in typed.items():
-        geoms = [g for g, t in items if t in ("party_wall", "adiabatic")]
-        if geoms:
-            out[fl] = unary_union(geoms)
-    return out
-
-
-def _walled_outline(footprint, d, fixed_union=None):
-    """Footprint eroded inward by ``d`` (mitre join), but with the band along the
-    ``fixed_union`` edges (adiabatic/party walls) restored to the footprint
-    boundary so those walls don't move. Returns a cleaned polygon (or None)."""
-    eroded = _clean(footprint.buffer(-d, join_style=2))
-    if eroded is None or eroded.is_empty:
-        return None
-    if fixed_union is not None and not fixed_union.is_empty:
-        band = footprint.difference(eroded)              # the d-wide perimeter ring
-        restore = band.intersection(fixed_union.buffer(d + 0.5))
-        if not restore.is_empty:
-            eroded = _clean(unary_union([eroded, restore]))
-    if eroded is None:
-        return None
-    return _clean(eroded.simplify(0.05, preserve_topology=True))
-
-
-def _solve_erosion(poly, target_area, cap, fixed_union=None, tol=0.5, iters=40):
-    """Smallest inward buffer distance d∈[0, cap] (m) whose anchored walled
-    outline (``_walled_outline``) has area ≈ ``target_area``. Walled area is
-    monotone-decreasing in d, so binary search. Returns ``cap`` if even the max
-    erosion cannot reach the target."""
-    if cap <= 0:
-        return 0.0
-
-    def _area(d):
-        w = _walled_outline(poly, d, fixed_union)
-        return w.area if w is not None else 0.0
-
-    if _area(cap) > target_area:
-        return cap
-    lo, hi = 0.0, cap
-    for _ in range(iters):
-        mid = (lo + hi) / 2.0
-        a = _area(mid)
-        if abs(a - target_area) < tol:
-            return mid
-        if a > target_area:
-            lo = mid
-        else:
-            hi = mid
-    return (lo + hi) / 2.0
-
-
-def _walled_footprint_by_floor(row, buffer_distance):
-    """The SINGLE shrunk volumetry shared by the 3-D plot and the EnergyPlus
-    model. Aligns the walled area to the CAT built area per floor with a NEGATIVE
-    BUFFER (inward wall offset): adiabatic/party/terrain walls (from
-    ``br__wall_segments``) and patio rings stay ANCHORED to the footprint
-    boundary; only the free façades (main_facade / patio) move inward. When the
-    building has any such fixed edge the block is NOT shifted; otherwise the
-    freestanding block is shifted north by min(erosion)/2 (≤ erosion, so it stays
-    inside the footprint), uniformly across floors so they stay aligned.
-
-    Returns ``(walled_by_floor, gross_by_floor, remainders, dy)``:
-    ``walled_by_floor[fl]`` the shrunk+shifted footprint (only for floors that
-    were actually eroded), ``gross_by_floor[fl]`` the rationalized gross
-    footprint, ``remainders[fl]`` the setback shade (gross − walled, pools
-    removed), ``dy`` the north shift. Independent of the synthesized zones so
-    every consumer converges on the same geometry."""
-    from shapely import affinity
-    from shapely.geometry import LineString
-    fp = _rationalize_floors(_footprints_by_floor(row))
-    cat = _cat_area_by_floor(row)
-    pools = _pool_geoms(row)
-    pool_u = unary_union(pools) if pools else None
-    fixed_by_floor = _fixed_wall_union_by_floor(row)      # party + adiabatic
-
-    def _floor_fixed(fl, gross):
-        """Anchored boundaries for a floor: party/adiabatic walls PLUS the
-        footprint's interior rings (patios) — a negative buffer would otherwise
-        GROW the patios inward, wiping out the surrounding thermal zones."""
-        parts = []
-        fx = fixed_by_floor.get(fl)
-        if fx is not None and not fx.is_empty:
-            parts.append(fx)
-        for r in gross.interiors:                        # patio voids
-            parts.append(LineString(r.coords))
-        return unary_union(parts) if parts else None
-
-    # Pass 1 — per-floor anchored erosion outline (None where CAT not lower).
-    plan = {}                                            # fl -> (gross, walled|None, d)
-    any_fixed = False
-    for fl in sorted(fp):
-        gross = fp.get(fl)
-        if gross is None or gross.is_empty:
-            continue
-        ca = cat.get(fl)
-        fx = _floor_fixed(fl, gross)
-        if fx is not None:
-            any_fixed = True
-        if not ca or ca <= 0 or ca >= gross.area:
-            plan[fl] = (gross, None, 0.0)                # CAT not lower → no shrink
-            continue
-        d = _solve_erosion(gross, ca, buffer_distance, fixed_union=fx)
-        if d < 0.05:                                     # negligible → no shrink
-            plan[fl] = (gross, None, 0.0)
-            continue
-        walled = _walled_outline(gross, d, fixed_union=fx)
-        plan[fl] = (gross, walled, d if (walled and not walled.is_empty) else 0.0)
-
-    gross_by_floor = {fl: g for fl, (g, _w, _d) in plan.items()}
-    if not plan:
-        return {}, gross_by_floor, {}, 0.0
-    # Freestanding buildings (no anchored wall/patio): shift north to leave a
-    # southern setback; min(d)/2 keeps the shift inside every floor's erosion
-    # headroom and uniform across floors. Anchored buildings are not shifted.
-    eroded = [d for (_g, w, d) in plan.values() if w is not None and d > 0]
-    dy = 0.0 if (any_fixed or not eroded) else min(eroded) / 2.0
-
-    walled_by_floor, remainders = {}, {}
-    for fl, (gross, walled, _d) in plan.items():
-        if walled is None or walled.is_empty:
-            continue                                     # no erosion on this floor
-        walled_sh = affinity.translate(walled, yoff=dy) if dy else walled
-        walled_by_floor[fl] = walled_sh
-        # Shades use the FULL footprint minus the (shifted) walled area.
-        rem = _clean(gross.difference(walled_sh.buffer(0.01)))
-        if rem is not None and pool_u is not None:
-            rem = _clean(rem.difference(pool_u))
-        if rem is not None and not rem.is_empty and rem.area > 0.5:
-            remainders[fl] = rem
-    return walled_by_floor, gross_by_floor, remainders, dy
-
-
 def _lines_from_boundary(geom):
     """Yield LineStrings from a polygon boundary or a difference thereof
     (handles LinearRing, LineString, and Multi* / GeometryCollection)."""
@@ -3407,80 +3566,107 @@ def _lines_from_boundary(geom):
             yield from _lines_from_boundary(g)
 
 
-def shrunk_wall_segments(row, buffer_distance=None, cat_shrink=None):
-    """``br__wall_segments`` transformed to the shrunk single volumetry used by
-    both the 3-D plot (``utils.plot_building_3d_geometry`` Layer 3) and the
-    EnergyPlus model, so the plotted envelope coincides with the thermal zones.
+def envelope_wall_segments(row, zones=None, tol=0.3):
+    """``br__wall_segments`` matched to the thermal zones, as drawn by
+    ``utils.plot_building_3d_geometry``: one envelope, the same as the
+    EnergyPlus model's.
 
-    Party/adiabatic/terrain_contact walls stay ANCHORED (unchanged); the free
-    main_facade/patio walls are replaced by the boundary of the shrunk (walled)
-    footprint where it does not run along an anchored wall. Floors that are not
-    eroded keep their original segments. Returns the same record shape as
-    ``br__wall_segments`` ({geometry, type, floor}); returns the input unchanged
-    when shrinking is disabled or unavailable."""
-    segs_in = row.get("br__wall_segments")
-    if not isinstance(segs_in, (list, tuple)) or not segs_in:
-        return segs_in
-    do_shrink = _CAT_AREA_SHRINK if cat_shrink is None else cat_shrink
-    bd = _BUFFER_DISTANCE if buffer_distance is None else buffer_distance
-    if not do_shrink:
-        return list(segs_in)
-    try:
-        walled_by_floor, _gross, _rem, _dy = _walled_footprint_by_floor(row, bd)
-    except Exception:
-        return list(segs_in)
-    if not walled_by_floor:
-        return list(segs_in)
-    typed = _typed_wall_segments(row)                     # {fl: [(LineString, type)]}
-    anchored_types = ("party_wall", "adiabatic", "terrain_contact")
+    The zones tile each storey's gross footprint, which the inferred segments
+    trace, so those are kept — minus any stretch running INSIDE the storey's
+    zones (more than ``tol`` m from their outline), which is an interior wall,
+    not envelope. Stretches of the zones' outline that no segment covers (a
+    synthesized basement, an unregistered storey) are added: ``terrain_contact``
+    below ground, otherwise the type of the segment they run along on the nearest
+    storey that has one, else ``main_facade``. ``zones`` defaults to
+    ``synthesize_space_geometry(row)``. Same record shape as ``br__wall_segments``
+    ({geometry, type, floor})."""
+    from collections import defaultdict
+    from shapely.geometry import LineString
+    segs = [s for s in (row.get("br__wall_segments") or [])
+            if isinstance(s, dict) and s.get("geometry") is not None]
+    if zones is None:
+        try:
+            zones = synthesize_space_geometry(row)
+        except Exception:
+            zones = []
+    zone_polys = defaultdict(list)
+    for z in zones or []:
+        if z.get("is_pool"):
+            continue
+        for fl, p in (z.get("floor_polys") or {}).items():
+            if p is not None and not p.is_empty:
+                zone_polys[int(fl)].append(p)
+    seg_floor = defaultdict(list)
+    for s in segs:
+        try:
+            seg_floor[int(s.get("floor", 0))].append(s)
+        except (TypeError, ValueError):
+            seg_floor[0].append(s)
+
+    def _type_along(edge, fl):
+        """Type of the segment ``edge`` runs along on the nearest storey."""
+        if fl < 0:
+            return "terrain_contact"
+        for f in sorted(seg_floor, key=lambda f: (abs(f - fl), -f)):
+            best, best_len = None, 0.5 * edge.length
+            for s in seg_floor[f]:
+                ov = edge.intersection(s["geometry"].buffer(tol + 0.2)).length
+                if ov > best_len:
+                    best, best_len = s.get("type"), ov
+            if best is not None:
+                return best
+        return "main_facade"
+
     out = []
-    seen_floors = set()
-    for fl, items in typed.items():
-        seen_floors.add(fl)
-        walled = walled_by_floor.get(fl)
-        anchored = [g for g, t in items if t in anchored_types]
-        for g, t in items:
-            if t in anchored_types:
-                out.append({"geometry": g, "type": t, "floor": fl})
-        if walled is None or walled.is_empty:
-            for g, t in items:                            # floor not eroded → keep free walls
-                if t not in anchored_types:
-                    out.append({"geometry": g, "type": t, "floor": fl})
-            continue
-        bnd = walled.boundary
-        fx = unary_union(anchored) if anchored else None
-        if fx is not None and not fx.is_empty:
-            bnd = bnd.difference(fx.buffer(0.5))
-        for ls in _lines_from_boundary(bnd):
-            if ls.length > 0.1:
-                out.append({"geometry": ls, "type": "main_facade", "floor": fl})
-    # Eroded floors with no typed segments → the whole outline is free façade.
-    for fl, walled in walled_by_floor.items():
-        if fl in seen_floors or walled is None or walled.is_empty:
-            continue
-        for ls in _lines_from_boundary(walled.boundary):
-            if ls.length > 0.1:
-                out.append({"geometry": ls, "type": "main_facade", "floor": fl})
+    for fl, items in seg_floor.items():
+        if fl not in zone_polys:
+            out.extend({"geometry": s["geometry"], "type": s.get("type"),
+                        "floor": fl} for s in items)
+    for fl, polys in sorted(zone_polys.items()):
+        u = unary_union(polys).buffer(0)
+        inner = u.buffer(-tol)
+        kept = []
+        for s in seg_floor.get(fl, []):
+            g = s["geometry"]
+            min_len = 0.1
+            if not inner.is_empty and g.intersects(inner):
+                g = g.difference(inner)
+                min_len = 2 * tol + 0.1      # drop the stubs left where it met the outline
+            for ls in _lines_from_boundary(g):
+                if ls.length > min_len:
+                    kept.append(ls)
+                    out.append({"geometry": ls, "type": s.get("type"), "floor": fl})
+        # Outline stretches no segment runs along. Only segments PARALLEL to an
+        # edge cover it — a buffer around a perpendicular one would also eat
+        # ``tol`` off the edge at every corner.
+        pieces = [(a[:2], b[:2]) for ls in kept for a, b in
+                  zip(list(ls.coords)[:-1], list(ls.coords)[1:])]
+        for ls in _lines_from_boundary(u.boundary):
+            cs = list(ls.coords)
+            for c0, c1 in zip(cs[:-1], cs[1:]):
+                e = LineString([c0[:2], c1[:2]])
+                if e.length <= 0.1:
+                    continue
+                ex, ey = (c1[0] - c0[0]) / e.length, (c1[1] - c0[1]) / e.length
+                cover = []
+                for a, b in pieces:
+                    L = math.hypot(b[0] - a[0], b[1] - a[1])
+                    if L > 1e-9 and abs(ex * (b[1] - a[1]) - ey * (b[0] - a[0])) / L < 0.17:
+                        sg = LineString([a, b])
+                        if sg.distance(e) <= tol:
+                            cover.append(sg.buffer(tol, cap_style=2))
+                rest = e.difference(unary_union(cover)) if cover else e
+                for r in _lines_from_boundary(rest):
+                    if r.length > 0.1:
+                        out.append({"geometry": r, "type": _type_along(r, fl),
+                                    "floor": fl})
     return out
 
 
-def _add_cat_shading(idf, remainders, ox, oy, ground_floor_height, floor_height):
-    """Emit the footprint-minus-walled remainder of each floor as a horizontal
-    overhang at the TOP of that floor (z1) — it represents the slab/balcony of
-    the floor above projecting over the setback, which shades that floor's
-    windows. Placing it at the floor top (not the bottom slab) avoids a
-    meaningless shade lying on the ground at z=0."""
-    from shapely import affinity
-    n = 0
-    for fl, rem in sorted(remainders.items()):
-        _z0, z1 = _floor_z(fl, ground_floor_height, floor_height)
-        rem_local = affinity.translate(rem, xoff=-ox, yoff=-oy)
-        for ring in _horizontal_rings(rem_local):
-            o = idf.newidfobject("SHADING:BUILDING:DETAILED",
-                                 Name=f"CatShade_F{fl}_{n}")
-            o.setcoords([(x, y, z1) for (x, y) in ring])
-            n += 1
-    return n
+def shrunk_wall_segments(row, buffer_distance=None, cat_shrink=None):
+    """Former name of :func:`envelope_wall_segments` (the CAT-area shrink it
+    applied is retired: the zones tile the gross footprint)."""
+    return envelope_wall_segments(row)
 
 
 # --------------------------------------------------------------------------- #
@@ -3623,15 +3809,19 @@ def _add_facade_shading(idf, row, zone_meta, main_facade_walls):
 
     Balconies: a horizontal slab at each upper residential main-façade wall's floor
     level, its projection depth and along-façade length growing with the
-    construction period (old → short/shallow, modern → deep/full-width); the wall's
-    windows are raised to the configured balcony-door height (2 m). Awnings: a small
-    overhang (+ outer drop) over each E/SE/S/SW/W window WITHOUT a balcony, adopted
-    with a probability driven by area income and dwelling conservation state — drawn
-    ONCE PER FAÇADE COLUMN (``shading.awning.adoption_scope``), so the stack of
-    windows at one façade XY is awninged consistently on every floor instead of
-    flickering storey by storey; on a balcony wall the awning sits at the balcony's
-    outer edge instead. All are
-    ``Shading:Building:Detailed`` panels. Config: ``shading`` in energy_config.yaml.
+    construction period (old → short, modern → full-width). Only the windows that
+    open ONTO the slab — centre within its span, at most ``balcony.max_doors``,
+    nearest the balcony's centre first — become balcony doors (balconeras) of the
+    configured height (2 m); the wall's other windows stay ordinary windows.
+    Awnings: an inclined overhang over each E/SE/S/SW/W window that is not a
+    balcony door, adopted with a probability driven by area income and dwelling
+    conservation state — drawn ONCE PER FAÇADE COLUMN
+    (``shading.awning.adoption_scope``), so the stack of windows at one façade XY
+    is awninged consistently on every floor instead of flickering storey by
+    storey. A top-floor balcony door (no balcony above to shade it) gets a
+    horizontal canopy of the balcony's depth instead. Windows on PATIO walls
+    (``_patio_wall_names``) get no awning. All are ``Shading:Building:Detailed``
+    panels. Config: ``shading`` in energy_config.yaml.
     """
     cfg = _SHADING or {}
     bcfg = cfg.get("balcony", {}) or {}
@@ -3641,6 +3831,7 @@ def _add_facade_shading(idf, row, zone_meta, main_facade_walls):
     depth = float(bp.get("depth", 0.0) or 0.0)
     length_fraction = float(bp.get("length_fraction", 0.0) or 0.0)
     win_h = float(bcfg.get("window_height", 2.0) or 2.0)
+    max_doors = int(bcfg.get("max_doors", 2) or 0)
     balcony_on = bool(bcfg.get("enabled", True)) and depth > 0 and length_fraction > 0
 
     # Awning adoption = clamp(income / income_reference) × conservation weight.
@@ -3708,6 +3899,8 @@ def _add_facade_shading(idf, row, zone_meta, main_facade_walls):
         if str(getattr(w, "Surface_Type", "")).lower() == "window":
             windows_by_wall.setdefault(w.Building_Surface_Name, []).append(w)
 
+    patio_walls = _patio_wall_names(idf)
+
     def _shade(name, coords, transmit=clear):
         o = idf.newidfobject("SHADING:BUILDING:DETAILED", Name=name)
         o.setcoords(coords)
@@ -3715,6 +3908,7 @@ def _add_facade_shading(idf, row, zone_meta, main_facade_walls):
         return o
 
     n_balc = n_awn = 0
+    door_names = set()
     # Balconies + awnings + blinds are RESIDENTIAL only (req #1). Iterate every
     # residential exterior wall (blinds go on all their windows; balconies only on
     # the street main façade; awnings on E/S/W windows without a balcony).
@@ -3762,9 +3956,21 @@ def _add_facade_shading(idf, row, zone_meta, main_facade_walls):
                    [(il[0], il[1], z0), (ir[0], ir[1], z0),
                     (orr[0], orr[1], z0), (ol[0], ol[1], z0)], transmit="")  # opaque slab
             n_balc += 1
-            for w in wins:                          # → 2 m balcony doors
-                _reshape_window_height(w, ux, uy, z0, win_h)
+            # Balcony doors: the windows whose centre lies over the slab, nearest
+            # its centre first, up to max_doors. The rest stay ordinary windows.
+            on_slab = []
+            for w in wins:
+                us = [(float(x) - cxm) * ux + (float(y) - cym) * uy
+                      for x, y, _z in w.coords]
+                uc = (min(us) + max(us)) / 2.0
+                if abs(uc) <= half:
+                    on_slab.append((abs(uc), str(w.Name), w))
+            for _d, _n, w in sorted(on_slab)[:max_doors]:
+                _reshape_window_height(w, ux, uy, z0, win_h)   # → 2 m balconera
+                door_names.add(str(w.Name))
 
+        if wall.Name in patio_walls:
+            continue                                # no awnings in a light well
         is_top = has_balcony and top_z0 is not None and abs(z0 - top_z0) < 0.1
         for w in wins:
             c = [(float(x), float(y), float(z)) for x, y, z in w.coords]
@@ -3782,16 +3988,18 @@ def _add_facade_shading(idf, row, zone_meta, main_facade_walls):
             # alike and enters the window heat balance.
             if not (awning_on and _sun_facing(bearing, sun_hw)):
                 continue
-            if is_top:
+            if str(w.Name) in door_names:
+                if not is_top:
+                    continue                    # shaded by the balcony above
                 # Top floor has no balcony above → a horizontal awning of the
-                # balcony's projection depth over the window.
+                # balcony's projection depth over the balcony door.
                 oa = (la[0] + nx * depth, la[1] + ny * depth)
                 ob = (lb[0] + nx * depth, lb[1] + ny * depth)
                 _shade(f"Awn_{zone}_{n_awn}",
                        [(la[0], la[1], zt), (lb[0], lb[1], zt),
                         (ob[0], ob[1], zt), (oa[0], oa[1], zt)])
                 n_awn += 1
-            elif not has_balcony and _adopted(_awning_key(w.Name), adoption):
+            elif _adopted(_awning_key(w.Name), adoption):
                 # Retractable inclined awning (length a_len, slope a_incl) OUTWARD.
                 oa = (la[0] + nx * a_hor, la[1] + ny * a_hor)
                 ob = (lb[0] + nx * a_hor, lb[1] + ny * a_hor)
@@ -3800,6 +4008,59 @@ def _add_facade_shading(idf, row, zone_meta, main_facade_walls):
                         (ob[0], ob[1], zt - a_ver), (oa[0], oa[1], zt - a_ver)])
                 n_awn += 1
     return n_balc, n_awn
+
+
+def _patio_wall_names(idf, probe=0.3, min_patio_area=0.5):
+    """Names of the exterior walls that face a PATIO (light well).
+
+    The walls the inference typed ``patios`` (``_hc_patio_walls``, recorded by
+    ``_refine_exterior_bcs``) — which covers light wells open on the party side —
+    plus, for models without that typing, any wall facing an ENCLOSED patio:
+    each storey's floor plate is the union of the zone floors at that level, a
+    patio is one of its interior rings, and a wall faces it when the point
+    ``probe`` m outward from its midpoint falls inside one at the wall's base
+    level. Patio windows get no awnings and no persianas: a light well gets no
+    direct sun worth blocking and nobody fits an awning there.
+    """
+    from shapely.geometry import Point, Polygon
+    from shapely.ops import unary_union
+
+    surfaces = idf.idfobjects.get("BUILDINGSURFACE:DETAILED", [])
+    floors = {}
+    for s in surfaces:
+        if str(getattr(s, "Surface_Type", "")).lower() != "floor":
+            continue
+        c = [(float(x), float(y), float(z)) for x, y, z in s.coords]
+        if len(c) < 3:
+            continue
+        p = Polygon([(x, y) for x, y, _z in c])
+        if p.is_valid and p.area > 0:
+            floors.setdefault(round(min(z for *_xy, z in c), 1), []).append(p)
+    patios = {}
+    for z, polys in floors.items():
+        plate = unary_union([p.buffer(0.01) for p in polys])
+        rings = [Polygon(r) for g in getattr(plate, "geoms", [plate])
+                 for r in g.interiors]
+        patios[z] = [r for r in rings if r.area >= min_patio_area]
+
+    out = set(getattr(idf, "_hc_patio_walls", None) or ())
+    for wall in surfaces:
+        if (str(getattr(wall, "Surface_Type", "")).lower() != "wall"
+                or str(getattr(wall, "Outside_Boundary_Condition", "")).lower()
+                != "outdoors"):
+            continue
+        wb = _wall_base(wall)
+        rings = patios.get(round(wb[2], 1)) if wb else None
+        if not rings:
+            continue
+        nrm = _wall_outward_normal(wall)
+        if nrm is None:
+            continue
+        (x0, y0), (x1, y1), _z0, _zt = wb
+        q = Point((x0 + x1) / 2.0 + nrm[0] * probe, (y0 + y1) / 2.0 + nrm[1] * probe)
+        if any(r.contains(q) for r in rings):
+            out.add(str(wall.Name))
+    return out
 
 
 def _facade_orient(bearing):
@@ -3938,6 +4199,101 @@ def _add_door_on_wall(idf, wall, anchor_xy, width, height, name, eps=0.03):
     return o
 
 
+def _add_unit_doors(idf, zone_meta, size=None, main_facade_walls=None):
+    """ONE entrance door per building unit.
+
+    A unit is a building-space ``reference`` — a duplex spanning two floors is
+    one unit, so it gets one door, on its lowest floor. A dwelling or office is
+    entered from the communal core (the landing): the door goes on the unit's
+    LONGEST wall shared with a communal zone, centred, as an interzone pair — a
+    Door on the unit's wall and its mirror (reversed vertices) on the core's
+    matching wall, each naming the other as its outside boundary object. A
+    non-residential unit on the ground floor (a shop) is entered from the street
+    instead, through its main-façade wall; so is any ground-floor unit that does
+    not reach the core. Parking/agricultural and communal zones get none (parking
+    has its vehicle door; the core is what is being entered). Returns the number
+    of units given a door.
+    """
+    w, h = size or _UNIT_DOOR_SIZE
+    main_facade_walls = main_facade_walls or set()
+    walls = {str(s.Name): s for s in idf.idfobjects["BUILDINGSURFACE:DETAILED"]}
+
+    def _cat(zone):
+        return _use_category((zone_meta.get(str(zone).upper()) or {}).get("use_type"))
+
+    # unit reference → [(floor z0, -wall length, unit wall, core wall)], and the
+    # same for its street walls (core wall None).
+    cands, street, unit_cat = {}, {}, {}
+    for s in walls.values():
+        if str(s.Surface_Type).lower() != "wall":
+            continue
+        bc = str(s.Outside_Boundary_Condition).lower()
+        if bc not in ("surface", "outdoors"):
+            continue
+        if _cat(s.Zone_Name) in ("communal", "parking", "agricultural"):
+            continue
+        other = None
+        if bc == "surface":
+            other = walls.get(str(s.Outside_Boundary_Condition_Object))
+            if other is None or _cat(other.Zone_Name) != "communal":
+                continue
+        wb = _wall_base(s)
+        if wb is None:
+            continue
+        (x0, y0), (x1, y1), z0, ztop = wb
+        if bc == "outdoors" and abs(z0) > 0.5:
+            continue                                # street doors: ground floor only
+        L = math.hypot(x1 - x0, y1 - y0)
+        if L < w + 0.1 or ztop - z0 < h + 0.1:
+            continue                                # the door would not fit
+        meta = zone_meta.get(str(s.Zone_Name).upper()) or {}
+        unit = meta.get("reference") or str(s.Zone_Name)
+        unit_cat[unit] = _cat(s.Zone_Name)
+        if other is not None:
+            cands.setdefault(unit, []).append((round(z0, 2), -L, s, other))
+        else:
+            street.setdefault(unit, []).append(
+                (s.Name not in main_facade_walls, -L, s, None))
+
+    # A unit the main entrance already opens into (no lobby: the main door is
+    # on the shop nearest the address) has its street door.
+    has_door = set()
+    for d in idf.idfobjects.get("FENESTRATIONSURFACE:DETAILED", []):
+        host = walls.get(str(d.Building_Surface_Name))
+        if str(d.Surface_Type).lower() == "door" and host is not None:
+            meta = zone_meta.get(str(host.Zone_Name).upper()) or {}
+            has_door.add(meta.get("reference") or str(host.Zone_Name))
+
+    n = 0
+    for unit in (set(cands) | set(street)) - has_door:
+        core = cands.get(unit) or []
+        lowest_core = min(core, key=lambda t: (t[0], t[1])) if core else None
+        on_street = unit in street and (
+            lowest_core is None
+            or (unit_cat.get(unit) != "residential" and lowest_core[0] <= 0.5))
+        if on_street:
+            _a, _b, wall, core_wall = min(street[unit], key=lambda t: (t[0], t[1]))
+        else:
+            _z0, _negL, wall, core_wall = lowest_core
+        (x0, y0), (x1, y1), _zb, _zt = _wall_base(wall)
+        mid = ((x0 + x1) / 2.0, (y0 + y1) / 2.0)
+        door = _add_door_on_wall(idf, wall, mid, w, h, f"{wall.Name}_UnitDoor")
+        if door is None:
+            continue
+        if core_wall is None:                       # street door: nothing to pair
+            n += 1
+            continue
+        twin = idf.newidfobject(
+            "FENESTRATIONSURFACE:DETAILED", Name=f"{core_wall.Name}_UnitDoor",
+            Surface_Type="Door", Construction_Name="",
+            Building_Surface_Name=core_wall.Name)
+        twin.setcoords(list(reversed([tuple(p) for p in door.coords])))
+        door.Outside_Boundary_Condition_Object = twin.Name
+        twin.Outside_Boundary_Condition_Object = door.Name
+        n += 1
+    return n
+
+
 def _remove_windows_on(idf, wall_names):
     """Delete Window subsurfaces whose base surface is in ``wall_names``."""
     for w in list(idf.idfobjects["FENESTRATIONSURFACE:DETAILED"]):
@@ -3980,6 +4336,42 @@ def _distribute_panes(free, n, s, gap):
     return alloc
 
 
+def _add_shopfront(idf, wall, p0, u, z0, H, free, head, gap):
+    """Glaze a shop's street wall as a SHOPFRONT: each ``free`` stretch of it
+    (clear of the door and the wall ends by ``gap``) is filled with equal panes at
+    most ``windows.shopfront.max_pane_width`` wide, ``mullion_width`` apart, as
+    tall as the configured ``height`` range allows below ``head``. Returns the
+    number of panes, 0 when the storey is too low for the range (the caller then
+    falls back to the ordinary windows)."""
+    lo, hi = (list(_SHOPFRONT.get("height", (2.5, 3.0))) + [3.0])[:2]
+    sill = float(_SHOPFRONT.get("sill_height", 0.3))
+    max_w = float(_SHOPFRONT.get("max_pane_width", 3.0))
+    gap = float(_SHOPFRONT.get("mullion_width", gap))
+    h = min(float(hi), H - sill - head)
+    if h < float(lo) - 1e-9:
+        return 0
+    ux, uy = u
+    zb = z0 + sill
+    n = 0
+    for a, b in free:
+        k = max(1, math.ceil(((b - a) + gap) / (max_w + gap)))
+        w = ((b - a) - (k - 1) * gap) / k
+        if w < _WIN_MIN_SIZE:
+            continue
+        for j in range(k):
+            u0 = a + j * (w + gap)
+            u1 = u0 + w
+            ax, ay = p0[0] + ux * u0, p0[1] + uy * u0
+            bx, by = p0[0] + ux * u1, p0[1] + uy * u1
+            o = idf.newidfobject(
+                "FENESTRATIONSURFACE:DETAILED", Name=f"{wall.Name}_win{n}",
+                Surface_Type="Window", Construction_Name="",
+                Building_Surface_Name=wall.Name)
+            o.setcoords([(ax, ay, zb), (bx, by, zb), (bx, by, zb + h), (ax, ay, zb + h)])
+            n += 1
+    return n
+
+
 def _add_windows(idf, wwr, zone_meta, skip_walls=None, main_facade_walls=None):
     """Place realistic windows: equally-spaced SQUARE panes on each exterior
     (Outdoors) wall of a non-parking zone, sized so the wall's glazing meets its
@@ -3988,7 +4380,8 @@ def _add_windows(idf, wwr, zone_meta, skip_walls=None, main_facade_walls=None):
     same size). Panes sit at the configured sill height and never overlap a door
     or the wall ends. ``skip_walls`` (e.g. party walls) get no windows. Interior
     walls never reach here — they are Surface (paired) or Adiabatic, not
-    Outdoors. Returns the number of windows created."""
+    Outdoors. A ground-floor shop's main-façade wall gets a shopfront instead
+    (``_add_shopfront``). Returns the number of windows created."""
     aprw, sill = _WIN_AREA_PER, _WIN_SILL
     head, gap, min_s = _WIN_HEAD_MARGIN, _WIN_EDGE_GAP, _WIN_MIN_SIZE
     skip_walls = skip_walls or set()
@@ -4038,6 +4431,14 @@ def _add_windows(idf, wwr, zone_meta, skip_walls=None, main_facade_walls=None):
                 if iv[1] - iv[0] >= min_s]
         if not free:
             continue
+
+        # A shop at street level is glazed across its front.
+        if (cat == "commercial" and abs(z0) < 0.5 and wall.Name in main_facade_walls
+                and _SHOPFRONT.get("enabled", True)):
+            n_sf = _add_shopfront(idf, wall, p0, (ux, uy), z0, H, free, head, gap)
+            if n_sf:
+                count += n_sf
+                continue
 
         glaz = wwr_w * L * H
         if glaz < min_s * min_s:
@@ -4131,6 +4532,8 @@ def _add_subsurface_reveals(idf, depth):
         wall = wall_by_name.get(sub.Building_Surface_Name)
         if wall is None:
             continue
+        if str(wall.Outside_Boundary_Condition).lower() != "outdoors":
+            continue                                # interior door: no reveal
         nrm = _wall_outward_normal(wall, ref=zc.get(str(wall.Zone_Name)))
         if nrm is None:
             continue
@@ -4182,9 +4585,13 @@ def _add_entry_doors(idf, address_xy, zone_meta,
                 best, bestd = s, d
         return best
 
-    # Main pedestrian door.
+    # Main pedestrian door — into the lobby when the ground floor has one (the
+    # shops beside it have their own street door, ``_add_unit_doors``).
+    lobby = [(s, wb) for s, wb in occupied
+             if _use_category((zone_meta.get(s.Zone_Name.upper()) or {})
+                              .get("use_type")) == "communal"]
     if occupied:
-        w = _nearest(occupied)
+        w = _nearest(lobby or occupied)
         if w is not None and _add_door_on_wall(
                 idf, w, address_xy, main_size[0], main_size[1],
                 f"{w.Name}_MainDoor") is not None:
@@ -4625,6 +5032,10 @@ def _add_persiana_controls(idf, zone_meta, season_by_doy=None):
     seasons. ``_apply_occupant_control`` swaps in a per-behaviour schedule so the
     occupants who never touch them keep them open all year.
 
+    Windows on PATIO walls (``_patio_wall_names``) get no persiana: a light well
+    gets no direct sun worth blocking. A zone glazed only onto a patio has no
+    control at all.
+
     Returns the number of controls added.
     """
     cfg = (globals().get("_SHADING", {}) or {}).get("persiana", {}) or {}
@@ -4638,8 +5049,11 @@ def _add_persiana_controls(idf, zone_meta, season_by_doy=None):
 
     windows_by_zone = {}
     walls = {str(s.Name): str(s.Zone_Name) for s in idf.idfobjects["BUILDINGSURFACE:DETAILED"]}
+    patio_walls = _patio_wall_names(idf)
     for w in idf.idfobjects["FENESTRATIONSURFACE:DETAILED"]:
         if str(getattr(w, "Surface_Type", "")).lower() != "window":
+            continue
+        if str(w.Building_Surface_Name) in patio_walls:
             continue
         z = walls.get(str(w.Building_Surface_Name))
         if z:
@@ -5371,9 +5785,20 @@ _IDF_VIEW_COLORS = {
     "Window":               "cornflowerblue",
     "Door: main":           "saddlebrown",
     "Door: parking":        "sienna",
+    "Door: unit":           "peru",
     "Shading: building":    "olivedrab",
     "Shading: neighbours":  "darkolivegreen",
 }
+
+
+# The categories that bound the building — drawn at ``envelope_opacity`` (opaque
+# by default) so they hide the interior partitions and slabs behind them.
+# Adiabatic walls are included: most abut a taller neighbour and so close the
+# building's outline; the few internal ones are hidden behind the envelope anyway.
+_IDF_VIEW_ENVELOPE = frozenset({
+    "Wall: exterior", "Wall: party", "Wall: adiabatic", "Wall: ground", "Roof",
+    "Floor: exposed (air)", "Floor: ground",
+})
 
 
 def _surface_category(s):
@@ -5411,6 +5836,8 @@ def _surface_category(s):
     if st == "window":
         return "Window"
     if st == "door":
+        if str(getattr(s, "Name", "")).endswith("_UnitDoor"):
+            return "Door: unit"
         con = (getattr(s, "Construction_Name", "") or "").lower()
         return "Door: parking" if "parking" in con else "Door: main"
     return st.title()
@@ -5511,15 +5938,16 @@ const legend = document.getElementById("legend");
 
 for (const cat of DATA.categories) {
   const group = new THREE.Group();
-  // Filled faces: flat-shaded, double-sided, see-through like the plotly view.
+  // Filled faces: flat-shaded, double-sided. The envelope is opaque (writes
+  // depth, so it hides everything behind it); interior surfaces are see-through.
   const g = new THREE.BufferGeometry();
   g.setAttribute("position", new THREE.Float32BufferAttribute(cat.positions, 3));
   g.setIndex(cat.indices);
   const flat = g.toNonIndexed();
   flat.computeVertexNormals();
   // Windows and doors lie in their wall's plane. Pulled towards the camera and
-  // drawn FIRST with depth writes, so their own wall can't cover them, while
-  // any roof or wall in front still blends over them and dims them.
+  // drawn with depth writes, so their own wall can't cover them, while any
+  // opaque wall or roof in front still hides them.
   const inset = cat.name === "Window" || cat.name.startsWith("Door");
   const mat = new THREE.MeshLambertMaterial({
     color: new THREE.Color(cat.color), side: THREE.DoubleSide,
@@ -5527,8 +5955,8 @@ for (const cat of DATA.categories) {
     polygonOffset: true, polygonOffsetFactor: inset ? -2 : 1, polygonOffsetUnits: inset ? -4 : 1,
   });
   const mesh = new THREE.Mesh(flat, mat);
-  // The roof is blended last, over everything it covers (walls, shading, the
-  // windows and doors under it); the rest follows three.js' depth sorting.
+  // A see-through roof is blended last, over everything it covers; the rest
+  // follows three.js' depth sorting (opaque meshes always draw first).
   mesh.renderOrder = inset ? -1 : (cat.name === "Roof" ? 2 : 0);
   mesh.userData.name = cat.name;
   group.add(mesh);
@@ -5685,7 +6113,7 @@ class IDFGeometryView:
 
 def plot_idf_geometry(idf, output_path=None, show=False, opacity=0.8,
                       include_shading=True, title=None, shading_opacity=0.2,
-                      **_ignored):
+                      envelope_opacity=1.0, **_ignored):
     """Render the 3-D geometry of an EnergyPlus IDF — zone walls/roofs/floors,
     windows and neighbour shadings — as an INTERACTIVE three.js page (rotate /
     pan / zoom, toggle surface categories, hover for the category name).
@@ -5700,8 +6128,14 @@ def plot_idf_geometry(idf, output_path=None, show=False, opacity=0.8,
     include_shading : draw the ``Shading:*:Detailed`` surfaces: the neighbour
         obstructions (``Shading: neighbours``) and the building's own reveals,
         balconies and awnings (``Shading: building``).
-    opacity : fill opacity of the building surfaces (default 0.8, so a surface
-        seen through one or more others reads as clearly blurred/dimmed).
+    opacity : fill opacity of the building's INTERIOR surfaces — partitions and
+        internal floors/ceilings — and its own shading (default
+        0.8, so a surface seen through one or more others reads as dimmed).
+    envelope_opacity : fill opacity of the ENVELOPE — exterior, party, adiabatic
+        and ground walls, roofs and exposed/ground floors
+        (``_IDF_VIEW_ENVELOPE``). Default
+        1.0: the envelope is opaque and hides the interior, as the real building
+        does; toggle an envelope category off in the legend to look inside.
     shading_opacity : fill opacity of the neighbour shading panels (default
         0.2) — kept well below ``opacity`` so the context obstructions don't
         compete with the building itself. The building's own shading uses
@@ -5749,10 +6183,13 @@ def plot_idf_geometry(idf, output_path=None, show=False, opacity=0.8,
         # building surfaces so it never competes with them. The building's own
         # shading (reveals, balconies, awnings) is drawn like the building.
         is_shading = cat == "Shading: neighbours"
+        cat_opacity = (shading_opacity if is_shading
+                       else envelope_opacity if cat in _IDF_VIEW_ENVELOPE
+                       else opacity)
         categories.append({
             "name": cat,
             "color": _IDF_VIEW_COLORS.get(cat, _fallback[ci % len(_fallback)]),
-            "opacity": float(shading_opacity if is_shading else opacity),
+            "opacity": float(cat_opacity),
             "edge_opacity": 0.25 if is_shading else 0.6,
             "context": is_shading,
             "count": len(polys),
@@ -6060,8 +6497,7 @@ def _strip_hvac(idf):
 
 # Name prefix of the NEIGHBOUR (context) shading panels, the only ones the filter
 # and the cap may touch. Everything else on the model is the building's OWN
-# shading -- ``CatShade_*`` footprint remainders, ``Balcony_*``, ``Awn_*``,
-# ``Blind_*`` and ``*_rev*`` window reveals -- and is part of the building, not
+# shading -- ``Balcony_*``, ``Awn_*``, ``Blind_*`` and ``*_rev*`` window reveals -- and is part of the building, not
 # context detail to be budgeted away.
 _NEIGHBOUR_SHADE_PREFIX = "Shade_F"
 
@@ -6113,8 +6549,8 @@ def _apply_shading_filter(idf, filter_shading=None, max_shading=_FROM_CONFIG,
 def _trim_shading(idf, keep, name_prefix=_NEIGHBOUR_SHADE_PREFIX):
     """Cap the number of NEIGHBOUR shading panels at ``keep`` (the largest by
     bounding-box area) — neighbour-shading detail dominates E+ runtime, and the
-    scenario KPIs are compared under the SAME (trimmed) context. ``None`` keeps
-    them all.
+    scenario KPIs are compared under the SAME (trimmed) context. ``None`` or a
+    negative value (e.g. ``-1``) keeps them all.
 
     Only ``name_prefix`` panels are eligible, and the cap counts only those: the
     building's OWN shading — balconies, awnings, exterior blinds, window reveals,
@@ -6125,7 +6561,7 @@ def _trim_shading(idf, keep, name_prefix=_NEIGHBOUR_SHADE_PREFIX):
     ``_apply_occupant_control`` had nothing to deploy and every occupant type
     returned identical results.
     """
-    if not keep:
+    if not keep or keep < 0:
         return
     shades = [o for o in idf.idfobjects.get("SHADING:BUILDING:DETAILED", [])
               if str(getattr(o, "Name", "")).startswith(name_prefix)]
@@ -6145,20 +6581,44 @@ def _trim_shading(idf, keep, name_prefix=_NEIGHBOUR_SHADE_PREFIX):
         idf.removeidfobject(o)
 
 
-def _shade_irrelevant(coords, cx, cy, min_bz, sun_exclude_halfwidth=67.5):
+def _sun_free_halfwidth(latitude, cap=67.5):
+    """Half-width (deg) of the sector around due north the sun never enters at
+    ``latitude`` (northern hemisphere): the summer-solstice sunrise azimuth,
+    ``acos(sin 23.44° / cos φ)`` — 57.9° at Lleida, 63° in the Canaries. Capped at
+    ``cap`` (the configured ``sun_exclude_halfwidth``)."""
+    try:
+        c = math.sin(math.radians(23.44)) / math.cos(math.radians(float(latitude)))
+        return min(float(cap), math.degrees(math.acos(max(-1.0, min(1.0, c)))))
+    except (TypeError, ValueError, ZeroDivisionError):
+        return float(cap)
+
+
+def _shade_irrelevant(coords, cx, cy, min_bz, sun_exclude_halfwidth=67.5,
+                      vantages=None):
     """Whether a shading panel (``coords`` = list of (x,y,z)) cannot affect a
     building whose centroid is ``(cx, cy)`` and whose lowest surface point is
     ``min_bz``: True if it sits at/below the building's horizon everywhere, OR if
-    its bearing from the centroid is within ``sun_exclude_halfwidth`` of due NORTH
-    (no direct sun from the N/NE/NW in the northern hemisphere)."""
+    it lies within ``sun_exclude_halfwidth`` of due NORTH (no direct sun there in
+    the northern hemisphere).
+
+    The north test is made from the centroid, or — given ``vantages`` [(x, y),
+    …], the building's exterior walls — from EVERY vantage, for every corner of
+    the panel: a neighbour north-east of the building's middle can stand south-
+    east of its east wall, and shade it."""
     if not coords:
         return True
     if max(c[2] for c in coords) <= min_bz + 1e-6:          # below the horizon
         return True
-    scx = sum(c[0] for c in coords) / len(coords)
-    scy = sum(c[1] for c in coords) / len(coords)
-    bearing = math.degrees(math.atan2(scx - cx, scy - cy)) % 360.0   # 0=N, 90=E
-    return min(bearing, 360.0 - bearing) <= sun_exclude_halfwidth
+    if vantages is None:
+        scx = sum(c[0] for c in coords) / len(coords)
+        scy = sum(c[1] for c in coords) / len(coords)
+        bearing = math.degrees(math.atan2(scx - cx, scy - cy)) % 360.0  # 0=N, 90=E
+        return min(bearing, 360.0 - bearing) <= sun_exclude_halfwidth
+    v = np.asarray(vantages, dtype=float)[:, :2]
+    c = np.asarray(coords, dtype=float)[:, :2]
+    b = np.degrees(np.arctan2(c[None, :, 0] - v[:, None, 0],
+                              c[None, :, 1] - v[:, None, 1])) % 360.0
+    return bool((np.minimum(b, 360.0 - b) <= sun_exclude_halfwidth).all())
 
 
 def _shade_angular_box(coords, cx, cy, cz):
@@ -6211,54 +6671,64 @@ def _filter_relevant_shading(idf, sun_exclude_halfwidth=67.5,
                              occlusion=True):
     """Drop NEIGHBOUR-shading panels (``Shade_F*`` from ``_add_shading``) that
     cannot shade the building being simulated — keeping the building's own self-
-    shading (``CatShade_*`` / ``*_rev*``). Tests, using the building's surfaces and
-    centroid:
+    shading (balconies, awnings, ``*_rev*``). The building is seen from the middle
+    of each of its exterior (Outdoors) walls, at that wall's own height:
 
     1. **Not visible above any horizon** — a panel whose highest point is at or
        below the building's LOWEST surface point sits below it from every vantage,
        so it can never cast a shadow onto it.
-    2. **Northern sector (NE/N/NW)** — in the northern hemisphere (Spain) the sun is
-       always in the southern sky, so an obstruction whose bearing from the building
-       centroid is within ``sun_exclude_halfwidth`` (67.5°) of due NORTH never
-       blocks direct beam radiation.
+    2. **Where the sun never is** — in the northern hemisphere the sun never
+       stands within the solstice-sunrise azimuth of due north (57.9° at 41.6° N;
+       ``_sun_free_halfwidth`` from the site latitude, capped at
+       ``sun_exclude_halfwidth``). A panel inside that sector as seen from EVERY
+       wall, at every corner, never blocks direct beam radiation.
     3. **Occluded by a nearer panel** (``occlusion``) — a panel entirely hidden
-       behind nearer panels as seen from the building adds no shadow of its own
-       (``_occlusion_cull``, view-based from the building centroid).
+       behind nearer panels as seen from every wall adds no shadow of its own
+       (``_occlusion_cull``, kept when visible from any one wall).
 
     Returns the number of panels removed."""
     from geomeppy import view_geometry as vg
     xs, ys, zs = [], [], []
+    vantages = []
     for s in idf.idfobjects.get("BUILDINGSURFACE:DETAILED", []):
         try:
-            for x, y, z in vg.getcoords(s):
-                xs.append(x); ys.append(y); zs.append(z)
+            cs = vg.getcoords(s)
         except Exception:
             continue
+        for x, y, z in cs:
+            xs.append(x); ys.append(y); zs.append(z)
+        if (cs and str(s.Surface_Type).lower() == "wall"
+                and str(s.Outside_Boundary_Condition).lower() == "outdoors"):
+            vantages.append(tuple(sum(c[k] for c in cs) / len(cs) for k in range(3)))
     if not xs:
         return 0
     cx, cy = sum(xs) / len(xs), sum(ys) / len(ys)
     min_bz, cz = min(zs), sum(zs) / len(zs)
+    if not vantages:                       # no exterior wall: centroid + corners
+        vantages = [(cx, cy, cz),
+                    (min(xs), min(ys), cz), (min(xs), max(ys), cz),
+                    (max(xs), min(ys), cz), (max(xs), max(ys), cz)]
+    site = idf.idfobjects.get("SITE:LOCATION", [])
+    lat = getattr(site[0], "Latitude", None) if site else None
+    # Unknown site: the southernmost Spanish latitude, where the sun reaches
+    # furthest north — the safe side.
+    halfwidth = _sun_free_halfwidth(lat if lat not in (None, "") else 27.6,
+                                    cap=sun_exclude_halfwidth)
     removed, survivors = 0, []
     for o in list(idf.idfobjects.get("SHADING:BUILDING:DETAILED", [])):
         if not str(getattr(o, "Name", "")).startswith(name_prefix):
-            continue                               # keep self-shading (CatShade/reveals)
+            continue                               # keep self-shading (balconies/reveals)
         try:
             cs = vg.getcoords(o)
         except Exception:
             continue
         if not cs:
             continue
-        if _shade_irrelevant(cs, cx, cy, min_bz, sun_exclude_halfwidth):
+        if _shade_irrelevant(cs, cx, cy, min_bz, halfwidth, vantages=vantages):
             idf.removeidfobject(o); removed += 1
         else:
             survivors.append((o, cs))
     if occlusion and survivors:
-        # A panel is occluded only if it is hidden from EVERY part of the building
-        # ("from any part…"), so test several vantages — the centroid plus the
-        # footprint bounding-box corners — and KEEP a panel visible from any one.
-        vantages = [(cx, cy, cz),
-                    (min(xs), min(ys), cz), (min(xs), max(ys), cz),
-                    (max(xs), min(ys), cz), (max(xs), max(ys), cz)]
         coords_list = [cs for _o, cs in survivors]
         keep = set()
         for vx, vy, vz in vantages:
@@ -9268,7 +9738,8 @@ def _copy_idf(idf):
     """
     import io as _io
     clone = type(idf)(_io.StringIO(idf.idfstr()))
-    for attr in ("epw", "iddname", "_hc_zone_meta", "_hc_shading_filtered"):
+    for attr in ("epw", "iddname", "_hc_zone_meta", "_hc_shading_filtered",
+                 "_hc_patio_walls"):
         if hasattr(idf, attr):
             try:
                 setattr(clone, attr, getattr(idf, attr))

@@ -863,6 +863,12 @@ def test_apply_shading_filter_none_cap_keeps_everything():
                                         max_shading=None) == (7, 7)
 
 
+def test_apply_shading_filter_negative_cap_keeps_everything():
+    idf = _shaded_idf(7)
+    assert energy._apply_shading_filter(idf, filter_shading=False,
+                                        max_shading=-1) == (7, 7)
+
+
 def test_run_behavior_scenarios_accepts_a_prebuilt_idf():
     import inspect
     p = inspect.signature(energy.run_behavior_scenarios).parameters
@@ -3543,3 +3549,230 @@ def test_co2_mean_is_reported_beside_the_percentiles(tmp_path):
     # exactly when it is worth reporting both.
     assert r["co2_p50_day"] == pytest.approx(800.0)
     assert r["co2_mean_day"] < r["co2_p50_day"]
+
+
+# --------------------------------------------------------------------------- #
+# Patio walls: no awnings, no persianas; balconies: only some windows are doors
+# --------------------------------------------------------------------------- #
+
+class _CoordObject(_FakeIdfObject):
+    """A fake surface that, like geomeppy's, can be reshaped in place."""
+
+    def setcoords(self, coords):
+        self.coords = [tuple(float(v) for v in p) for p in coords]
+
+
+class _CoordIdf(_FakeIdf):
+    def newidfobject(self, key, **fields):
+        o = _CoordObject(**fields)
+        o.coords = fields.get("coords", [])
+        self.idfobjects.setdefault(key, []).append(o)
+        return o
+
+
+def _wall(idf, name, zone, x0, y0, x1, y1, room, z0=3.0, z1=6.0):
+    from shapely.geometry import Polygon
+    return idf.newidfobject(
+        "BUILDINGSURFACE:DETAILED", Name=name, Zone_Name=zone, Surface_Type="Wall",
+        Outside_Boundary_Condition="Outdoors",
+        coords=energy._wall_quad_outward(x0, y0, x1, y1, z0, z1, Polygon(room)))
+
+
+def test_persiana_skips_patio_windows():
+    idf = _FakeIdf()
+    for w in ("W1", "P1"):
+        idf.newidfobject("BUILDINGSURFACE:DETAILED", Name=w, Zone_Name="H_F1",
+                         Surface_Type="Wall")
+        idf.newidfobject("FENESTRATIONSURFACE:DETAILED", Name=f"{w}_win0",
+                         Surface_Type="Window", Building_Surface_Name=w)
+    idf._hc_patio_walls = {"P1"}          # typed 'patios' by the inference
+    energy._add_persiana_controls(idf, {"H_F1": {"use_type": "Residential"}})
+    c = idf.idfobjects["WINDOWSHADINGCONTROL"][0]
+    assert c.Fenestration_Surface_1_Name == "W1_win0"
+    assert not hasattr(c, "Fenestration_Surface_2_Name")
+
+
+def test_patio_wall_names_finds_an_enclosed_patio_without_typing():
+    # A 10x10 m floor plate around a 4x4 m patio, built from four zones.
+    idf = _CoordIdf()
+    rooms = {"S": [(0, 0), (10, 0), (10, 3), (0, 3)],
+             "N": [(0, 7), (10, 7), (10, 10), (0, 10)],
+             "W": [(0, 3), (3, 3), (3, 7), (0, 7)],
+             "E": [(7, 3), (10, 3), (10, 7), (7, 7)]}
+    for z, r in rooms.items():
+        idf.newidfobject("BUILDINGSURFACE:DETAILED", Name=f"{z}_floor", Zone_Name=z,
+                         Surface_Type="Floor", coords=[(x, y, 3.0) for x, y in r])
+    _wall(idf, "W_patio", "W", 3, 3, 3, 7, rooms["W"])    # faces into the patio
+    _wall(idf, "W_street", "W", 0, 3, 0, 7, rooms["W"])   # faces the street
+    assert energy._patio_wall_names(idf) == {"W_patio"}
+
+
+def test_balcony_turns_only_the_windows_over_it_into_doors(monkeypatch):
+    # One upper-floor street wall, 9 m long, with three 1.2 m windows. A pre-1980
+    # balcony covers half the wall, so only the centre window opens onto it.
+    monkeypatch.setitem(energy._SHADING, "balcony", {
+        "enabled": True, "window_height": 2.0, "max_doors": 2,
+        "by_period": {"pre1980": {"depth": 1.5, "length_fraction": 0.5}}})
+    monkeypatch.setitem(energy._SHADING, "awning", {"enabled": False})
+    idf = _CoordIdf()
+    room = [(0, 0), (9, 0), (9, 5), (0, 5)]
+    idf.newidfobject("BUILDINGSURFACE:DETAILED", Name="H_floor", Zone_Name="H_F1",
+                     Surface_Type="Floor", coords=[(x, y, 3.0) for x, y in room])
+    wall = _wall(idf, "H_ew0", "H_F1", 0, 0, 9, 0, room)
+    for i, xc in enumerate((1.5, 4.5, 7.5)):
+        idf.newidfobject(
+            "FENESTRATIONSURFACE:DETAILED", Name=f"H_ew0_win{i}", Surface_Type="Window",
+            Building_Surface_Name=wall.Name,
+            coords=[(xc - 0.6, 0, 4.0), (xc + 0.6, 0, 4.0), (xc + 0.6, 0, 5.2),
+                    (xc - 0.6, 0, 5.2)])
+    n_balc, _ = energy._add_facade_shading(
+        idf, {"year_of_construction": 1970}, {"H_F1": {"use_type": "Residential"}},
+        {wall.Name})
+    assert n_balc == 1
+    heights = {w.Name: round(max(p[2] for p in w.coords) - min(p[2] for p in w.coords), 2)
+               for w in idf.idfobjects["FENESTRATIONSURFACE:DETAILED"]}
+    assert heights == {"H_ew0_win0": 1.2, "H_ew0_win1": 2.0, "H_ew0_win2": 1.2}
+    slab = [o for o in idf.idfobjects["SHADING:BUILDING:DETAILED"]
+            if o.Name.startswith("Balcony_")][0]
+    ys = [p[1] for p in slab.coords]
+    assert max(ys) - min(ys) == pytest.approx(1.5)          # projects 1.5 m
+
+
+def test_idf_viewer_draws_the_envelope_opaque(monkeypatch):
+    import json
+    square = [[(0, 0, 0), (1, 0, 0), (1, 0, 1), (0, 0, 1)]]
+    monkeypatch.setattr(energy, "_idf_surfaces_by_category", lambda idf, **kw: {
+        "Wall: exterior": square, "Roof": square, "Wall: interior": square,
+        "Shading: neighbours": square})
+    view = energy.plot_idf_geometry(object(), opacity=0.8, shading_opacity=0.2)
+    blob = view.html.split('id="hc-data">', 1)[1].split("</script>", 1)[0]
+    op = {c["name"]: c["opacity"] for c in json.loads(blob)["categories"]}
+    assert op == {"Wall: exterior": 1.0, "Roof": 1.0, "Wall: interior": 0.8,
+                  "Shading: neighbours": 0.2}
+
+
+def test_one_paired_entrance_door_per_unit_onto_the_core():
+    # A duplex (one reference on two floors) and a flat, each sharing walls with
+    # the communal core: one door per UNIT, on the lowest floor, mirrored on the
+    # core's side as an interzone pair.
+    idf = _CoordIdf()
+    meta = {"D_F1": {"use_type": "Residential", "reference": "D"},
+            "D_F2": {"use_type": "Residential", "reference": "D"},
+            "F_F1": {"use_type": "Residential", "reference": "F"},
+            "CORE_F1": {"use_type": "Communal"}, "CORE_F2": {"use_type": "Communal"}}
+
+    def pair(zone, core, x0, x1, z0):
+        room = [(x0, 0), (x1, 0), (x1, 5), (x0, 5)]
+        va = energy._wall_quad_outward(x0, 5, x1, 5, z0, z0 + 3.0, Polygon(room))
+        idf.newidfobject("BUILDINGSURFACE:DETAILED", Name=f"{zone}_iw",
+                         Zone_Name=zone, Surface_Type="Wall",
+                         Outside_Boundary_Condition="Surface",
+                         Outside_Boundary_Condition_Object=f"{core}_{zone}_iw",
+                         coords=va)
+        idf.newidfobject("BUILDINGSURFACE:DETAILED", Name=f"{core}_{zone}_iw",
+                         Zone_Name=core, Surface_Type="Wall",
+                         Outside_Boundary_Condition="Surface",
+                         Outside_Boundary_Condition_Object=f"{zone}_iw",
+                         coords=list(reversed(va)))
+
+    from shapely.geometry import Polygon
+    pair("D_F1", "CORE_F1", 0, 4, 3.0)
+    pair("D_F2", "CORE_F2", 0, 4, 6.0)
+    pair("F_F1", "CORE_F1", 4, 9, 3.0)
+    assert energy._add_unit_doors(idf, meta) == 2
+    doors = {d.Name: d for d in idf.idfobjects["FENESTRATIONSURFACE:DETAILED"]}
+    assert set(doors) == {"D_F1_iw_UnitDoor", "CORE_F1_D_F1_iw_UnitDoor",
+                          "F_F1_iw_UnitDoor", "CORE_F1_F_F1_iw_UnitDoor"}
+    d, twin = doors["D_F1_iw_UnitDoor"], doors["CORE_F1_D_F1_iw_UnitDoor"]
+    assert d.Outside_Boundary_Condition_Object == twin.Name
+    assert twin.Outside_Boundary_Condition_Object == d.Name
+    assert list(twin.coords) == list(reversed(d.coords))
+
+
+def test_walls_wholly_below_street_level_face_the_ground():
+    idf = _CoordIdf()
+    room = [(0, 0), (4, 0), (4, 4), (0, 4)]
+    _wall(idf, "B", "P_F-1", 0, 0, 4, 0, room, z0=-3.0, z1=0.0)
+    _wall(idf, "G", "S_F0", 0, 0, 4, 0, room, z0=0.0, z1=4.0)
+    energy._refine_exterior_bcs(idf, {}, {}, 3.0, 4.0)
+    bc = {w.Name: w.Outside_Boundary_Condition
+          for w in idf.idfobjects["BUILDINGSURFACE:DETAILED"]}
+    assert bc == {"B": "Ground", "G": "Outdoors"}
+
+
+def test_ground_floor_shop_gets_a_street_door_dwellings_the_core():
+    from shapely.geometry import Polygon
+    idf = _CoordIdf()
+    meta = {"S_F0": {"use_type": "Commercial", "reference": "S"},
+            "F_F1": {"use_type": "Residential", "reference": "F"},
+            "CORE_F0": {"use_type": "Communal"}, "CORE_F1": {"use_type": "Communal"}}
+    room = [(0, 0), (6, 0), (6, 5), (0, 5)]
+    for zone, core, z0 in (("S_F0", "CORE_F0", 0.0), ("F_F1", "CORE_F1", 4.0)):
+        va = energy._wall_quad_outward(0, 5, 6, 5, z0, z0 + 3.0, Polygon(room))
+        idf.newidfobject("BUILDINGSURFACE:DETAILED", Name=f"{zone}_iw", Zone_Name=zone,
+                         Surface_Type="Wall", Outside_Boundary_Condition="Surface",
+                         Outside_Boundary_Condition_Object=f"{core}_iw", coords=va)
+        idf.newidfobject("BUILDINGSURFACE:DETAILED", Name=f"{core}_iw", Zone_Name=core,
+                         Surface_Type="Wall", Outside_Boundary_Condition="Surface",
+                         Outside_Boundary_Condition_Object=f"{zone}_iw",
+                         coords=list(reversed(va)))
+    _wall(idf, "S_F0_street", "S_F0", 0, 0, 6, 0, room, z0=0.0, z1=3.0)
+    assert energy._add_unit_doors(idf, meta, main_facade_walls={"S_F0_street"}) == 2
+    hosts = {d.Name: d.Building_Surface_Name
+             for d in idf.idfobjects["FENESTRATIONSURFACE:DETAILED"]}
+    assert hosts == {"S_F0_street_UnitDoor": "S_F0_street",
+                     "F_F1_iw_UnitDoor": "F_F1_iw", "CORE_F1_iw_UnitDoor": "CORE_F1_iw"}
+
+
+def test_sun_free_sector_follows_the_latitude():
+    assert energy._sun_free_halfwidth(41.6) == pytest.approx(57.9, abs=0.1)
+    assert energy._sun_free_halfwidth(28.0) == pytest.approx(63.2, abs=0.2)
+    assert energy._sun_free_halfwidth(41.6, cap=50.0) == 50.0  # config narrower
+    assert energy._sun_free_halfwidth(None) == 67.5          # unknown → the cap
+
+
+def test_north_rule_judges_each_wall_not_the_centroid():
+    # A neighbour 40° east of north from the building's middle stands due EAST of
+    # its east wall (x = 20): it shades that wall in the morning and must stay.
+    panel = [(20.0, 12.0, 0.0), (30.0, 12.0, 0.0), (30.0, 12.0, 10.0), (20.0, 12.0, 10.0)]
+    cx, cy = 0.0, 0.0
+    assert energy._shade_irrelevant(panel, 10.0, -6.0, -1.0, 57.9)      # centroid view
+    walls = [(20.0, 12.0, 5.0), (0.0, 12.0, 5.0), (-20.0, 0.0, 5.0)]
+    assert not energy._shade_irrelevant(panel, cx, cy, -1.0, 57.9, vantages=walls)
+    # Due north of every wall: dropped.
+    far_north = [(-5.0, 80.0, 0.0), (5.0, 80.0, 0.0), (5.0, 80.0, 9.0), (-5.0, 80.0, 9.0)]
+    assert energy._shade_irrelevant(far_north, cx, cy, -1.0, 57.9, vantages=walls)
+
+
+def test_ground_floor_shop_gets_a_tall_shopfront_on_its_street_wall():
+    idf = _CoordIdf()
+    room = [(0, 0), (12, 0), (12, 8), (0, 8)]
+    meta = {"S_F0": {"use_type": "Commercial", "reference": "S"},
+            "S_F1": {"use_type": "Commercial", "reference": "S"}}
+    _wall(idf, "front", "S_F0", 0, 0, 12, 0, room, z0=0.0, z1=5.0)
+    _wall(idf, "side", "S_F0", 12, 0, 12, 8, room, z0=0.0, z1=5.0)
+    _wall(idf, "upper", "S_F1", 0, 0, 12, 0, room, z0=5.0, z1=8.0)
+    door = energy._add_door_on_wall(idf, idf.idfobjects["BUILDINGSURFACE:DETAILED"][0],
+                                    (6.0, 0.0), 0.9, 2.1, "front_UnitDoor")
+    assert door is not None
+    energy._add_windows(idf, 0.2, meta, main_facade_walls={"front", "upper"})
+    wins = [w for w in idf.idfobjects["FENESTRATIONSURFACE:DETAILED"]
+            if w.Surface_Type == "Window"]
+    front = [w for w in wins if w.Building_Surface_Name == "front"]
+    assert front and not [w for w in wins if w.Building_Surface_Name == "side"]
+    lo, hi = energy._SHOPFRONT["height"]
+    width = 0.0
+    for w in front:
+        zs = [c[2] for c in w.coords]
+        assert lo <= max(zs) - min(zs) <= hi + 1e-9
+        assert min(zs) == pytest.approx(energy._SHOPFRONT["sill_height"])
+        xs = [c[0] for c in w.coords]
+        width += max(xs) - min(xs)
+        assert max(xs) <= 6.0 - 0.45 - energy._WIN_EDGE_GAP + 1e-6 or \
+            min(xs) >= 6.0 + 0.45 + energy._WIN_EDGE_GAP - 1e-6     # clear of the door
+        assert max(xs) - min(xs) <= energy._SHOPFRONT["max_pane_width"] + 1e-9
+    assert width >= 0.75 * 12.0                                       # most of the front
+    # The upper storey of the same shop keeps ordinary square panes.
+    up = [w for w in wins if w.Building_Surface_Name == "upper"]
+    assert up and all(max(c[2] for c in w.coords) - min(c[2] for c in w.coords) < lo
+                      for w in up)

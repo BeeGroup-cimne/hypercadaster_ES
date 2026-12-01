@@ -108,7 +108,11 @@ print(f"Combined file: {'~'.join(cadaster_codes)}_complete_inference.pkl")
 
 ### One building analysis
 # Get a building
-_test_br = "3444707BG9034S"#combined_gdf["building_reference"].iloc[10]#"3352402BG9035S"#
+_test_br = "1706206CG0110F"#combined_gdf["building_reference"].iloc[10]#"3352402BG9035S"#
+if not (combined_gdf["building_reference"] == _test_br).any():
+    # The hardcoded reference belongs to another municipality: fall back to one that exists.
+    print(f"Building {_test_br} not in {cadaster_codes}; using the first building instead")
+    _test_br = combined_gdf["building_reference"].iloc[0]
 pprint.pp(combined_gdf[combined_gdf["building_reference"]==_test_br].iloc[0].to_dict())
 
 # Generate plots for that building
@@ -123,7 +127,7 @@ hc.utils.plot_building_geometry(combined_gdf, _test_br, output_path=f"{wd}/test4
 # 2-D per-floor thermal-zone floor plan (façade-fronted dwellings, communal core
 # with the ground-floor entrance corridor) — same partition the 3-D view / IDF use.
 hc.utils.plot_building_thermal_zones(combined_gdf, _test_br, output_path=f"{wd}/test4b.png", wd=wd)
-hc.utils.plot_building_3d_geometry(combined_gdf, _test_br, output_path=f"{wd}/test5.png", wd=wd)
+hc.utils.plot_building_3d_geometry(combined_gdf, _test_br, output_path=f"{wd}/test5.html", wd=wd)
 
 # Create the EnergyPlus model of the building. The neighbour-shading filter runs
 # HERE, as the model is built (config `shading.neighbours`), so the returned IDF,
@@ -131,14 +135,16 @@ hc.utils.plot_building_3d_geometry(combined_gdf, _test_br, output_path=f"{wd}/te
 # those that can actually shade this building, capped at `max_shading`.
 idf = hc.energy.build_energy_model(
     combined_gdf, _test_br, wd=wd, weather_year=2021,
-    filter_shading=True,          # uncomment to keep every neighbour panel
+    filter_shading=False,          # False keeps every neighbour panel
+    max_shading=-1,              # cap on neighbour panels; -1 = no cap
 )
 # Plot the IDF OBJECT (not the file) so what you see is exactly what will be
 # simulated below — same object, same filtered shading.
 hc.energy.plot_idf_geometry(idf,
-                     output_path=f"{wd}/test6.png",
+                     output_path=f"{wd}/test6.html",
                      shading_opacity=0.6,
                      opacity=0.8,
+                     filter_shading=False,
                      include_shading=True,
                      title=_test_br)
 
