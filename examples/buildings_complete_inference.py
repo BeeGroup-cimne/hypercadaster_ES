@@ -26,7 +26,7 @@ wd = "/mnt/data2/hypercadaster_ES"
 # wiping and recomputing the (multi-hour) KPI inference. Set back to True for
 # a clean production run.
 force_update = False
-cadaster_codes = ["25900"] #08900: Barcelona, 25023: Alpicat, 25285: Torrefarrera
+cadaster_codes = ["25095"] #08900: Barcelona, 25023: Alpicat, 25285: Torrefarrera
 
 # Download all required data for all municipalities at once
 print("Downloading cadastral and auxiliary data for all municipalities...")
@@ -108,7 +108,7 @@ print(f"Combined file: {'~'.join(cadaster_codes)}_complete_inference.pkl")
 
 ### One building analysis
 # Get a building
-_test_br = "1706206CG0110F"#combined_gdf["building_reference"].iloc[10]#"3352402BG9035S"#
+_test_br = "0354404CG3305N"#"1706206CG0110F"#combined_gdf["building_reference"].iloc[10]#"3352402BG9035S"#
 if not (combined_gdf["building_reference"] == _test_br).any():
     # The hardcoded reference belongs to another municipality: fall back to one that exists.
     print(f"Building {_test_br} not in {cadaster_codes}; using the first building instead")
