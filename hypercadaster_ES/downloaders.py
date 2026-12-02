@@ -296,7 +296,8 @@ def download_census_tracts(census_tracts_dir, year):
             os.makedirs(f"{census_tracts_dir}/zip", exist_ok=True)
             zip_file = f"{census_tracts_dir}/zip/census_{year}.zip"
             
-            response = requests.get(f"https://www.ine.es/prodyser/cartografia/seccionado_{year}.zip")
+            response = requests.get(f"https://www.ine.es/prodyser/cartografia/seccionado_{year}.zip",
+                                    verify=utils.ca_bundle())
             if response.status_code == 200:
                 with open(zip_file, 'wb') as archivo:
                     archivo.write(response.content)
@@ -754,7 +755,7 @@ def _ine_municipality_lookup(timeout=60):
         for yy in (year, year - 1, year - 2):
             try:
                 r = requests.get(f"https://www.ine.es/daco/daco42/codmun/diccionario{yy:02d}.xlsx",
-                                 timeout=timeout)
+                                 verify=utils.ca_bundle(), timeout=timeout)
                 r.raise_for_status()
                 df = pd.read_excel(io.BytesIO(r.content), header=1, dtype=str)
                 break

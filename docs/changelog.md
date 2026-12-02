@@ -4,6 +4,26 @@ All notable changes to hypercadaster_ES will be documented in this file. The for
 
 ## [Unreleased]
 
+## [1.4.7] - 2026-12-02
+
+### 🔒 INE downloads no longer fail certificate verification
+
+`www.ine.es` only sends its own certificate, without the FNMT-RCM intermediate
+"AC Componentes Informáticos" that links it to the AC RAIZ FNMT-RCM root.
+Browsers fetch the missing intermediate themselves; Python does not, so every
+download from the INE failed with `CERTIFICATE_VERIFY_FAILED` ("unable to get
+local issuer certificate") unless its files were already cached. This affected
+`municipality_name`, the municipality dictionary, the census-tract cartography
+and the 2021 census indicators. The intermediate now ships with the package:
+`utils.ca_bundle()` adds it to certifi's bundle, and the INE downloads verify
+against it. `municipality_name` downloads the dictionary through `requests`
+instead of handing the URL to `pd.read_excel`. The intermediate expires on
+2028-06-24.
+
+### ⬆️ social_ES 1.0.5
+
+social_ES ≥ 1.0.5 carries the same fix for its INE downloads.
+
 ## [1.4.6] - 2026-12-01
 
 ### 🐛 Floor cuts no longer fail on nearly touching parts

@@ -1,6 +1,7 @@
 # Imports organized by category
 # Core libraries
 import copy
+import io
 import sys
 import os
 import time
@@ -62,6 +63,84 @@ import contextily as ctx
 
 from shapely.geometry import box
 from shapely.ops import unary_union
+
+# ==========================================
+# TLS FOR SERVERS WITH INCOMPLETE CHAINS
+# ==========================================
+
+# FNMT-RCM "AC Componentes Informáticos" intermediate (issued by AC RAIZ FNMT-RCM, valid
+# until 2028-06-24). www.ine.es only sends its leaf certificate; browsers fetch the
+# missing intermediate on their own, Python does not and fails with
+# CERTIFICATE_VERIFY_FAILED ("unable to get local issuer certificate").
+_FNMT_AC_COMPONENTES_PEM = """\
+-----BEGIN CERTIFICATE-----
+MIIG1jCCBL6gAwIBAgIQNMarBE42mRJRyCULbJTWwDANBgkqhkiG9w0BAQsFADA7
+MQswCQYDVQQGEwJFUzERMA8GA1UECgwIRk5NVC1SQ00xGTAXBgNVBAsMEEFDIFJB
+SVogRk5NVC1SQ00wHhcNMTMwNjI0MTA1MjU5WhcNMjgwNjI0MTA1MjU5WjBHMQsw
+CQYDVQQGEwJFUzERMA8GA1UECgwIRk5NVC1SQ00xJTAjBgNVBAsMHEFDIENvbXBv
+bmVudGVzIEluZm9ybcOhdGljb3MwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEK
+AoIBAQCXVx8rdbF7/xY44CaSqzzGo5BhvzA8knxC/3KJYVzTf+CkOvMxMUDub8b0
+h38MDujm/RKZhBNOWbKhxF3U61ZVhcR9xOCciuS/soT80m3BByxAKcZsNka0jCA4
+XRkglDaAFxCHEZ06MOnvXsSOZDfPYahbQ3VFCVycJuhlHdAwSpmceQwcRYkR6YgX
+wTiyzCNGivMKAmRS3dItqDOmDW/nxiDFq/Jd8VWY7GFkwbbAeqYId8FjN8zfvafu
+nsB9SLFkUjPPMeqfmC7Bdh7HMxLpaOXROwH201cmlebiPkn0xSFxXFqwhhr6yN8U
+QYZ3O/+xdHLrS6DS9+CJUF6d09ijAgMBAAGjggLIMIICxDASBgNVHRMBAf8ECDAG
+AQH/AgEAMA4GA1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQUGfhYLxTWpsybBJgIDUzX
+qwCng2UwgZgGCCsGAQUFBwEBBIGLMIGIMEkGCCsGAQUFBzABhj1odHRwOi8vb2Nz
+cGZubXRyY21jYS5jZXJ0LmZubXQuZXMvb2NzcGZubXRyY21jYS9PY3NwUmVzcG9u
+ZGVyMDsGCCsGAQUFBzAChi9odHRwOi8vd3d3LmNlcnQuZm5tdC5lcy9jZXJ0cy9B
+Q1JBSVpGTk1UUkNNLmNydDAfBgNVHSMEGDAWgBT3fcX9xOiaG3dkp/UdoMy/h2Ca
+bTCB6wYDVR0gBIHjMIHgMIHdBgRVHSAAMIHUMCkGCCsGAQUFBwIBFh1odHRwOi8v
+d3d3LmNlcnQuZm5tdC5lcy9kcGNzLzCBpgYIKwYBBQUHAgIwgZkMgZZTdWpldG8g
+YSBsYXMgY29uZGljaW9uZXMgZGUgdXNvIGV4cHVlc3RhcyBlbiBsYSBEZWNsYXJh
+Y2nDs24gZGUgUHLDoWN0aWNhcyBkZSBDZXJ0aWZpY2FjacOzbiBkZSBsYSBGTk1U
+LVJDTSAoIEMvIEpvcmdlIEp1YW4sIDEwNi0yODAwOS1NYWRyaWQtRXNwYcOxYSkw
+gdQGA1UdHwSBzDCByTCBxqCBw6CBwIaBkGxkYXA6Ly9sZGFwZm5tdC5jZXJ0LmZu
+bXQuZXMvQ049Q1JMLE9VPUFDJTIwUkFJWiUyMEZOTVQtUkNNLE89Rk5NVC1SQ00s
+Qz1FUz9hdXRob3JpdHlSZXZvY2F0aW9uTGlzdDtiaW5hcnk/YmFzZT9vYmplY3Rj
+bGFzcz1jUkxEaXN0cmlidXRpb25Qb2ludIYraHR0cDovL3d3dy5jZXJ0LmZubXQu
+ZXMvY3Jscy9BUkxGTk1UUkNNLmNybDANBgkqhkiG9w0BAQsFAAOCAgEAo2bsQ2xL
+Dcyodieqjd+uy/lfxDw/MbrAq/ZaNFkIlcypUYamOM4vrm5rz8oLjPCoLkJ48P+n
+P08Gkcl5Q6q6VFcZLia+U3gfHXrkyqToQlrtViGCGH3xA4u56XtMHGXSdk9vQ0yD
+nW5f7bUEkp+uvcKewrOvNcpbIAgD4eU7gdOS0w7BagcFRBgTKBw2s3z73fRZtouJ
+g/atmWYtXbBsfNjph+pCh+h5sbSyZUVzO5AemyjpYYYNMWDQrTXq+7O8zIPuPaNE
+SjEexuzn+VjHG90RlUK1LygARi+Ir0opD2w6erb/hK8Eea7MFdKQ2ASqNBGJggNo
+5vfPVvjHiL+Antmh7mQSKL+4YwFU64d4KK9k0C1mbJethDQFKcjTK1vMvnXFiups
+IuyTqwKauo7u2zMKzY4r3VYOW9TpMyLPFIY8pII5GyNzXlL0F4nscOvduTEPEYqx
+eNJfpDDPY/DO8WfxgdRTy2W3D/UoAulb+Y+nuzGGCtFQrsSMQX487R+aY0nWot/h
+ajef6BcPuxhDfQrg5IafrISVmcJAplb3tXhh0sz7RbYz6jf1bke4eU5fnrTMtGlV
+teUL2vjrfUPHW07kBJuaQ7sxORNV3bpHisOnHj+AriQzCn5vINpSHW6hTm7IfRkb
+ltu/aQrsMuUhP7HE/v+uXe5CuboV5ubZhHU=
+-----END CERTIFICATE-----
+"""
+
+_CA_BUNDLE_PATH = None
+
+
+def ca_bundle():
+    """Path to certifi's CA bundle extended with the FNMT intermediate www.ine.es omits.
+
+    Pass it as ``verify=`` to ``requests``. The combined file is written once per
+    certifi version to the system temp directory.
+    """
+    global _CA_BUNDLE_PATH
+    if _CA_BUNDLE_PATH is None or not os.path.exists(_CA_BUNDLE_PATH):
+        import certifi
+        import hashlib
+        import tempfile
+        with open(certifi.where(), "rb") as f:
+            base = f.read()
+        content = base.rstrip(b"\n") + b"\n" + _FNMT_AC_COMPONENTES_PEM.encode()
+        digest = hashlib.sha256(content).hexdigest()[:16]
+        path = os.path.join(tempfile.gettempdir(), f"hypercadaster_ES_ca_{digest}.pem")
+        if not os.path.exists(path):
+            tmp = f"{path}.{os.getpid()}.tmp"
+            with open(tmp, "wb") as f:
+                f.write(content)
+            os.replace(tmp, path)
+        _CA_BUNDLE_PATH = path
+    return _CA_BUNDLE_PATH
+
 
 # ==========================================
 # COLUMN NAMING UTILITIES
@@ -422,7 +501,10 @@ def municipality_name(ine_codes):
         Matching municipality names.
     """
     ine_codes = [ine_codes] if not isinstance(ine_codes, list) else ine_codes
-    df = pd.read_excel("https://www.ine.es/daco/daco42/codmun/diccionario24.xlsx", header=1)
+    r = requests.get("https://www.ine.es/daco/daco42/codmun/diccionario24.xlsx",
+                     verify=ca_bundle(), timeout=120)
+    r.raise_for_status()
+    df = pd.read_excel(io.BytesIO(r.content), header=1)
     df['Municipality code'] = df['CPRO'].astype(int).apply(lambda x: f"{x:02d}") +\
                               df['CMUN'].astype(int).apply(lambda x: f"{x:03d}")
     df.rename(columns = {'NOMBRE':'Municipality name'}, inplace=True)

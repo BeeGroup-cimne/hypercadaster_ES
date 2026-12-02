@@ -2110,7 +2110,7 @@ def _ine_census2021_census_tracts(wd):
     import requests
     from io import StringIO
     r = requests.get("https://www.ine.es/censos2021/C2021_Indicadores.csv",
-                     headers={"User-Agent": "Mozilla/5.0"}, timeout=180)
+                     headers={"User-Agent": "Mozilla/5.0"}, verify=utils.ca_bundle(), timeout=180)
     r.encoding = "utf-8"
     raw = pd.read_csv(StringIO(r.text), sep=",", dtype=str)
     rename = {
