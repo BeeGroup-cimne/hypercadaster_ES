@@ -366,12 +366,6 @@ def _safe_nanmean(values):
 # the analysed building's shadow eye levels and wall-typing floor elevations.
 GROUND_FLOOR_MIN_FLOORS = 5
 
-# A wall segment is typed ``terrain_contact`` only when at least this fraction of
-# its AREA (length × storey height) sits below the terrain surface (DEM). Sampled
-# along the segment; below-ground floors are always terrain contact.
-TERRAIN_CONTACT_MIN_FRACTION = 0.75
-
-
 def _effective_ground_floor_height(n_floors_above_ground, ground_floor_height,
                                    floor_height, building_use=None):
     """``ground_floor_height`` when the building has >= GROUND_FLOOR_MIN_FLOORS
@@ -478,37 +472,6 @@ def _facade_ground_elevation(parts, dem_sampler, geometry_column="building_part_
     new = pd.Series(comp_elev.reindex(part_comp).values, index=geoms[ok].index)
     out.loc[new.index] = new.where(new.notna(), out.loc[new.index])
     return out
-
-
-def _wall_buried_area_fraction(segment, dem_sampler, floor_base_elev, floor_top_elev):
-    """Fraction of a wall segment's AREA (length × storey height) that sits below
-    the terrain surface. The DEM is sampled along the segment; at each sample the
-    buried fraction of the wall height is ``clamp((terrain − floor_base) /
-    (floor_top − floor_base), 0, 1)`` and the mean over the length is the buried
-    area fraction (0 = terrain at/below the floor base everywhere, 1 = terrain
-    at/above the floor top everywhere). Returns 0.0 when the DEM can't be sampled.
-    """
-    span = max(floor_top_elev - floor_base_elev, 1e-6)
-    n = max(3, int(segment.length) + 1)
-    xs, ys = [], []
-    for t in np.linspace(0.0, 1.0, n):
-        p = segment.interpolate(float(t), normalized=True)
-        xs.append(p.x)
-        ys.append(p.y)
-    try:
-        elevs = dem_sampler(xs, ys)
-    except Exception:
-        return 0.0
-    fracs = []
-    for e in elevs:
-        try:
-            fe = float(e)
-        except (TypeError, ValueError):
-            continue
-        if math.isnan(fe):
-            continue
-        fracs.append(min(max((fe - floor_base_elev) / span, 0.0), 1.0))
-    return (sum(fracs) / len(fracs)) if fracs else 0.0
 
 
 # Per-space CAT columns that leak into br_results in multi-building zones
@@ -2023,7 +1986,7 @@ def process_zone(gdf_zone, zone_reference, gdf_footprints_global, parcels_gdf, s
                         # - eye_level_floor: mid-floor observer height, matches
                         #   the shadow block's `eye_level` exactly.
                         # - floor_top_elev: top-of-slab elevation, used by the
-                        #   terrain_contact below-DEM test.
+                        #   adiabatic neighbour-height test.
                         if floor == 0:
                             eye_level_floor = current_building_elevation + eff_ground_floor_height / 2.0
                             floor_top_elev = current_building_elevation + eff_ground_floor_height
@@ -2119,38 +2082,23 @@ def process_zone(gdf_zone, zone_reference, gdf_footprints_global, parcels_gdf, s
                                             segment_assigned = "patios"
                                             break
 
-                                    # 2. TERRAIN_CONTACT — basement, OR at least
-                                    # TERRAIN_CONTACT_MIN_FRACTION of the wall's AREA
-                                    # (length × storey height) sits below the terrain.
-                                    # The DEM is sampled along the segment; at each
-                                    # sample the buried height fraction is
-                                    # clamp((terrain − floor_base)/(floor_top −
-                                    # floor_base), 0, 1) and the mean over the length
-                                    # is the buried AREA fraction.
-                                    if segment_assigned is None:
-                                        is_terrain = False
-                                        if floor < 0:
-                                            is_terrain = True
-                                        elif dem_sampler is not None:
-                                            if _wall_buried_area_fraction(
-                                                    segment, dem_sampler,
-                                                    floor_base_elev, floor_top_elev
-                                            ) >= TERRAIN_CONTACT_MIN_FRACTION:
-                                                is_terrain = True
-                                        if is_terrain:
-                                            terrain_contact_wall[floor] += round(segment.length, 2)
-                                            if plots:
-                                                fig, ax = plt.subplots()
-                                                utils.plot_shapely_geometries(
-                                                    geometries=[geom] + [segment],
-                                                    title=f"Wall ID:{i}, floor: {floor},\n"
-                                                          f"orientation: {segment_orientation},"
-                                                          f"type: terrain_contact",
-                                                    ax=ax,
-                                                    contextual_geometry=building_geom)
-                                                pdf.savefig(fig)
-                                                plt.close(fig)
-                                            segment_assigned = "terrain_contact"
+                                    # 2. TERRAIN_CONTACT — below-ground floors only.
+                                    # Walls of floor 0 and above are never typed
+                                    # terrain contact, whatever the DEM says.
+                                    if segment_assigned is None and floor < 0:
+                                        terrain_contact_wall[floor] += round(segment.length, 2)
+                                        if plots:
+                                            fig, ax = plt.subplots()
+                                            utils.plot_shapely_geometries(
+                                                geometries=[geom] + [segment],
+                                                title=f"Wall ID:{i}, floor: {floor},\n"
+                                                      f"orientation: {segment_orientation},"
+                                                      f"type: terrain_contact",
+                                                ax=ax,
+                                                contextual_geometry=building_geom)
+                                            pdf.savefig(fig)
+                                            plt.close(fig)
+                                        segment_assigned = "terrain_contact"
 
                                     # 3. ADIABATIC — a neighbour building floor sits
                                     # immediately behind this wall AT THIS FLOOR's

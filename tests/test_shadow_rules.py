@@ -9,32 +9,6 @@ from hypercadaster_ES import building_inference as bi
 from hypercadaster_ES import utils
 
 
-def _dem_const(val):
-    return lambda xs, ys: [val] * len(xs)
-
-
-def test_wall_buried_area_fraction():
-    seg = LineString([(0, 0), (10, 0)])          # storey elev 0..3 (base 0, top 3)
-    assert bi._wall_buried_area_fraction(seg, _dem_const(5.0), 0.0, 3.0) == pytest.approx(1.0)
-    assert bi._wall_buried_area_fraction(seg, _dem_const(0.0), 0.0, 3.0) == pytest.approx(0.0)
-    assert bi._wall_buried_area_fraction(seg, _dem_const(1.5), 0.0, 3.0) == pytest.approx(0.5)
-
-
-def test_terrain_contact_needs_75pct_buried():
-    # Terrain fully buries the wall over the first ~75% of its length, exposed on
-    # the rest → mean buried area fraction ≈ 0.75 → classified terrain_contact.
-    seg = LineString([(0, 0), (100, 0)])
-
-    def dem_75(xs, ys):
-        return [5.0 if x <= 75 else 0.0 for x in xs]
-
-    def dem_50(xs, ys):
-        return [5.0 if x <= 50 else 0.0 for x in xs]
-
-    assert bi._wall_buried_area_fraction(seg, dem_75, 0.0, 3.0) >= bi.TERRAIN_CONTACT_MIN_FRACTION
-    assert bi._wall_buried_area_fraction(seg, dem_50, 0.0, 3.0) < bi.TERRAIN_CONTACT_MIN_FRACTION
-
-
 def test_effective_ground_floor_height_rule():
     # Taller ground floor only for buildings with >= 5 floors above ground.
     assert bi._effective_ground_floor_height(5, 5.0, 3.0) == 5.0

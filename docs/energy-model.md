@@ -58,7 +58,7 @@ hc.energy.plot_idf_geometry(idf, output_path="3d_energyplus_geometry.html",
 | Footprint | The rationalized cadastral footprint of each storey; the zones tile it exactly (nothing is eroded to the CAT built area) |
 | Storeys | `floors.floor_height`, with a `ground_floor_height` storey for buildings of ≥ `ground_floor_min_floors` — counted on the building's **tallest** part, not its first |
 | Elevation | Each building stands on its **lowest façade ground**: the minimum of the bilinear DEM along its exterior ring, leaving out stretches shared with another building. All its parts and its neighbours' view of it use that value |
-| Terrain contact | A wall ≥ 75 % below the DEM is `terrain_contact` (Ground boundary, no windows or doors); every wall wholly below z = 0 is Ground too |
+| Terrain contact | Only below-ground floors are typed `terrain_contact` (Ground boundary, no windows or doors); every wall wholly below z = 0 is Ground too |
 | Missing storeys | A basement the CAT file uses but the geometry does not report takes the footprint of the storey above. A storey no CAT space is on (set-back top floor, machine rooms) becomes part of the unconditioned communal zone instead of being left out |
 
 ### Thermal zones: the floorplan

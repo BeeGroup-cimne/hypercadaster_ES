@@ -264,7 +264,7 @@ Exterior walls are split into **main-façade** walls (facing air/street) and
 | `br__adiabatic_wall` | Float | Total adiabatic (fully shared) wall area (m²) |
 | `br__adiabatic_wall_by_floor` | List | Adiabatic wall area per floor |
 | `br__terrain_contact_wall` | Float | Total wall area in contact with terrain (m²) |
-| `br__terrain_contact_wall_by_floor` | List | Terrain-contact wall area per above-ground floor |
+| `br__terrain_contact_wall_by_floor` | List | Terrain-contact wall area per above-ground floor (always 0: only below-ground floors are terrain contact) |
 | `br__terrain_contact_wall_below_ground_by_floor` | List | Terrain-contact wall area per basement floor |
 | `br__walls_between_slabs` | Float | Total wall area between floor slabs |
 
