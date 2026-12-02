@@ -17,7 +17,6 @@ pyogrio<1.0,>=0.8
 affine>=2.4
 snuggs>=1.4
 pygeoif>=0.7
-osmnx<2.1,>=1.8
 pyrosm>=0.6
 networkx>=3.2
 eppy>=0.5.63
@@ -60,7 +59,7 @@ regex<2027.0,>=2023.12
 tqdm>=4.66
 six>=1.16
 PyYAML>=6.0
-social_ES>=1.0.4
+social_ES>=1.0.5
 
 [dev]
 black>=24.0

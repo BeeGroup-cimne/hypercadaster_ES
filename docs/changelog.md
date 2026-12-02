@@ -4,6 +4,31 @@ All notable changes to hypercadaster_ES will be documented in this file. The for
 
 ## [Unreleased]
 
+## [1.4.8] - 2026-12-02
+
+### 🛣️ Streets come from the local OSM extract, not Overpass
+
+The building inference fetched each municipality's street network from the
+public `overpass-api.de` server (after geocoding the municipality with
+Nominatim), and a busy server answering 502 "at capacity" aborted the whole
+merge. `utils.get_streets_open_street_maps` now parses every `highway=*` way with
+pyrosm from the cached Geofabrik `.osm.pbf` extract the POIs already use, limited
+to the municipality's building parts plus a 200 m margin, and joins pyrosm's
+2-point segments back into one LineString per way. On Alcarràs every street of
+the previous Overpass cache comes back with the same geometry. Existing
+per-municipality street caches (`os_maps/<municipality>, Spain.gpkg`) are reused
+as they are. The function takes `bounds` instead of `query_location`, and the
+unused `osmnx` dependency is dropped.
+
+### 🧱 Terrain-contact walls only on below-ground floors
+
+A wall segment is typed `terrain_contact` only on a negative floor. The
+DEM-based test that also typed floor-0 and upper walls as terrain contact when
+≥ 75 % of their area sat below the terrain is gone; those walls now go through
+the adiabatic / party-wall / main-façade checks. `br__terrain_contact_wall_by_floor`
+(above-ground floors) is therefore always 0. Results need a re-merge with
+`building_parts_inference=True` to pick this up.
+
 ## [1.4.7] - 2026-12-02
 
 ### 🔒 INE downloads no longer fail certificate verification
