@@ -32,7 +32,6 @@ from shapely.geometry import (box, Polygon, Point, LineString, MultiPolygon, Mul
 from shapely.errors import GEOSException
 from shapely.geometry import mapping
 from shapely.geometry.base import BaseGeometry
-import osmnx as ox
 import pyogrio
 
 # Network and graph libraries
@@ -2490,76 +2489,88 @@ def compute_floor_shadow_region(building_geom, nearby_buildings,
     return unary_union(polys)
 
 
-def get_streets_open_street_maps(open_street_dir, ine_code=None, cadaster_code=None, query_location=None,
-                                      crs=None):
-    """Fetch (and cache) the OpenStreetMap street network for a municipality.
+def get_streets_open_street_maps(open_street_dir, ine_code=None, cadaster_code=None, bounds=None,
+                                 crs=None, buffer_m=200):
+    """Read (and cache) the OpenStreetMap streets around a municipality.
 
-    The municipality is resolved from ``ine_code``/``cadaster_code`` (or a free
-    ``query_location``); results are cached under ``open_street_dir`` so repeat
-    calls skip the network.
+    Every ``highway=*`` way is parsed locally with pyrosm from the Geofabrik
+    ``.osm.pbf`` extract covering the municipality's autonomous community (the
+    same cached extract the POIs use), limited to ``bounds`` widened by
+    ``buffer_m``. No Overpass or Nominatim request is made, so a busy public
+    server can't fail the run. The result is cached under ``open_street_dir`` as
+    ``"<municipality>, Spain.gpkg"``; once that file exists the PBF is not read
+    again.
 
     Parameters
     ----------
     open_street_dir : str
         Cache directory for OSM downloads.
-    ine_code, cadaster_code : str, optional
-        Municipality selector (one of these or ``query_location`` is required).
-    query_location : str, optional
-        Free-text place query (e.g. ``"Barcelona, Spain"``).
+    ine_code, cadaster_code : str
+        Municipality selector (one is required); picks the OSM extract and names
+        the cache file.
+    bounds : tuple, optional
+        ``(minx, miny, maxx, maxy)`` of the area to cover, in ``crs`` (EPSG:25831
+        when ``crs`` is None). Required unless the cache file already exists.
     crs : optional
-        Target CRS for the returned geometries.
+        CRS of ``bounds`` and of the returned geometries.
+    buffer_m : float, default 200
+        Margin (metres) added around ``bounds``.
 
     Returns
     -------
     geopandas.GeoDataFrame
-        The street-network edges for the municipality.
+        One row per street (multi-part ways are exploded to LineStrings), with
+        ``element``, ``id`` and ``geometry``.
     """
-    if not query_location:
-        if not ine_code:
-            if cadaster_code:
-                ine_code = cadaster_to_ine_codes([cadaster_code])[0]
-            else:
-                raise("One of these should be defined: ine_code, cadaster_code or query_location.")
-        mun = municipality_name(ine_code)
-        if isinstance(mun, list):
-            if not mun:
-                raise ValueError(f"No municipality name found for INE code {ine_code}")
-            mun = mun[0]
-        query_location = f"{mun}, Spain"
+    if not ine_code:
+        if not cadaster_code:
+            raise ValueError("One of these must be defined: ine_code or cadaster_code.")
+        ine_code = cadaster_to_ine_codes([cadaster_code])[0]
+    if not cadaster_code:
+        cadaster_code = ine_to_cadaster_codes([ine_code])[0]
+    mun = municipality_name(ine_code)
+    if isinstance(mun, list):
+        if not mun:
+            raise ValueError(f"No municipality name found for INE code {ine_code}")
+        mun = mun[0]
+    query_location = f"{mun}, Spain"
 
     os.makedirs(open_street_dir, exist_ok=True)
     fn = f"{open_street_dir}/{query_location}.gpkg"
+    clean_layer_name = re.sub(r'[^a-zA-Z0-9_]', '_', query_location.replace(' ', '_'))
 
     if not os.path.exists(fn):
-        # Get geodataframe for the query location
-        gdf_place = ox.geocode_to_gdf(query_location)
+        if bounds is None:
+            raise ValueError("bounds must be given to parse the streets from the OSM extract.")
+        from hypercadaster_ES import downloaders
+        from pyrosm import OSM
 
-        # Create a single polygon from multiple geometries
-        polygon = gdf_place.geometry.unary_union
+        subregion_slug = cadaster_code_to_geofabrik_subregion(cadaster_code)
+        pbf_path = downloaders.download_osm_pbf(open_street_dir, subregion_slug)
+        if pbf_path is None:
+            raise RuntimeError(f"Could not obtain OSM extract for subregion '{subregion_slug}'.")
 
-        # Get streets within this polygon
-        streets_gdf = ox.features_from_polygon(
-            polygon,
-            tags={"highway": True}
-            # ["motorway", "trunk", "primary", "secondary", "tertiary", "road", "unclassified",
-            #  "living_street", "service", "footway", "residential", "pedestrian", "motorway_link",
-            #  "trunk_link", "primary_link", "secondary_link", "tertiary_link"]
-        )
-        streets_gdf = streets_gdf.reset_index()
-        streets_gdf = streets_gdf[streets_gdf['element']=="way"]
+        minx, miny, maxx, maxy = bounds
+        bbox = gpd.GeoSeries([box(minx - buffer_m, miny - buffer_m, maxx + buffer_m, maxy + buffer_m)],
+                             crs=crs if crs is not None else "EPSG:25831").to_crs("EPSG:4326")
+        sys.stderr.write(f"Parsing streets of {query_location} from OSM extract {subregion_slug}...\n")
+        osm = OSM(pbf_path, bounding_box=list(bbox.total_bounds))
+        streets_gdf = osm.get_data_by_custom_criteria(
+            custom_filter={"highway": True}, filter_type="keep",
+            keep_nodes=False, keep_ways=True, keep_relations=False)
+        if streets_gdf is None or len(streets_gdf) == 0:
+            streets_gdf = gpd.GeoDataFrame({"element": [], "id": []}, geometry=[], crs="EPSG:4326")
         streets_gdf = streets_gdf[~streets_gdf['geometry'].isna()]
+        streets_gdf["element"] = "way"
+        streets_gdf = streets_gdf[["element", "id", "geometry"]]
+        # pyrosm returns each way as a MultiLineString of its 2-point segments:
+        # merge them back into one LineString per way.
+        streets_gdf["geometry"] = streets_gdf.geometry.apply(
+            lambda g: linemerge(g) if g.geom_type == "MultiLineString" else g)
+        streets_gdf = streets_gdf.explode(index_parts=False).reset_index(drop=True)
         streets_gdf = streets_gdf.to_crs("EPSG:25831")
-        streets_gdf = streets_gdf.loc[:,streets_gdf.columns.isin([
-            "element", "id", "geometry"])]
-        # Clean layer name for GPKG compatibility (remove special characters and spaces)
-        import re
-        clean_layer_name = re.sub(r'[^a-zA-Z0-9_]', '_', query_location.replace(' ', '_'))
         streets_gdf.to_file(fn, driver="GPKG", layer=clean_layer_name)
     else:
-        # Try to read existing file - check available layers first
-        import re
-        clean_layer_name = re.sub(r'[^a-zA-Z0-9_]', '_', query_location.replace(' ', '_'))
-        
         try:
             # Check what layers exist in the file
             available_layers = list(pyogrio.list_layers(fn)[:, 0])

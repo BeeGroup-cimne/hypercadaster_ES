@@ -41,7 +41,6 @@ INSTALL_REQUIRES = [
     "pygeoif>=0.7",
 
     # --- OSM / Networks ---
-    "osmnx>=1.8,<2.1",
     "pyrosm>=0.6",  # local PBF POI parsing (MIT); avoids Overpass rate limits
     "networkx>=3.2",
 

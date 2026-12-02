@@ -1026,6 +1026,7 @@ def process_building_parts(code, building_part_gdf_, buildings_CAT, parcels_gdf,
         streets_gdf = utils.get_streets_open_street_maps(
             open_street_dir=open_street_dir,
             cadaster_code=code,
+            bounds=gdf_global.total_bounds,
             crs=gdf_global.crs)
         streets_gdf = streets_gdf[streets_gdf.geometry.apply(lambda geom: isinstance(geom, LineString))]
 

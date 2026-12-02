@@ -246,7 +246,7 @@ Community-contributed geographic data providing additional context and validatio
 
 #### **Street Networks**
 - **Content**: Road geometries, intersection analysis, accessibility metrics
-- **Format**: OSM XML, Shapefile conversion
+- **Format**: every `highway=*` way, parsed locally with pyrosm from the cached Geofabrik `.osm.pbf` extract (the one the POIs use) and cached per municipality as GeoPackage — no Overpass/Nominatim request
 - **Coverage**: Global (used for Spanish municipalities)
 - **Update Frequency**: Continuous community updates
 - **Attributes Include**:
