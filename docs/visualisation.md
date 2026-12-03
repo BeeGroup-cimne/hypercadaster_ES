@@ -16,7 +16,7 @@ building_parts_inference=True, use_CAT_files=True)` result, as in
 | [Shadows and horizon](#shadows-and-horizon) | `hc.utils.plot_building_shadows_analysis` | PNG/PDF or interactive HTML | inference |
 | [3-D building geometry](#3-d-building-geometry) | `hc.utils.plot_building_3d_geometry` | interactive HTML (three.js) | inference + CAT files |
 | [3-D EnergyPlus model](#3-d-energyplus-model) | `hc.energy.plot_idf_geometry` | interactive HTML (three.js) | an IDF from `build_energy_model` |
-| [Scenario report](#scenario-report) | `hc.reporting.scenario_report` | one HTML page per use | `run_behavior_scenarios` |
+| [Scenario report](energy-model.md#the-scenario-report) | `hc.reporting.scenario_report` | one HTML page per use (in the energy-model docs) | `run_behavior_scenarios` |
 | [Diagnostics](#diagnostic-plots) | `merge(building_parts_plots=True)`, `hc.interoperability.*` | PDF / PNG / Folium HTML | see below |
 
 All the building plots take the `merge` frame and a `building_reference`. The heavy
@@ -191,51 +191,6 @@ panels. Toggle each surface category in the legend. The envelope is opaque
 (`envelope_opacity`). `opacity` applies to the interior surfaces and the
 building's own shading, `shading_opacity` to the neighbours. See
 [Energy model § Geometry](energy-model.md#1-geometry).
-
-## Scenario report
-
-```python
-kpis = hc.energy.run_behavior_scenarios(...)
-reports = hc.reporting.scenario_report(
-    kpis,
-    output_path_html=f"{wd}/{br}_scenarios.html",
-    output_path_csv=f"{wd}/{br}_scenario_kpis.csv",
-    output_dir=f"{wd}/energyplus/scenarios",
-    building_reference=br,
-    zone_areas=hc.energy._zone_floor_areas(idf),
-    zone_uses=hc.energy.zone_use_categories(idf),
-    year=2021,
-)   # → {"residential": "..._scenarios_residential.html", "commercial": ..., "offices": ...}
-```
-
-One self-contained HTML page **per use**, because a dwelling, a shop and the
-garage below them are not one thing to average. The top half compares the
-occupant scenarios on that use's zones:
-
-- thermal demand;
-- solar and internal gains;
-- delivered setpoints;
-- domestic hot water;
-- discomfort;
-- the indoor-temperature, CO₂ and air-change spreads.
-
-Given `output_dir`, the bottom half adds the hourly EnergyPlus series behind those
-numbers, including the worst heating and cooling weeks. Plotly is inlined, so the
-page opens offline. On 1706206CG0110F that is three pages: residential (the 32
-dwellings), commercial (the two shops) and offices (floor 1). The figures below
-are from the residential page, with the six scenarios run over 2021.
-
-![Residential scenario report of 1706206CG0110F: six scenarios, 3,134 m² over 32 dwellings, demand from 64.0 kWh/m² (aware) to 87.8 kWh/m² (unaware), and the thermal demand per scenario and season as bars](figures/scenario_report_summary.png)
-
-The spreads show min–max, p10–p90 and p20–p80 bands with the **mean** as the
-marker. Outdoor-air rates never use a median: a window opened for one hour in
-twenty-one has a median of zero, which is not the air the room received.
-
-![Outdoor-air change rate spread per scenario, day and night, in heating, in-between and cooling seasons](figures/scenario_report_spread.png)
-
-See [Energy model § Scenarios](energy-model.md#5-the-scenarios) and
-[§ KPIs and the report](energy-model.md#6-kpis-and-the-report) for what each
-scenario and KPI means.
 
 ## Diagnostic plots
 
