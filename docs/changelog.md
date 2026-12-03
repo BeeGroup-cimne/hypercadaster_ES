@@ -4,6 +4,19 @@ All notable changes to hypercadaster_ES will be documented in this file. The for
 
 ## [Unreleased]
 
+### ✨ Effective (last usable) year of every building
+
+The INSPIRE Building layer's `dateOfConstruction/end` was dropped. It is CAT's
+*antigüedad efectiva* — the last year the building was made fit for use by a
+reform or rehabilitation (on Lleida it matches CAT's newest effective year in 96 %
+of the buildings where it differs from the construction year). It is now kept as
+`year_of_effective_construction`, which for buildings that are not usable today
+(`building_status` `declined` / `ruin`) is their last year of usefulness. A
+malformed `beginning` (`"900-"`, `"2-01"`…) now falls back to it instead of leaving
+`year_of_construction` empty, and buildings without CAT data take it as the
+effective year of their theoretical space. Catastro records no date of decline,
+ruin or demolition, and `-` buildings carry no dates at all.
+
 ### 🐛 The CTE case no longer dehumidifies out of its cooling season
 
 The normative `cte` case keeps its HVAC available all year and switches the

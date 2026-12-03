@@ -127,3 +127,19 @@ def test_noop_without_CAT_or_buildings(cat, gdf):
     # every building already has CAT data -> nothing to add
     only_b1 = gdf[gdf["building_reference"] == "B1"]
     assert bi.add_theoretical_CAT_spaces(cat, only_b1, "25900").height == cat.height
+
+
+def test_effective_year_comes_from_the_INSPIRE_end_date(cat, gdf):
+    gdf = gdf.assign(year_of_effective_construction=[2005, 2010, None])
+    out = bi.add_theoretical_CAT_spaces(cat, gdf, "25900")
+
+    b2 = out.filter(pl.col("building_reference") == "B2")
+    assert b2["building_space_year"][0] == 1996
+    assert b2["building_space_effective_year"][0] == 2010
+
+
+def test_effective_year_falls_back_to_the_construction_year(cat, gdf):
+    out = bi.add_theoretical_CAT_spaces(cat, gdf, "25900")
+
+    b2 = out.filter(pl.col("building_reference") == "B2")
+    assert b2["building_space_effective_year"][0] == 1996

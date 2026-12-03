@@ -45,8 +45,9 @@ Prefixes tell you where a column comes from:
 | Column | Type | Description |
 |--------|------|-------------|
 | `building_use` | String | Primary building usage classification |
-| `building_status` | String | Construction status (completed, under construction, etc.) |
+| `building_status` | String | INSPIRE `conditionOfConstruction`: `functional`, `declined` (deficient, not usable under normal conditions), `ruin`, or `-` (no data; these carry no construction dates either) |
 | `year_of_construction` | Integer | Construction year |
+| `year_of_effective_construction` | Integer | Last year the building was made fit for use: the INSPIRE `dateOfConstruction/end`, i.e. CAT's *antigüedad efectiva* (latest reform or rehabilitation). Equal to `year_of_construction` when never reformed; for buildings that are not usable today (`building_status` `declined`/`ruin`) it is their last year of usefulness. A malformed construction year falls back to it |
 | `n_building_units` | Integer | Number of individual units/dwellings |
 | `n_dwellings` | Integer | Number of residential units |
 | `n_floors_above_ground` | Integer | Floors above ground level |

@@ -41,12 +41,13 @@ HEAVY_BLOB_COLS = frozenset({
     "sbr__wall_segments", "br__wall_segments",
 })
 
-# The 12-column projection that `read_addresses_indicators` returns when
+# The 13-column projection that `read_addresses_indicators` returns when
 # the caller didn't run building-parts inference. Mirrors the strip-down
 # in mergers.py around the `not building_parts_inference` branch.
 BASIC_BUILDING_COLUMNS = (
     "gml_id", "building_status", "building_reference", "building_use",
-    "building_geometry", "year_of_construction", "n_building_units",
+    "building_geometry", "year_of_construction",
+    "year_of_effective_construction", "n_building_units",
     "n_dwellings", "n_floors_above_ground", "building_area",
     "zone_reference", "zone_type",
 )

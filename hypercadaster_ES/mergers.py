@@ -1062,6 +1062,37 @@ def classify_non_occupied_thermal_zones(building_gdf_):
     return building_gdf_
 
 
+def inspire_construction_years(building_gdf):
+    """Parse the INSPIRE construction dates into integer years.
+
+    ``dateOfConstruction/beginning`` (renamed ``year_of_construction``) is the
+    construction year; ``/end`` (renamed ``year_of_effective_construction``) is
+    CAT's *antigüedad efectiva* — the last year the building was made fit for
+    use by a reform or rehabilitation, equal to the construction year when it
+    was never reformed. It is the only year of usefulness INSPIRE gives for
+    buildings that are no longer usable (``declined`` / ``ruin``): Catastro
+    records no date of decline or demolition.
+
+    The dates come as ISO strings, a few malformed (``"900-"``, ``"--01"``),
+    which parse to null. A null construction year falls back to the effective
+    one, and the effective year never precedes (nor lacks) the construction
+    year.
+    """
+    for col in ('year_of_construction', 'year_of_effective_construction'):
+        if col in building_gdf.columns:
+            building_gdf[col] = pd.to_numeric(
+                building_gdf[col].astype('string').str[:4],
+                errors='coerce').astype('Int64')
+    if {'year_of_construction', 'year_of_effective_construction'}.issubset(building_gdf.columns):
+        built = building_gdf['year_of_construction'].fillna(
+            building_gdf['year_of_effective_construction'])
+        effective = building_gdf['year_of_effective_construction']
+        building_gdf['year_of_construction'] = built
+        building_gdf['year_of_effective_construction'] = (
+            effective.where(effective >= built, built).fillna(built))
+    return building_gdf
+
+
 def join_cadaster_building(gdf, cadaster_dir, census_tracts_dir, DEM_raster_dir,
                            cadaster_codes, results_dir, open_street_dir, building_parts_plots=False,
                            plot_zones_ratio=0.01, building_parts_inference=False,
@@ -1138,22 +1169,15 @@ def join_cadaster_building(gdf, cadaster_dir, census_tracts_dir, DEM_raster_dir,
             'numberOfFloorsAboveGround': 'n_floors_above_ground',
             'numberOfFloorsBelowGround': 'n_floors_below_ground',
             'reference': 'building_reference',
-            'beginning': 'year_of_construction'
+            'beginning': 'year_of_construction',
+            'end': 'year_of_effective_construction'
         })
-        if 'year_of_construction' in building_gdf_.columns:
-            building_gdf_['year_of_construction'] = (
-                building_gdf_['year_of_construction']
-                .astype('string')
-                .str[:4]
-            )
-
-            building_gdf_['year_of_construction'] = pd.to_numeric(
-                building_gdf_['year_of_construction'], errors='coerce').astype('Int64')
+        building_gdf_ = inspire_construction_years(building_gdf_)
 
         building_gdf_.drop(
             ["localId", "namespace", "officialAreaReference", "value_uom", "horizontalGeometryEstimatedAccuracy",
              "horizontalGeometryEstimatedAccuracy_uom", "horizontalGeometryReference", "referenceGeometry",
-             "documentLink", "format", "sourceStatus", "beginLifespanVersion", "end", "endLifespanVersion",
+             "documentLink", "format", "sourceStatus", "beginLifespanVersion", "endLifespanVersion",
              "informationSystem"],
             inplace=True, axis=1)
         building_gdf_ = building_gdf_.set_geometry("building_geometry")
@@ -1394,7 +1418,8 @@ def join_cadaster_building(gdf, cadaster_dir, census_tracts_dir, DEM_raster_dir,
                 # can LEFT JOIN it against br_results in DuckDB.
                 slim_cols = ['gml_id', 'building_status', 'building_reference',
                              'building_use', 'building_geometry',
-                             'year_of_construction', 'zone_reference',
+                             'year_of_construction',
+                             'year_of_effective_construction', 'zone_reference',
                              'zone_type']
                 _slim = building_gdf_[slim_cols].copy(deep=False)
 
@@ -1435,6 +1460,7 @@ def join_cadaster_building(gdf, cadaster_dir, census_tracts_dir, DEM_raster_dir,
                                b."building_use",
                                ST_GeomFromWKB(b."building_geometry") AS "building_geometry",
                                b."year_of_construction",
+                               b."year_of_effective_construction",
                                b."zone_reference",
                                b."zone_type",
                                r.* EXCLUDE ({_br_exclude_sql})
@@ -1572,13 +1598,15 @@ def join_cadaster_building(gdf, cadaster_dir, census_tracts_dir, DEM_raster_dir,
             else:
                 sys.stderr.write("Warning: Building parts inference returned no results\n")
                 building_gdf_ = building_gdf_[['gml_id', 'building_status', 'building_reference', 'building_use',
-                                              'building_geometry', 'year_of_construction', 'zone_reference', 'zone_type']]
+                                              'building_geometry', 'year_of_construction', 'year_of_effective_construction',
+                                              'zone_reference', 'zone_type']]
 
         if buildings_CAT is not None:
             #['n_building_units', 'n_dwellings', 'n_floors_above_ground', 'building_area']
             if not building_parts_inference:
                 building_gdf_ = building_gdf_[['gml_id', 'building_status', 'building_reference', 'building_use',
-                                             'building_geometry', 'year_of_construction', 'zone_reference', 'zone_type']]
+                                             'building_geometry', 'year_of_construction', 'year_of_effective_construction',
+                                             'zone_reference', 'zone_type']]
                 # CAT yields the full br__* per-building aggregates (building_spaces_*,
                 # area_with_communals, economic_value, ...) without any geometric
                 # inference — fold them in so this path matches the inference path
@@ -1713,7 +1741,8 @@ def join_cadaster_building(gdf, cadaster_dir, census_tracts_dir, DEM_raster_dir,
         elif not building_parts_inference:
             # Only strip to basic columns when building_parts_inference is explicitly False
             building_gdf_ = building_gdf_[['gml_id', 'building_status', 'building_reference', 'building_use',
-                                         'building_geometry', 'year_of_construction', 'n_building_units', 'n_dwellings',
+                                         'building_geometry', 'year_of_construction', 'year_of_effective_construction',
+                                         'n_building_units', 'n_dwellings',
                                          'n_floors_above_ground', 'building_area', 'zone_reference', 'zone_type']]
         # When building_parts_inference=True but buildings_CAT=None, keep all columns (including br__ and sbr_data)
 
@@ -2512,6 +2541,7 @@ DEFAULT_BUILDING_AGGS = {
     "n_floors_below_ground": "mean",
     "building_area": "sum",
     "year_of_construction": "mean",
+    "year_of_effective_construction": "mean",
     "elevation": "mean",
     # CAT-derived use type areas
     "building_area_residential": "sum",

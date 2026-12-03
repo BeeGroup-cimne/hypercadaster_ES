@@ -4153,8 +4153,10 @@ def add_theoretical_CAT_spaces(buildings_CAT, building_gdf, cadaster_code):
       which equals the CAT total built area across floors for buildings that
       do have CAT data, falling back to the footprint area when it is absent
       or zero. All of it is private area (no communals);
-    - effective year from ``year_of_construction`` so the energy archetypes
-      still have an age to work with.
+    - construction year from ``year_of_construction`` and effective year from
+      ``year_of_effective_construction`` (INSPIRE's last year of usefulness,
+      i.e. the latest reform), falling back to the construction year, so the
+      energy archetypes still have an age to work with.
 
     Only the undeveloped-parcel supplements ("solares", added later in
     ``mergers`` from CAT dataset 15) are left alone — they have no geometry and
@@ -4166,7 +4168,8 @@ def add_theoretical_CAT_spaces(buildings_CAT, building_gdf, cadaster_code):
         Per-space CAT rows; returned unchanged when None.
     building_gdf : geopandas.GeoDataFrame
         The INSPIRE Building layer (``building_reference``, ``building_use``,
-        ``building_area``, ``year_of_construction`` + geometry).
+        ``building_area``, ``year_of_construction``, optionally
+        ``year_of_effective_construction`` + geometry).
     cadaster_code : str
         Municipality code, written to the synthetic rows' ``cadaster_code``.
 
@@ -4199,7 +4202,10 @@ def add_theoretical_CAT_spaces(buildings_CAT, building_gdf, cadaster_code):
     # None (not NaN) for the buildings with no construction year, so the value
     # casts cleanly into CAT's integer year columns.
     year = pd.to_numeric(missing.get("year_of_construction"), errors="coerce")
+    effective = pd.to_numeric(missing.get("year_of_effective_construction", year),
+                              errors="coerce").fillna(year)
     year = [None if pd.isna(v) else int(v) for v in year]
+    effective = [None if pd.isna(v) else int(v) for v in effective]
 
     refs = missing["building_reference"].astype(str).tolist()
     rows = pl.DataFrame({
@@ -4212,7 +4218,7 @@ def add_theoretical_CAT_spaces(buildings_CAT, building_gdf, cadaster_code):
         "building_space_address": refs,
         "building_space_floor_name": ["00"] * len(refs),
         "building_space_year": year,
-        "building_space_effective_year": year,
+        "building_space_effective_year": effective,
         "building_space_total_area": area.to_numpy(),
         "building_space_total_area_without_communal": area.to_numpy(),
         "building_space_area_with_communal": area.to_numpy(),

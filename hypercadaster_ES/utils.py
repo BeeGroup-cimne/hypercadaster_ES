@@ -5721,7 +5721,7 @@ def read_addresses_indicators(cadaster_code, wd):
     """Read basic building indicators for a municipality.
 
     When ``hc.merge(...)`` was run with ``building_parts_inference=False``,
-    the central DuckDB still carries the 12 basic columns (gml_id,
+    the central DuckDB still carries the 13 basic columns (gml_id,
     building_status, building_reference, ..., zone_type).  Query that
     table directly instead of a separate pickle artifact.
 
@@ -5739,8 +5739,11 @@ def read_addresses_indicators(cadaster_code, wd):
                     con, "buildings",
                     where="cadaster_code = ?", params=[cadaster_code],
                 )
-                if not df.empty and set(_db.BASIC_BUILDING_COLUMNS).issubset(df.columns):
-                    return df[_db.BASIC_BUILDING_COLUMNS]
+                # Databases merged before year_of_effective_construction
+                # existed lack it; return what they have.
+                required = set(_db.BASIC_BUILDING_COLUMNS) - {"year_of_effective_construction"}
+                if not df.empty and required.issubset(df.columns):
+                    return df[[c for c in _db.BASIC_BUILDING_COLUMNS if c in df.columns]]
             finally:
                 con.close()
         except Exception:
