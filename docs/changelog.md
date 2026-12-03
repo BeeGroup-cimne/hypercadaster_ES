@@ -4,6 +4,24 @@ All notable changes to hypercadaster_ES will be documented in this file. The for
 
 ## [Unreleased]
 
+### 🐛 The CTE case no longer dehumidifies out of its cooling season
+
+The normative `cte` case keeps its HVAC available all year and switches the
+service that is out of season off by parking its setpoint (−50 / 100 °C). A parked
+cooling setpoint does not stop the Ideal Loads coil from *dehumidifying*, so with
+the comfort-field humidistat (~47 % RH) it went on drying the dwellings through
+winter and the in-between season. Cooling now has its own availability schedule
+(`AVAIL_CTE_COOL`, on in `residential_cte.seasons.cooling_months` only), and
+dehumidification stops with it. On 1706206CG0110F this removed 0.83 kWh/m² of
+"cooling" from the heating season and 1.11 kWh/m² from the in-between one.
+
+### 🐛 Delivered setpoint ignores parked setpoints
+
+`avg_setpoint_c` averaged the setpoint over the hours the coil ran, including
+hours whose setpoint was parked out of season — which is how the CTE case
+reported a 42.4 °C in-between "setpoint". Hours held at `off_heating` /
+`off_cooling` are now left out.
+
 ## [1.4.8] - 2026-12-02
 
 ### 🛣️ Streets come from the local OSM extract, not Overpass

@@ -1303,6 +1303,21 @@ def test_avg_setpoint_mixes_heating_and_cooling_hours(tmp_path):
     assert r["hvac_hours"] == 48
 
 
+def test_avg_setpoint_skips_parked_setpoints(tmp_path):
+    # The coil can run with its setpoint parked out of season (dehumidifying with
+    # cooling at 100 °C). Those hours are not a delivered setpoint: averaging the
+    # 100 in is what reported a 42 °C "setpoint" for the CTE case.
+    csv = _rich_csv(tmp_path, n=48,
+                    heat_j=[3.6e6] * 24 + [0.0] * 24,
+                    cool_j=[0.0] * 24 + [1.8e6] * 24,
+                    sp_heat=[20.0] * 48, sp_cool=[100.0] * 48)
+    recs = energy._zone_scenario_kpis(
+        energy._read_eplus_csv(csv), {"H_F1": {"use_type": "Residential"}},
+        {"H_F1": 50.0}, "II")
+    r = next(x for x in recs if x["season"] == "heating")
+    assert r["avg_setpoint_c"] == pytest.approx(20.0)
+
+
 def test_season_specific_demand_columns_are_gone(tmp_path):
     # The row's season already says which service it describes.
     csv = _rich_csv(tmp_path, n=24, heat_j=[3.6e6] * 24, cool_j=[1.8e6] * 24)
@@ -2414,9 +2429,23 @@ def test_co2_kpis_over_occupied_hours(tmp_path):
 
 def _cte_schedules():
     idf = _FakeIdf()
-    name, avail = energy._add_cte_thermostat(idf)
+    name, avail, _cool_avail = energy._add_cte_thermostat(idf)
     by = {str(o.Name): [str(f) for f in o.obj] for o in idf.idfobjects["SCHEDULE:COMPACT"]}
     return idf, name, avail, by
+
+
+def test_cte_cooling_is_available_in_the_cooling_months_only():
+    # A parked cooling setpoint does not stop the coil DEHUMIDIFYING: without its
+    # own availability the CTE dwellings were dried to ~47 % RH all winter.
+    idf = _FakeIdf()
+    _name, _avail, cool_avail = energy._add_cte_thermostat(idf)
+    by = {str(o.Name): [str(f) for f in o.obj] for o in idf.idfobjects["SCHEDULE:COMPACT"]}
+    assert cool_avail == "AVAIL_CTE_COOL"
+    # Jan–May off, Jun–Sep on, Oct–Dec off.
+    assert by[cool_avail] == [
+        "Through: 5/31", "For: AllDays", "Until: 24:00,0",
+        "Through: 9/30", "For: AllDays", "Until: 24:00,1",
+        "Through: 12/31", "For: AllDays", "Until: 24:00,0"]
 
 
 def test_cte_hvac_is_available_all_year():
@@ -2460,6 +2489,7 @@ def test_only_the_cte_case_changed():
     src = inspect.getsource(energy._apply_occupant_control)
     assert "av_always = _avail(" in src          # still season-gated for the rest
     assert "iz.System_Availability_Schedule_Name = av_cte" in src
+    assert "iz.Cooling_Availability_Schedule_Name = av_cte_cool" in src
 
 
 # --------------------------------------------------------------------------- #

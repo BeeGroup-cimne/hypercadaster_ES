@@ -5280,11 +5280,18 @@ def _add_cte_thermostat(idf):
     is out of its season is made unreachable by its setpoint instead (EnergyPlus
     offers no way to disable one side of a HVACTemplate thermostat).
 
+    A parked cooling setpoint does not stop the Ideal Loads cooling coil from
+    DEHUMIDIFYING, though: with the comfort-field humidistat on, it went on drying
+    the dwelling to ~47 % RH all winter. Cooling (and with it dehumidification) is
+    therefore also gated by its own availability schedule, on in the cooling
+    months only.
+
     Within its season the standard also prescribes a shape, not a constant: a
     heating night setback, and a tighter cooling consigna for the occupied
     evening. Values come from ``residential_cte.setpoints``.
 
-    Returns ``(thermostat_name, availability_schedule_name)``.
+    Returns ``(thermostat_name, availability_schedule_name,
+    cooling_availability_schedule_name)``.
     """
     cfg = globals().get("_RES_CTE", {}) or {}
     seasons = cfg.get("seasons", {}) or {}
@@ -5322,7 +5329,14 @@ def _add_cte_thermostat(idf):
                          Cooling_Setpoint_Schedule_Name="SP_CTE_COOL")
     avail = _sched_compact(idf, "AVAIL_CTE", "Fraction",
                            ["For: AllDays", "Until: 24:00,1"])
-    return name, avail
+    cool_avail = "AVAIL_CTE_COOL"
+    if cool_avail not in {str(o.Name).upper()
+                          for o in idf.idfobjects.get("SCHEDULE:COMPACT", [])}:
+        _sched(idf, cool_avail, "Fraction",
+               _month_blocks({m: ["For: AllDays",
+                                  f"Until: 24:00,{1 if m in cool_months else 0}"]
+                              for m in range(1, 13)}))
+    return name, avail, cool_avail
 
 
 def _add_night_activity_schedule(idf, cat="residential"):
@@ -8314,7 +8328,7 @@ def _apply_occupant_control(idf, zone_meta, seed=0, sp_offset=(0.0, 0.0),
     cte_vent_ach = float(cte_cfg.get("night_ventilation_ach", 4.0))
     cte_h0, cte_h1 = cte_cfg.get("night_ventilation_hours", [1, 8])
     cte_tau = float(cte_cfg.get("shade_transmittance", 0.4))
-    tstat_cte, av_cte = _add_cte_thermostat(idf)
+    tstat_cte, av_cte, av_cte_cool = _add_cte_thermostat(idf)
     cte_occ = _sched_compact(idf, "SC_OCC_CTE", "Fraction", _CTE_OCC_PROFILE)
     cte_gain = _sched_compact(idf, "SC_GAIN_CTE", "Fraction", _CTE_GAIN_PROFILE)
     # Shadow control ≈ radiation > 140 W/m² → deploy (approximated as daytime).
@@ -8426,6 +8440,7 @@ def _apply_occupant_control(idf, zone_meta, seed=0, sp_offset=(0.0, 0.0),
                 # All year, no in-between gate: the standard never stops
                 # conditioning, it only changes which service its calendar allows.
                 iz.System_Availability_Schedule_Name = av_cte
+                iz.Cooling_Availability_Schedule_Name = av_cte_cool
                 iz.Template_Thermostat_Name = tstat_cte
             else:
                 # 'aware' conditions while someone is home, 'unaware' through every
@@ -9093,6 +9108,11 @@ def _zone_scenario_kpis(main_df, zone_meta, areas, comfort_cat="II",
     _co2_thresholds = [float(t) for t in
                        (globals().get("_CO2", {}) or {}).get("thresholds", [1000, 1400])]
     season_mask, season_days, season_ranges = _hourly_season_mask(main_df, out_col)
+    # The setpoints that switch a service off out of its season (see
+    # ``_add_cte_thermostat``); hours held at them are not a delivered setpoint.
+    _off_sp = ((globals().get("_RES_CTE", {}) or {}).get("setpoints", {}) or {})
+    _off_h = float(_off_sp.get("off_heating", -50))
+    _off_c = float(_off_sp.get("off_cooling", 100))
     records = []
     for zname_u, s in zone_meta.items():
         cat = _resolve_use_category(s)
@@ -9170,16 +9190,22 @@ def _zone_scenario_kpis(main_df, zone_meta, areas, comfort_cat="II",
             and a cooling setpoint side by side left one of them meaningless in
             every row. Averaging the schedule instead of the running hours would
             mix in the setback and the free-floating hours, which is not a
-            temperature the building was ever held at."""
+            temperature the building was ever held at.
+
+            Hours whose setpoint is PARKED (``off_heating`` / ``off_cooling``, the
+            values that switch a service off out of its season) are left out: the
+            coil can still run in them — dehumidifying with cooling parked at
+            100 °C — and averaging that 100 °C in is not a setpoint either."""
             vals = []
-            for col, served in ((sph_c, heat), (spc_c, cool)):
+            for col, served, parked in ((sph_c, heat, lambda v: v <= _off_h),
+                                        (spc_c, cool, lambda v: v >= _off_c)):
                 if not col:
                     continue
                 running = smask & (served > 0.0)
                 if not running.any():
                     continue
                 v = main_df[col].values[running]
-                v = v[_np.isfinite(v)]
+                v = v[_np.isfinite(v) & ~parked(main_df[col].values[running])]
                 if v.size:
                     vals.append((float(v.sum()), int(v.size)))
             tot = sum(n for _v, n in vals)

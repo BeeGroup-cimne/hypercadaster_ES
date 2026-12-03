@@ -235,7 +235,7 @@ documents which is which.
 | **unaware** | fixed band (`hvac.unaware`) | every **waking** hour, home or not — plus the nights it forgets to switch off | 1–3 short random airings a day; sleeps with the windows open on some nights | never touches them |
 | **passive** | as aware, widest tolerance | as aware | as aware | as aware |
 | **always_on** | fixed band (`hvac.always_on`) | 24 h | none | none |
-| **cte** | CTE normative 21/26, no setback | all year | fixed 4 ren/h on summer nights 01–08 | radiation-triggered persiana only |
+| **cte** | CTE normative 21/26, no setback | all year; cooling — and with it dehumidification — only in the cooling months (Jun–Sep) | fixed 4 ren/h on summer nights 01–08 | radiation-triggered persiana only |
 
 `passive` and `always_on` are in no default scenario; reach them with
 `build_energy_model(residential_behavior=…)` or a custom `scenarios=` dict.

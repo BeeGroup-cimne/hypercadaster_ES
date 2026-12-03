@@ -368,7 +368,9 @@ humidistat; the default `dehumidification` matches what a dwelling actually has 
 cooling coil, not a humidifier). `humidity_setpoint: field` holds the field's
 **effective** ceiling at the cooling setpoint (47.1 % RH at 25.5 °C) rather than
 the bare `rh_max` of 65 % — above ~22.3 °C the enthalpy line is the binding bound,
-and a humidistat set at 65 % leaves the dwelling outside the zone.
+and a humidistat set at 65 % leaves the dwelling outside the zone. Dehumidifying
+is the cooling coil's job, so it only runs while cooling is available: in the
+`cte` case, which is available all year, that is the cooling months only.
 
 Expect a **large cooling increase**: on the reference building this took the aware
 occupant from 9.6 to 26.9 MWh/yr while raising its time inside the field from
