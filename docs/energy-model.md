@@ -398,16 +398,22 @@ mean flattened the one thing worth seeing. Plotly is inlined, so the page opens
 offline.
 
 On **1706206CG0110F**, the Lleida block of the [Visualisation](visualisation.md)
-gallery, that is three pages: residential (the 32 dwellings), commercial (the two
-shops) and offices (floor 1). The example below is the residential page, with the
-six scenarios run over 2021.
+gallery, that is three pages, each with the six scenarios run over 2021:
+
+| Use | Zones | Interactive report |
+|---|---|---|
+| Residential | the 32 dwellings | [open](https://raw.githack.com/BeeGroup-cimne/hypercadaster_ES/main/docs/figures/scenario_report_residential.html?v=1.4.8) · [source](figures/scenario_report_residential.html) |
+| Commercial | the two ground-floor shops | [open](https://raw.githack.com/BeeGroup-cimne/hypercadaster_ES/main/docs/figures/scenario_report_commercial.html?v=1.4.8) · [source](figures/scenario_report_commercial.html) |
+| Offices | floor 1 | [open](https://raw.githack.com/BeeGroup-cimne/hypercadaster_ES/main/docs/figures/scenario_report_offices.html?v=1.4.8) · [source](figures/scenario_report_offices.html) |
+
+The figures below are from the residential page.
 
 [![Residential scenario report of 1706206CG0110F: six scenarios, 3,134 m² over 32 dwellings, demand from 64.0 kWh/m² (aware) to 87.8 kWh/m² (unaware), and the thermal demand per scenario and season as bars](figures/scenario_report_summary.png)](https://raw.githack.com/BeeGroup-cimne/hypercadaster_ES/main/docs/figures/scenario_report_residential.html?v=1.4.8)
 
 *Click the image for the
-[interactive report](https://raw.githack.com/BeeGroup-cimne/hypercadaster_ES/main/docs/figures/scenario_report_residential.html?v=1.4.8)
-([source file](figures/scenario_report_residential.html); this copy loads plotly
-from a CDN instead of inlining it, to keep the repository small).*
+[interactive residential report](https://raw.githack.com/BeeGroup-cimne/hypercadaster_ES/main/docs/figures/scenario_report_residential.html?v=1.4.8).
+These copies load plotly from a CDN instead of inlining it, to keep the
+repository small.*
 
 The spreads show min–max, p10–p90 and p20–p80 bands with the **mean** as the
 marker — never a median for the outdoor-air rates, as above.
