@@ -109,7 +109,7 @@ For detailed installation instructions and advanced examples, see [Installation 
 ## 👥 Authors & Contributors
 
 **Main Authors:**
-- **Jose Manuel Broto Vispe** - jmbrotovispe@gmail.com
+- **Jose Manuel Broto Vispe** - jmbroto@cimne.upc.edu
 - **Gerard Mor** - gmor@cimne.upc.edu
 - **Maite Sellart** - tsellart@cimne.upc.edu
 
