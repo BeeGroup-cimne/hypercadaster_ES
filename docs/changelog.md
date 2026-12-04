@@ -4,6 +4,8 @@ All notable changes to hypercadaster_ES will be documented in this file. The for
 
 ## [Unreleased]
 
+## [1.4.9] - 2026-12-04
+
 ### ✨ Effective (last usable) year of every building
 
 The INSPIRE Building layer's `dateOfConstruction/end` was dropped. It is CAT's

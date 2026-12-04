@@ -402,16 +402,16 @@ gallery, that is three pages, each with the six scenarios run over 2021:
 
 | Use | Zones | Interactive report |
 |---|---|---|
-| Residential | the 32 dwellings | [open](https://raw.githack.com/BeeGroup-cimne/hypercadaster_ES/main/docs/figures/scenario_report_residential.html?v=1.4.8) · [source](figures/scenario_report_residential.html) |
-| Commercial | the two ground-floor shops | [open](https://raw.githack.com/BeeGroup-cimne/hypercadaster_ES/main/docs/figures/scenario_report_commercial.html?v=1.4.8) · [source](figures/scenario_report_commercial.html) |
-| Offices | floor 1 | [open](https://raw.githack.com/BeeGroup-cimne/hypercadaster_ES/main/docs/figures/scenario_report_offices.html?v=1.4.8) · [source](figures/scenario_report_offices.html) |
+| Residential | the 32 dwellings | [open](https://raw.githack.com/BeeGroup-cimne/hypercadaster_ES/main/docs/figures/scenario_report_residential.html?v=1.4.9) · [source](figures/scenario_report_residential.html) |
+| Commercial | the two ground-floor shops | [open](https://raw.githack.com/BeeGroup-cimne/hypercadaster_ES/main/docs/figures/scenario_report_commercial.html?v=1.4.9) · [source](figures/scenario_report_commercial.html) |
+| Offices | floor 1 | [open](https://raw.githack.com/BeeGroup-cimne/hypercadaster_ES/main/docs/figures/scenario_report_offices.html?v=1.4.9) · [source](figures/scenario_report_offices.html) |
 
 The figures below are from the residential page.
 
-[![Residential scenario report of 1706206CG0110F: six scenarios, 3,134 m² over 32 dwellings, demand from 64.0 kWh/m² (aware) to 87.8 kWh/m² (unaware), and the thermal demand per scenario and season as bars](figures/scenario_report_summary.png)](https://raw.githack.com/BeeGroup-cimne/hypercadaster_ES/main/docs/figures/scenario_report_residential.html?v=1.4.8)
+[![Residential scenario report of 1706206CG0110F: six scenarios, 3,134 m² over 32 dwellings, demand from 64.0 kWh/m² (aware) to 87.8 kWh/m² (unaware), and the thermal demand per scenario and season as bars](figures/scenario_report_summary.png)](https://raw.githack.com/BeeGroup-cimne/hypercadaster_ES/main/docs/figures/scenario_report_residential.html?v=1.4.9)
 
 *Click the image for the
-[interactive residential report](https://raw.githack.com/BeeGroup-cimne/hypercadaster_ES/main/docs/figures/scenario_report_residential.html?v=1.4.8).
+[interactive residential report](https://raw.githack.com/BeeGroup-cimne/hypercadaster_ES/main/docs/figures/scenario_report_residential.html?v=1.4.9).
 These copies load plotly from a CDN instead of inlining it, to keep the
 repository small.*
 
