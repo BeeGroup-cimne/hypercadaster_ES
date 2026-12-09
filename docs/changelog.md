@@ -4,6 +4,15 @@ All notable changes to hypercadaster_ES will be documented in this file. The for
 
 ## [Unreleased]
 
+### 🏗️ Envelope archetypes follow the effective year
+
+`build_energy_model` picked the thermal-code period (envelope U-values, glazing,
+window infiltration) from `year_of_construction`. It now uses
+`year_of_effective_construction` — the latest reform or rehabilitation — and
+falls back to the construction year when there is none. A reformed building is
+modelled with the envelope of the code it was last refitted under. Balconies and
+the DB-HS3 ventilation rule still follow the construction year.
+
 ## [1.4.10] - 2026-12-09
 
 ### 📇 Author contact updated

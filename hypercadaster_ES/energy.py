@@ -34,7 +34,8 @@ Pipeline (see ``build_energy_model``):
      schedules, internal loads (people/lights/equipment/infiltration) and
      ideal-loads HVAC + thermostats by use category, plus simulation control
      and outputs. Constructions follow a **Spanish archetype template**
-     (``building_archetype``): the year of construction maps to a thermal-code
+     (``building_archetype``): the effective year (``_archetype_year``: the
+     latest reform, else the year of construction) maps to a thermal-code
      period (pre-1980 / NBE-CT-79 1980-2006 / CTE 2007-2013 / CTE post-2013)
      whose target envelope U-values drive the insulation thickness of each
      construction. The result is a runnable annual model; an EnergyPlus engine
@@ -3220,7 +3221,7 @@ def build_energy_model(gdf, building_reference, wd=None, output_path=None,
         # Resolve the Spanish archetype (thermal-code period × dominant use) →
         # envelope U-values driving the construction insulation thicknesses.
         dom_use = _dominant_use_type(zones)
-        arch = building_archetype(row.get("year_of_construction"), dom_use)
+        arch = building_archetype(_archetype_year(row), dom_use)
 
         # Attach the ERA5-Land EPW so idf.run() uses real local weather. The
         # EPW is cached per (ERA5-Land cell, year); coastal centroids resolve to
@@ -4879,9 +4880,27 @@ def _construction_period(year):
     return "post2013"
 
 
+def _archetype_year(row):
+    """Year that picks a building's envelope archetype: the effective year
+    (``year_of_effective_construction``, CAT's *antigüedad efectiva* — the latest
+    reform or rehabilitation), so a reformed building takes the thermal code it
+    was last refitted under. Falls back to ``year_of_construction`` when the
+    frame predates that column or leaves it empty."""
+    for col in ("year_of_effective_construction", "year_of_construction"):
+        v = row.get(col) if hasattr(row, "get") else None
+        try:
+            y = float(v)
+        except (TypeError, ValueError):      # None, pd.NA, junk
+            continue
+        if math.isfinite(y):
+            return int(y)
+    return None
+
+
 def building_archetype(year=None, use_type=None):
-    """Resolve a building archetype from year of construction (Spanish thermal
-    code period) and dominant use. Returns a dict with ``period``,
+    """Resolve a building archetype from a year (Spanish thermal code period;
+    ``build_energy_model`` passes the effective year, ``_archetype_year``) and
+    dominant use. Returns a dict with ``period``,
     ``use_category``, the period's ``envelope`` (target U-values + glazing) and
     the period's window ``infiltration`` (frame/glazing type + ACH).
 

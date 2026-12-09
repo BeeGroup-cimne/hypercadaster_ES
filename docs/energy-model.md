@@ -191,6 +191,13 @@ Constructions are assembled to hit the target U-values of the building's
 `post2013`) by solving for insulation thickness. Glazing takes the period's U, SHGC
 and visible transmittance.
 
+The period comes from the **effective year** (`year_of_effective_construction`,
+the cadaster's *antigüedad efectiva*: the latest reform or rehabilitation), so a
+1960 block rehabilitated in 2010 gets the 2007–2013 envelope and windows. It falls
+back to `year_of_construction` when there is no effective year. Balconies and
+the DB-HS3 ventilation rule still follow the construction year: a reform doesn't
+add balconies, and the model doesn't assume a refit added mechanical ventilation.
+
 Infiltration is the period's window technology (`windows.infiltration`), given as
 the **mean seasonal rate**, not the n50 blower-door figure — derived by the n50/20
 rule for a sheltered urban site. It is then scaled by the dwelling **conservation
