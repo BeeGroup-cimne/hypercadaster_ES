@@ -6,7 +6,7 @@ HERE = pathlib.Path(__file__).parent
 VERSION = "1.4.9"
 PACKAGE_NAME = "hypercadaster_es"
 AUTHOR = "Jose Manuel Broto Vispe"
-AUTHOR_EMAIL = "jmbrotovispe@gmail.com"
+AUTHOR_EMAIL = "jmbroto@cimne.upc.edu"
 URL = "https://github.com/BeeGroup-cimne"
 
 LICENSE = "EUPL-1.2"
