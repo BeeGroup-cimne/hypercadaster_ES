@@ -26,9 +26,9 @@ from ._db import ResultsHandle
 from . import (mergers, utils, building_inference, downloaders, interoperability,
                energy, weather, social, topology, reporting)
 
-__version__ = "1.4.9"
+__version__ = "1.4.10"
 __author__ = "Jose Manuel Broto Vispe"
-__email__ = "jmbrotovispe@gmail.com"
+__email__ = "jmbroto@cimne.upc.edu"
 
 # Docstrings across the package are written in NumPy style; tell pdoc so it
 # renders the Parameters/Returns sections as proper lists rather than plain text.

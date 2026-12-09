@@ -4,6 +4,13 @@ All notable changes to hypercadaster_ES will be documented in this file. The for
 
 ## [Unreleased]
 
+## [1.4.10] - 2026-12-09
+
+### 📇 Author contact updated
+
+Jose Manuel Broto Vispe's email is now `jmbroto@cimne.upc.edu` in the README and
+the package metadata.
+
 ## [1.4.9] - 2026-12-04
 
 ### ✨ Effective (last usable) year of every building
