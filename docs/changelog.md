@@ -4,6 +4,8 @@ All notable changes to hypercadaster_ES will be documented in this file. The for
 
 ## [Unreleased]
 
+## [1.4.11] - 2026-12-09
+
 ### 🏗️ Envelope archetypes follow the effective year
 
 `build_energy_model` picked the thermal-code period (envelope U-values, glazing,
