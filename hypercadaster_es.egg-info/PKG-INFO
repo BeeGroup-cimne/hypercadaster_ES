@@ -1,6 +1,6 @@
-Metadata-Version: 2.1
+Metadata-Version: 2.4
 Name: hypercadaster_es
-Version: 1.4.11
+Version: 1.4.12
 Summary: Python library to obtain the Spanish cadaster data joined with external attributes.
 Home-page: https://github.com/BeeGroup-cimne
 Author: Jose Manuel Broto Vispe
@@ -86,6 +86,19 @@ Requires-Dist: ruff>=0.4; extra == "dev"
 Requires-Dist: pytest>=7.0; extra == "dev"
 Requires-Dist: pytest-cov>=4.0; extra == "dev"
 Requires-Dist: pdoc>=14.0; extra == "dev"
+Dynamic: author
+Dynamic: author-email
+Dynamic: classifier
+Dynamic: description
+Dynamic: description-content-type
+Dynamic: home-page
+Dynamic: keywords
+Dynamic: license
+Dynamic: license-file
+Dynamic: provides-extra
+Dynamic: requires-dist
+Dynamic: requires-python
+Dynamic: summary
 
 # hypercadaster_ES
 
@@ -93,7 +106,7 @@ A comprehensive Python library for downloading, processing, and analyzing Spanis
 
 [![Python Version](https://img.shields.io/badge/python-3.12+-blue.svg)](https://python.org)
 [![License](https://img.shields.io/badge/license-EUPL%20v1.2-blue.svg)](https://joinup.ec.europa.eu/collection/eupl/eupl-text-eupl-12)
-[![Version](https://img.shields.io/badge/version-1.4.11-green.svg)](https://github.com/BeeGroup-cimne/hypercadaster_ES)
+[![Version](https://img.shields.io/badge/version-1.4.12-green.svg)](https://github.com/BeeGroup-cimne/hypercadaster_ES)
 
 ## 🎯 Overview
 
@@ -221,4 +234,4 @@ This project is licensed under the **EUPL v1.2**. See the [license](https://join
 
 *hypercadaster_ES - Built with ❤️ for the Spanish urban analysis and building research community*
 
-*Last updated: December 2026 | Version 1.4.11*
+*Last updated: December 2026 | Version 1.4.12*

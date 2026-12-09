@@ -120,6 +120,9 @@ def download(wd, province_codes=None, ine_codes=None, cadaster_codes=None,
             "codes 5-digit; check the values."
         )
 
+    utils.log_header(f"Downloading data for "
+                     f"{utils.plural(len(cadaster_codes), 'municipality', 'municipalities')}")
+
     # Generate derived codes
     ine_codes = utils.cadaster_to_ine_codes(cadaster_codes)
     province_codes = list(set([code[:2] for code in ine_codes]))
@@ -498,6 +501,8 @@ def merge(wd, province_codes=None, ine_codes=None, cadaster_codes=None,
             f"building_parts_plots=True."
         )
 
+    utils.log_header(f"Merging municipality {cadaster_codes[0]}" if len(cadaster_codes) == 1
+                     else f"Merging {len(cadaster_codes)} municipalities")
     utils.stage_log("merge(): starting join_cadaster_data (addresses + building inference)")
     gdf = mergers.join_cadaster_data(
         cadaster_dir=utils.cadaster_dir_(wd),

@@ -347,10 +347,9 @@ def _force_reset_code(results_dir, code, _db_mod):
             # inference features when running with building_parts_inference=False.
         finally:
             con.close()
-    sys.stderr.write(
+    utils.log_detail(
         f"[force_update] cleared central DB rows and {deleted_shards} cache "
-        f"shards for cadaster_code={code}\n"
-    )
+        f"shards for cadaster_code={code}")
 
 
 def _safe_nanmean(values):
@@ -737,11 +736,10 @@ def _spatially_bin_nearby_zones(gdf, grid_size_m=NEARBY_GRID_SIZE_M,
     gdf.loc[mask, "zone_reference"] = pseudo
 
     n_pseudo = len(set(pseudo))
-    sys.stderr.write(
+    utils.log_detail(
         f"_spatially_bin_nearby_zones: assigned {int(mask.sum())} neighbour/unknown "
         f"building parts to {n_pseudo} spatial grid pseudo-zones "
-        f"(prefix='{zone_prefix}', cell={grid_size_m}m)\n"
-    )
+        f"(prefix='{zone_prefix}', cell={grid_size_m}m)")
     return gdf
 
 
@@ -921,8 +919,9 @@ def process_building_parts(code, building_part_gdf_, buildings_CAT, parcels_gdf,
                             gdf_global,
                             utils.make_dem_sampler(DEM_raster_dir, gdf_global.crs))
                     except Exception as _e:
-                        sys.stderr.write(f"Façade ground elevation skipped ({_e}); "
-                                         f"keeping the centroid DEM samples\n")
+                        utils.log_detail(
+                            f"Façade ground elevation skipped ({_e}); "
+                            f"keeping the centroid DEM samples")
                 _aux_write("aux_building_parts", gdf_global)
             else:
                 gdf_global = _aux_read("aux_building_parts", "building_part_geometry")
@@ -971,10 +970,9 @@ def process_building_parts(code, building_part_gdf_, buildings_CAT, parcels_gdf,
                            if not str(z).startswith(NEARBY_ZONE_PREFIX)]
         n_skipped_pseudo = len(grouped.groups) - len(zone_references)
         if n_skipped_pseudo:
-            sys.stderr.write(
+            utils.log_detail(
                 f"Skipping {n_skipped_pseudo} neighbour-pseudo-zones from result emission; "
-                f"{len(zone_references)} real zones will be processed\n"
-            )
+                f"{len(zone_references)} real zones will be processed")
 
         # Skip zones whose results are already in the central DB. This
         # avoids re-computing zones that were aggregated and then had
@@ -987,10 +985,9 @@ def process_building_parts(code, building_part_gdf_, buildings_CAT, parcels_gdf,
             try:
                 n_stale = _db_mod_pre.prune_stale_zone_status(_pre_con, code)
                 if n_stale:
-                    sys.stderr.write(
+                    utils.log_detail(
                         f"Discarded {n_stale} 'ok' zone marks with no results in "
-                        f"the central DB; those zones will be re-inferred\n"
-                    )
+                        f"the central DB; those zones will be re-inferred")
                 already_in_central = _db_mod_pre.completed_zones(_pre_con, code)
             finally:
                 _pre_con.close()
@@ -1002,10 +999,9 @@ def process_building_parts(code, building_part_gdf_, buildings_CAT, parcels_gdf,
                                if z not in already_in_central]
             skipped = before - len(zone_references)
             if skipped:
-                sys.stderr.write(
+                utils.log_detail(
                     f"Skipping {skipped} zones already aggregated in central DB; "
-                    f"{len(zone_references)} zones will be (re)inferred\n"
-                )
+                    f"{len(zone_references)} zones will be (re)inferred")
 
         # Random zone selection for plots when building_parts_plots is True
         if plots:
@@ -1015,11 +1011,11 @@ def process_building_parts(code, building_part_gdf_, buildings_CAT, parcels_gdf,
             if num_zones_to_plot < total_zones:
                 # Randomly select zones for plotting
                 zones_to_plot = set(random.sample(zone_references, num_zones_to_plot))
-                print(f"Randomly selected {num_zones_to_plot} out of {total_zones} zones for plotting ({plot_zones_ratio*100:.1f}%)")
+                utils.log_detail(f"Randomly selected {num_zones_to_plot} out of {total_zones} zones for plotting ({plot_zones_ratio*100:.1f}%)")
             else:
                 # Plot all zones if ratio results in all zones
                 zones_to_plot = set(zone_references)
-                print(f"Plotting all {total_zones} zones")
+                utils.log_detail(f"Plotting all {total_zones} zones")
         else:
             zones_to_plot = set()
 
@@ -1094,7 +1090,7 @@ def process_building_parts(code, building_part_gdf_, buildings_CAT, parcels_gdf,
         from hypercadaster_ES import _db as _db_mod
         _db_mod.open_db(results_dir).close()
 
-        progress_bar = tqdm(total=len(zone_references), desc="Inferring building KPIs",
+        progress_bar = tqdm(total=len(zone_references), desc=utils.log_desc("Inferring building KPIs"),
                             mininterval=1.0, leave=True, ncols=80)
 
         # Workers only report an outcome tag ("__OK__" / "__EMPTY__" / "__ERR__"),
@@ -1214,10 +1210,9 @@ def process_building_parts(code, building_part_gdf_, buildings_CAT, parcels_gdf,
 
         _phase_a_t0 = time.time()
         if _phase_a_can_skip():
-            sys.stderr.write(
+            utils.log_detail(
                 f"Phase A: all {len(ok_zone_refs)} zones already aggregated "
-                f"into central DB; skipping ATTACH loop\n"
-            )
+                f"into central DB; skipping ATTACH loop")
             n_aggregated = len(ok_zone_refs)
         else:
             # Incremental: skip zones already marked 'ok', and lazily
@@ -1230,12 +1225,11 @@ def process_building_parts(code, building_part_gdf_, buildings_CAT, parcels_gdf,
             done_zones = _db_mod.completed_zones(central_con, code)
             already_done = sum(1 for zr in ok_zone_refs if zr in done_zones)
             if already_done:
-                sys.stderr.write(
+                utils.log_detail(
                     f"Phase A: resuming with {already_done}/{len(ok_zone_refs)} "
-                    f"zones already aggregated\n"
-                )
+                    f"zones already aggregated")
 
-            agg_bar = tqdm(total=len(ok_zone_refs), desc="Aggregating zone shards",
+            agg_bar = tqdm(total=len(ok_zone_refs), desc=utils.log_desc("Aggregating zone shards"),
                            mininterval=1.0, leave=True, ncols=80)
             agg_bar.update(already_done)
             n_aggregated = already_done
@@ -1322,14 +1316,11 @@ def process_building_parts(code, building_part_gdf_, buildings_CAT, parcels_gdf,
                         try:
                             os.remove(sp); deleted += 1
                         except OSError as _e:
-                            sys.stderr.write(
-                                f"[cleanup_shards] could not remove {sp}: {_e}\n"
-                            )
+                            utils.log_detail(f"[cleanup_shards] could not remove {sp}: {_e}")
                 if deleted:
-                    sys.stderr.write(
+                    utils.log_detail(
                         f"[cleanup_shards] removed {deleted} aggregated shards "
-                        f"from cache for cadaster_code={code}\n"
-                    )
+                        f"from cache for cadaster_code={code}")
         # Do NOT close central_con here — pass ownership to ResultsHandle.
         # The caller (mergers.py) will close it after consuming the handle.
 
@@ -3162,10 +3153,9 @@ def process_zone(gdf_zone, zone_reference, gdf_footprints_global, parcels_gdf, s
                 finally:
                     _resume_con.close()
             except Exception as cache_err:
-                sys.stderr.write(
+                utils.log_detail(
                     f"Corrupt shard for zone '{zone_reference}' ({cache_err}); "
-                    f"deleting and recomputing.\n"
-                )
+                    f"deleting and recomputing.")
                 try:
                     os.remove(shard_path)
                 except OSError:

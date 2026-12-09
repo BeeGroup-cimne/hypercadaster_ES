@@ -29,23 +29,17 @@ force_update = False
 cadaster_codes = ["25095"] #08900: Barcelona, 25023: Alpicat, 25285: Torrefarrera
 
 # Download all required data for all municipalities at once
-print("Downloading cadastral and auxiliary data for all municipalities...")
 hc.download(
     wd=wd,
     cadaster_codes=cadaster_codes
 )
 
 # Process each municipality individually due to building inference constraints
-print("\n" + "="*60)
-print("PROCESSING MUNICIPALITIES INDIVIDUALLY FOR BUILDING INFERENCE")
-print("="*60)
-
+# (each hc.merge() call opens its own "Merging municipality …" block in the log)
 all_results = []
 
 for i, municipality in enumerate(cadaster_codes, 1):
     #break
-    print(f"\n[{i}/{len(cadaster_codes)}] Processing municipality: {municipality}")
-    print("-" * 50)
     individual_filename = f"{wd}/{municipality}_complete_inference.pkl"
     # Process single municipality with full inference
     gdf_municipality = hc.merge(
@@ -76,46 +70,39 @@ for i, municipality in enumerate(cadaster_codes, 1):
     all_results.append(gdf_municipality)
 
 # Combine all results
-print("\n" + "="*60)
-print("COMBINING RESULTS FROM ALL MUNICIPALITIES")
-print("="*60)
+hc.utils.log_header("Combining the results of all municipalities")
 
 if len(all_results) > 1:
-    print("Concatenating results from all municipalities...")
+    hc.utils.log_step(f"Concatenating {len(all_results)} municipalities")
     combined_gdf = pd.concat(all_results, ignore_index=True)
 else:
     combined_gdf = all_results[0]
 
 # Save combined results
 output_filename = f"{wd}/{'~'.join(cadaster_codes)}_complete_inference.pkl"
-print(f"Saving combined results to: {output_filename}")
+hc.utils.log_step(f"Saving the combined results to {output_filename}")
 combined_gdf.to_pickle(output_filename, compression="gzip")
 
 # Summary statistics
-print("\n" + "="*60)
-print("ANALYSIS COMPLETED")
-print("="*60)
-print(f"Total buildings processed: {len(combined_gdf):,}")
-print(f"Municipalities analyzed: {len(cadaster_codes)}")
-print(f"Municipality breakdown:")
+hc.utils.log_header("Analysis completed")
+hc.utils.log_step(f"Buildings processed: {len(combined_gdf):,}")
+hc.utils.log_step(f"Municipalities analysed: {len(cadaster_codes)}")
 for municipality in cadaster_codes:
     count = len(combined_gdf[combined_gdf['cadaster_code'] == municipality])
-    print(f"  - {municipality}: {count:,} buildings")
-
-print(f"\nResults saved with compression to reduce file size.")
-print(f"Individual files: [municipality]_complete_inference.pkl")
-print(f"Combined file: {'~'.join(cadaster_codes)}_complete_inference.pkl")
+    hc.utils.log_detail(f"{municipality}: {count:,} buildings")
+hc.utils.log_step(f"Combined file (gzip): {output_filename}")
 
 ### One building analysis
 # Get a building
 _test_br = "0354404CG3305N"#"1706206CG0110F"#combined_gdf["building_reference"].iloc[10]#"3352402BG9035S"#
 if not (combined_gdf["building_reference"] == _test_br).any():
     # The hardcoded reference belongs to another municipality: fall back to one that exists.
-    print(f"Building {_test_br} not in {cadaster_codes}; using the first building instead")
+    hc.utils.log_detail(f"Building {_test_br} not in {cadaster_codes}; using the first building instead")
     _test_br = combined_gdf["building_reference"].iloc[0]
 pprint.pp(combined_gdf[combined_gdf["building_reference"]==_test_br].iloc[0].to_dict())
 
 # Generate plots for that building
+hc.utils.log_header(f"Plots for building {_test_br}")
 hc.utils.plot_building_reference(combined_gdf,_test_br,output_path=f"{wd}/test.png")
 # `wd=wd` auto-fetches the heavy shadow / terrain / walls_segments BLOB columns from
 # the central DuckDB for this one building (excluded from the bulk
@@ -133,6 +120,7 @@ hc.utils.plot_building_3d_geometry(combined_gdf, _test_br, output_path=f"{wd}/te
 # HERE, as the model is built (config `shading.neighbours`), so the returned IDF,
 # the .idf on disk, the plot below and the simulation all carry the same panels:
 # those that can actually shade this building, capped at `max_shading`.
+hc.utils.log_header(f"Energy model for building {_test_br}")
 idf = hc.energy.build_energy_model(
     combined_gdf, _test_br, wd=wd, weather_year=2021,
     filter_shading=False,          # False keeps every neighbour panel
@@ -142,7 +130,7 @@ idf = hc.energy.build_energy_model(
 # simulated below — same object, same filtered shading.
 hc.energy.plot_idf_geometry(idf,
                      output_path=f"{wd}/test6.html",
-                     shading_opacity=0.6,
+                     shading_opacity=0.4,
                      opacity=0.8,
                      filter_shading=False,
                      include_shading=True,
@@ -207,7 +195,13 @@ reports = hc.reporting.scenario_report(
     zone_uses=hc.energy.zone_use_categories(idf),
     year=2021,                        # labels the hourly charts with the weekday
 )
+hc.utils.log_header("Behaviour-scenario reports")
 for _use, _path in reports.items():
-    print(f"{_use} report written to {_path}")
-print("\n=== Behaviour-scenario KPIs per use type ===")
-print(kpis.to_string(index=False))
+    hc.utils.log_step(f"{_use} report written to {_path}")
+hc.utils.log_step(f"KPI table written to {_test_br}_scenario_kpis.csv; headline KPIs:")
+# The full table has ~70 columns; show the headline ones and leave the rest in the CSV.
+_headline = ["scenario", "use_type", "season", "thermal_demand_kwh_m2", "avg_setpoint_c",
+             "t_p50_day", "t_p50_night", "co2_p90_day", "ach_total_mean_day",
+             "pct_hours_out_of_comfort_day", "pct_hours_out_of_comfort_night",
+             "dhw_demand_kwh_m2"]
+hc.utils.log_detail(kpis[[c for c in _headline if c in kpis.columns]].to_string(index=False))

@@ -3837,3 +3837,26 @@ def test_ground_floor_shop_gets_a_tall_shopfront_on_its_street_wall():
     up = [w for w in wins if w.Building_Surface_Name == "upper"]
     assert up and all(max(c[2] for c in w.coords) - min(c[2] for c in w.coords) < lo
                       for w in up)
+
+
+def test_loaded_idf_keeps_extensible_fields_beyond_the_idd(tmp_path):
+    # Energy+.idd declares 10 "Fenestration Surface N Name" fields on a
+    # WindowShadingControl. A control over 11 windows read back from disk used to
+    # lose the 11th window AND its closing ';' when the model was copied for a
+    # scenario (eppy writes only the IDD-declared fields), so the next object was
+    # glued onto it and EnergyPlus refused the input.
+    wins = [f"Z1_win{i}" for i in range(11)]
+    p = tmp_path / "model.idf"
+    p.write_text(
+        "Version, 9.2;\n\n"
+        "WindowShadingControl, Persiana_Z1, Z1, 1, ExteriorShade, , "
+        "OnIfHighSolarOnWindow, PERSIANA_NEVER, 140, Yes, No, HC_Persiana, "
+        "FixedSlatAngle, , , , Sequential, " + ", ".join(wins) + ";\n\n"
+        "Zone, Z1;\n")
+    idf = energy.load_energy_model(str(p))
+    clone = energy._copy_idf(idf)
+    ctrl = clone.idfobjects["WINDOWSHADINGCONTROL"][0]
+    assert ctrl.obj[-len(wins):] == wins
+    assert [z.Name for z in clone.idfobjects["ZONE"]] == ["Z1"]
+    text = clone.idfstr()
+    assert "Z1_win10;" in text

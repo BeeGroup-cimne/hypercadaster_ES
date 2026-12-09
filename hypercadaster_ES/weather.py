@@ -15,6 +15,8 @@ import datetime as dt
 import zipfile
 import shutil
 
+from hypercadaster_ES import utils
+
 
 def cleaning_pipe(df, lat=None, lon=None):
     """Clean a raw ERA5-Land frame: drop nulls, optionally filter to one cell,
@@ -401,11 +403,13 @@ def load_ERA5Land(data_dir, lat_range, lon_range, ym_range, tz_local, update=Tru
         # the classic cdsapi retrieve below.
         try:
             ard_df = _load_ARD(lat_range, lon_range, ym_range, mode=mode)
-            sys.stderr.write("\tERA5-Land: gathered via ARCO analysis-ready Zarr "
-                             "(priority path, no queue)\n")
+            utils.log_detail(
+                "ERA5-Land: gathered via ARCO analysis-ready Zarr "
+                "(priority path, no queue)")
         except Exception as e:
-            sys.stderr.write(f"\tERA5-Land: ARCO ARD path unavailable ({e}); "
-                             f"falling back to CDS retrieve\n")
+            utils.log_detail(
+                f"ERA5-Land: ARCO ARD path unavailable ({e}); "
+                f"falling back to CDS retrieve")
             ard_df = None
 
     if ard_df is not None:
@@ -460,7 +464,7 @@ def load_ERA5Land(data_dir, lat_range, lon_range, ym_range, tz_local, update=Tru
             raise FileNotFoundError(f"No data files found for the requested time range {ym_range} and area. "
                                     f"Available files: {[fn for fn in os.listdir(data_dir) if fn.endswith(('.grib', '.csv'))]}")
 
-        for i in tqdm(range(l), desc="Loading..."):
+        for i in tqdm(range(l), desc=utils.log_desc("Loading...")):
 
             fn = list_data_files[i]
 
@@ -489,7 +493,7 @@ def load_ERA5Land(data_dir, lat_range, lon_range, ym_range, tz_local, update=Tru
                     df_ = df_csv
 
                 except Exception as e:
-                    sys.stderr.write(f'\t\tWarning: Error processing CSV {fn}: {e}\n')
+                    utils.log(f'Warning: Error processing CSV {fn}: {e}', extra=2)
                     continue
 
             else:
@@ -535,7 +539,7 @@ def load_ERA5Land(data_dir, lat_range, lon_range, ym_range, tz_local, update=Tru
                         continue
 
                 except Exception as e:
-                    sys.stderr.write(f'\t\tWarning: Error processing GRIB {fn}: {e}\n')
+                    utils.log(f'Warning: Error processing GRIB {fn}: {e}', extra=2)
                     continue
 
                 # Step 2: Apply cleaning and transformation pipelines
@@ -871,11 +875,12 @@ def download_ERA5Land(data_dir, ym_range, lat_range=[90, -90], lon_range=[-180, 
 
     # Check if existing files already cover the requested area and time
     if _check_existing_coverage(data_dir, ym_range, lat_range_rounded, lon_range_rounded, use_point_location):
-        sys.stderr.write(f"\tExisting {"CSV" if use_point_location else "GRIB"} "
-                         f"files cover requested area and time range. Skipping download.\n")
+        utils.log_detail(
+            f"Existing {"CSV" if use_point_location else "GRIB"} "
+            f"files cover requested area and time range. Skipping download.")
         return
 
-    sys.stderr.write("\tDownloading the ERA5Land from Climate Data Store\n")
+    utils.log_detail("Downloading the ERA5Land from Climate Data Store")
 
     if use_point_location:
         # Use the center point of the requested area for more efficient download
@@ -883,7 +888,7 @@ def download_ERA5Land(data_dir, ym_range, lat_range=[90, -90], lon_range=[-180, 
         center_lon = round((lon_range_rounded[0] + lon_range_rounded[1]) / 2, 1)
         download_lat_range = [center_lat, center_lat]
         download_lon_range = [center_lon, center_lon]
-        sys.stderr.write(f"\tUsing point location: lat {center_lat}, lon {center_lon}\n")
+        utils.log_detail(f"Using point location: lat {center_lat}, lon {center_lon}")
     else:
         # Province-scale bounding box derived from the requested area, snapped
         # outward to whole degrees (matches the cache key in load_ERA5Land). Any
@@ -893,8 +898,9 @@ def download_ERA5Land(data_dir, ym_range, lat_range=[90, -90], lon_range=[-180, 
         download_lat_range = [grid_bounds['lat_min'], grid_bounds['lat_max']]
         download_lon_range = [grid_bounds['lon_min'], grid_bounds['lon_max']]
 
-        sys.stderr.write(f"\tUsing province bounds: lat {download_lat_range[0]} to {download_lat_range[1]}, "
-                         f"lon {download_lon_range[0]} to {download_lon_range[1]}\n")
+        utils.log_detail(
+            f"Using province bounds: lat {download_lat_range[0]} to {download_lat_range[1]}, "
+            f"lon {download_lon_range[0]} to {download_lon_range[1]}")
 
     # Connect to the Copernicus Climate Date Store
     c = None
@@ -903,10 +909,10 @@ def download_ERA5Land(data_dir, ym_range, lat_range=[90, -90], lon_range=[-180, 
         try:
             c = cdsapi.Client()  # You'll need a CDS credentials file in ~/.cdsapirc
         except:
-            raise sys.stderr.write(
-                "\tObtain credentials to Climate Data Store and set them in ~/.cdsapirc file. " \
-                "\n\tPlease, follow instructions in: " \
-                "\n\thttps://cds.climate.copernicus.eu/how-to-api")
+            raise RuntimeError(
+                "Obtain credentials to Climate Data Store and set them in ~/.cdsapirc file. "
+                "Please, follow instructions in: "
+                "https://cds.climate.copernicus.eu/how-to-api")
         return c
 
     os.makedirs(data_dir, exist_ok=True)
@@ -924,10 +930,10 @@ def download_ERA5Land(data_dir, ym_range, lat_range=[90, -90], lon_range=[-180, 
                         f'{download_lat_range[0]}_{download_lon_range[0]}.csv')
         filename_zip = filename_csv.replace('.csv', '.zip')
 
-        sys.stderr.write(f'\t\t--> Checking point location data for {start_date} to {end_date}\n')
+        utils.log(f'--> Checking point location data for {start_date} to {end_date}', extra=2)
 
         if not os.path.exists(filename_csv):
-            sys.stderr.write(f'\t\t--> Downloading point data for {start_date} to {end_date}...\n')
+            utils.log(f'--> Downloading point data for {start_date} to {end_date}...', extra=2)
             if c is None:
                 c = load_copernicus()
 
@@ -942,10 +948,10 @@ def download_ERA5Land(data_dir, ym_range, lat_range=[90, -90], lon_range=[-180, 
                 'data_format': 'csv'
             }
             c.retrieve(dataset, request).download(filename_zip)
-            sys.stderr.write(f'\t\t--> Downloaded {filename_zip}\n')
+            utils.log(f'--> Downloaded {filename_zip}', extra=2)
 
             # Extract the ZIP file
-            sys.stderr.write(f'\t\t--> Extracting {filename_zip}\n')
+            utils.log(f'--> Extracting {filename_zip}', extra=2)
             tmp_dir = f"{data_dir}/tmp"
             os.makedirs(tmp_dir, exist_ok=True)
 
@@ -978,7 +984,7 @@ def download_ERA5Land(data_dir, ym_range, lat_range=[90, -90], lon_range=[-180, 
                     # Save the combined CSV
                     if combined_df is not None:
                         combined_df.write_csv(filename_csv)
-                        sys.stderr.write(f'\t\t--> Combined {len(csv_files)} CSV files into {filename_csv}\n')
+                        utils.log(f'--> Combined {len(csv_files)} CSV files into {filename_csv}', extra=2)
 
             # Clean up temporary directory
             if os.path.exists(tmp_dir):
@@ -989,7 +995,7 @@ def download_ERA5Land(data_dir, ym_range, lat_range=[90, -90], lon_range=[-180, 
                 os.remove(filename_zip)
 
         else:
-            sys.stderr.write(f'\t\t--> File already exists: {filename_csv}\n')
+            utils.log(f'--> File already exists: {filename_csv}', extra=2)
     else:
         # For area downloads, keep month-by-month approach (GRIB format)
         # Convert datetime objects to YYYYMM integers
@@ -1004,10 +1010,10 @@ def download_ERA5Land(data_dir, ym_range, lat_range=[90, -90], lon_range=[-180, 
             # Encode the (province-scale) grid bounds in the filename
             filename = f'{data_dir}/{year}{month:02}_{download_lat_range[1]}_{download_lon_range[0]}_{download_lat_range[0]}_{download_lon_range[1]}.grib'
 
-            sys.stderr.write(f'\t\t--> Checking {year}{month:02} in province grid bounds\n')
+            utils.log(f'--> Checking {year}{month:02} in province grid bounds', extra=2)
 
             if not os.path.exists(filename):
-                sys.stderr.write(f'\t\t--> Downloading {year}{month:02}...\n')
+                utils.log(f'--> Downloading {year}{month:02}...', extra=2)
                 if c is None:
                     c = load_copernicus()
                 # Use regular grid API for area downloads
@@ -1047,9 +1053,9 @@ def download_ERA5Land(data_dir, ym_range, lat_range=[90, -90], lon_range=[-180, 
                     'download_format': "unarchived"
                 }
                 c.retrieve(dataset, request).download(filename)
-                sys.stderr.write(f'\t\t--> Downloaded {filename}\n')
+                utils.log(f'--> Downloaded {filename}', extra=2)
             else:
-                sys.stderr.write(f'\t\t--> File already exists: {filename}\n')
+                utils.log(f'--> File already exists: {filename}', extra=2)
 
             month += 1
             if month > 12:
@@ -1057,7 +1063,7 @@ def download_ERA5Land(data_dir, ym_range, lat_range=[90, -90], lon_range=[-180, 
                 month = 1
             ym = int(f'{year}{month:02}')
 
-    sys.stderr.write('\t\tSuccess! All data has been downloaded.\n')
+    utils.log('Success! All data has been downloaded.', extra=2)
 
 
 # =========================================================================== #
@@ -1459,16 +1465,16 @@ def join_weather(gdf, era5_dir, years=5, indicators=None, hdd_base=18.0,
 
     def log(msg):
         if verbose:
-            sys.stderr.write(f"weather: {msg}\n")
+            utils.log_detail(f"weather: {msg}")
 
     if gdf is None or len(gdf) == 0:
         return gdf
 
     year_list = _resolve_weather_years(years)
     if year_list:
-        sys.stderr.write(
+        utils.log_step(
             f"Joining the Weather data of last {len(year_list)} years "
-            f"({year_list[0]}-{year_list[-1]})\n")
+            f"({year_list[0]}-{year_list[-1]})")
     if not year_list:
         log("no years resolved; skipping weather layer")
         return gdf

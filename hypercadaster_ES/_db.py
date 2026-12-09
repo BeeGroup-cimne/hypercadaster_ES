@@ -25,6 +25,8 @@ import pandas as pd
 from shapely import wkb as _shapely_wkb
 from shapely.geometry.base import BaseGeometry as _BaseGeometry
 
+from hypercadaster_ES import utils
+
 
 DB_FILENAME = "building_results.duckdb"
 
@@ -169,7 +171,7 @@ def cat_cache_read(results_dir: str, cadaster_code: str):
             return None
         return df.drop("cadaster_code")
     except Exception as e:  # noqa: BLE001
-        sys.stderr.write(f"CAT cache read failed for {cadaster_code} ({e}); re-parsing\n")
+        utils.log_detail(f"CAT cache read failed for {cadaster_code} ({e}); re-parsing")
         return None
     finally:
         if con is not None:
@@ -254,8 +256,9 @@ def cat_cache_write(results_dir: str, cadaster_code: str, buildings_cat) -> None
                 f'INSERT INTO "{CAT_SPACES_TABLE}" BY NAME SELECT * FROM _cat_cache_tmp')
         con.unregister("_cat_cache_tmp")
     except Exception as e:  # noqa: BLE001
-        sys.stderr.write(f"CAT cache write failed for {cadaster_code} ({e}); "
-                         f"continuing without caching\n")
+        utils.log_detail(
+            f"CAT cache write failed for {cadaster_code} ({e}); "
+            f"continuing without caching")
     finally:
         if con is not None:
             con.close()
@@ -294,8 +297,9 @@ def cat_attrs_read(results_dir: str, cadaster_code: str):
             return None
         return df.drop(columns=["cadaster_code"])
     except Exception as e:  # noqa: BLE001
-        sys.stderr.write(f"CAT attrs cache read failed for {cadaster_code} "
-                         f"({e}); recomputing\n")
+        utils.log_detail(
+            f"CAT attrs cache read failed for {cadaster_code} "
+            f"({e}); recomputing")
         return None
     finally:
         if con is not None:
@@ -344,8 +348,9 @@ def cat_attrs_write(results_dir: str, cadaster_code: str, br_df) -> None:
                     f'DELETE FROM "{CAT_ATTRS_TABLE}" WHERE cadaster_code = ?', [code])
                 write_df_safe(con, CAT_ATTRS_TABLE, df, if_exists="append")
     except Exception as e:  # noqa: BLE001
-        sys.stderr.write(f"CAT attrs cache write failed for {cadaster_code} "
-                         f"({e}); continuing without caching\n")
+        utils.log_detail(
+            f"CAT attrs cache write failed for {cadaster_code} "
+            f"({e}); continuing without caching")
     finally:
         if con is not None:
             con.close()
@@ -939,11 +944,10 @@ def ingest_shard_table(central_con: duckdb.DuckDBPyConnection, *,
                         kept.append((n, "BLOB"))
                     except Exception as _wide_err:
                         _raise_if_txn_aborted(central_con, _wide_err)
-                        sys.stderr.write(
+                        utils.log_detail(
                             f"[ingest_shard_table] could not widen '{n}' "
                             f"from {ct} to BLOB ({_wide_err}); dropping for "
-                            f"this shard.\n"
-                        )
+                            f"this shard.")
             elif ct in _NUMERIC_TYPES and st in _NUMERIC_TYPES:
                 # Numeric drift (e.g. BIGINT central vs DOUBLE shard).
                 # DOUBLE can represent all BIGINT values for quantities like
@@ -959,21 +963,19 @@ def ingest_shard_table(central_con: duckdb.DuckDBPyConnection, *,
                         kept.append((n, "DOUBLE"))
                     except Exception as _ne:
                         _raise_if_txn_aborted(central_con, _ne)
-                        sys.stderr.write(
+                        utils.log_detail(
                             f"[ingest_shard_table] type drift on '{n}' "
                             f"(central={ct}, shard={st}); could not widen "
-                            f"({_ne}), dropping for this shard.\n"
-                        )
+                            f"({_ne}), dropping for this shard.")
                 else:
                     # Central already floating — integer shard values fit.
                     kept.append((n, t))
             else:
                 # Both sides non-BLOB, non-numeric, mismatched
                 # (e.g. DOUBLE vs VARCHAR). Drop with a warning.
-                sys.stderr.write(
+                utils.log_detail(
                     f"[ingest_shard_table] type drift on '{n}' "
-                    f"(central={ct}, shard={st}); dropping for this shard.\n"
-                )
+                    f"(central={ct}, shard={st}); dropping for this shard.")
         shard_typed = kept
         shard_names = [n for n, _ in shard_typed]
         for n, t in shard_typed:

@@ -51,6 +51,7 @@ import math
 import os
 import re
 import sys
+import time
 import warnings
 import zlib
 
@@ -112,14 +113,14 @@ def _load_config(path=None):
         with open(_CONFIG_PATH) as fh:                 # packaged baseline
             cfg = yaml.safe_load(fh) or {}
     except Exception as e:
-        sys.stderr.write(f"  energy: could not read {_CONFIG_PATH} ({e})\n")
+        utils.log_detail(f"energy: could not read {_CONFIG_PATH} ({e})")
     extra = path or os.environ.get("HC_ENERGY_CONFIG")
     if extra:
         try:
             with open(extra) as fh:
                 cfg = _deep_merge(cfg, yaml.safe_load(fh) or {})
         except Exception as e:
-            sys.stderr.write(f"  energy: could not read config {extra} ({e})\n")
+            utils.log_detail(f"energy: could not read config {extra} ({e})")
     return cfg
 
 
@@ -2509,7 +2510,7 @@ def synthesize_space_geometry(row, simplify_tol=0.3, cat_shrink=None,
                 if fl in snp and snp[fl] is not None and not snp[fl].is_empty:
                     z["floor_polys"][fl] = snp[fl]
     except Exception as _e:
-        sys.stderr.write(f"  cell-complex snap skipped ({_e})\n")
+        utils.log_detail(f"cell-complex snap skipped ({_e})")
     return out
 
 
@@ -2846,7 +2847,7 @@ def building_cell_complex(gdf, building_reference, wd=None,
                         columns=missing).items():
                     row[k] = v
             except Exception as _e:
-                sys.stderr.write(f"  heavy-col fetch failed: {_e}\n")
+                utils.log_detail(f"heavy-col fetch failed: {_e}")
     for _c in list(row.index):                 # decode WKB / pickled BLOBs
         v = row[_c]
         if isinstance(v, (bytes, bytearray, memoryview)):
@@ -3103,7 +3104,7 @@ def build_energy_model(gdf, building_reference, wd=None, output_path=None,
                 for k, v in (fetched or {}).items():
                     row[k] = v
             except Exception as _e:
-                sys.stderr.write(f"  heavy cols: fetch failed ({_e})\n")
+                utils.log_detail(f"heavy cols: fetch failed ({_e})")
     shadows = row.get("br__shadows")
 
     # Zones are tiled over the shrunk single volumetry INSIDE synthesis (so the
@@ -3155,7 +3156,7 @@ def build_energy_model(gdf, building_reference, wd=None, output_path=None,
     try:
         _build_surfaces_topological(idf, prisms)
     except Exception as _e:
-        sys.stderr.write(f"  cell-complex surfaces failed ({_e}); using legacy\n")
+        utils.log_detail(f"cell-complex surfaces failed ({_e}); using legacy")
         _build_surfaces(idf, prisms)
     # Refine exterior boundary conditions from the inferred wall typing. Party
     # walls become windowless Outdoors façades (their names are returned so
@@ -3179,12 +3180,12 @@ def build_energy_model(gdf, building_reference, wd=None, output_path=None,
         anchor = (addr[0] - ox, addr[1] - oy) if addr else (0.0, 0.0)
         _add_entry_doors(idf, anchor, zone_meta, skip_walls=party_walls)
     except Exception as _e:
-        sys.stderr.write(f"  doors: could not place entrance doors ({_e})\n")
+        utils.log_detail(f"doors: could not place entrance doors ({_e})")
     # Each unit's own entrance: one door onto the communal core.
     try:
         _add_unit_doors(idf, zone_meta, main_facade_walls=main_facade_walls)
     except Exception as _e:
-        sys.stderr.write(f"  doors: could not place unit doors ({_e})\n")
+        utils.log_detail(f"doors: could not place unit doors ({_e})")
 
     # Realistic windows: equally-spaced square panes sized to meet the WWR
     # (~one per ``area_per_window`` m² of glazing), skipping parking façades,
@@ -3193,7 +3194,7 @@ def build_energy_model(gdf, building_reference, wd=None, output_path=None,
         _add_windows(idf, eff_wwr, zone_meta, skip_walls=party_walls,
                      main_facade_walls=main_facade_walls)
     except Exception as _e:
-        sys.stderr.write(f"  windows: could not place windows ({_e})\n")
+        utils.log_detail(f"windows: could not place windows ({_e})")
 
     # Residential main-façade BALCONIES (floors ≥1, sized by construction period)
     # and window AWNINGS on E/S/W openings (per income + conservation state) — the
@@ -3201,14 +3202,14 @@ def build_energy_model(gdf, building_reference, wd=None, output_path=None,
     try:
         _add_facade_shading(idf, row, zone_meta, main_facade_walls)
     except Exception as _e:
-        sys.stderr.write(f"  facade shading: {_e}\n")
+        utils.log_detail(f"facade shading: {_e}")
 
     # Reveal/recess shades around every window and door perimeter (inner-aligned
     # Spanish glazing → the wall thickness shades the opening).
     try:
         _add_subsurface_reveals(idf, _WIN_REVEAL)
     except Exception as _e:
-        sys.stderr.write(f"  reveals: could not add window/door reveals ({_e})\n")
+        utils.log_detail(f"reveals: could not add window/door reveals ({_e})")
 
     if not geometry_only:
         # Constructions + schedules + loads + ideal-loads HVAC + sim control.
@@ -3245,7 +3246,7 @@ def build_energy_model(gdf, building_reference, wd=None, output_path=None,
                         _e5, _ed, lat, lon, int(weather_year),
                         elevation=_elev, update=False)
             except Exception as _e:
-                sys.stderr.write(f"  weather: could not attach EPW ({_e})\n")
+                utils.log_detail(f"weather: could not attach EPW ({_e})")
         if epw_path:
             idf.epw = epw_path
 
@@ -3287,6 +3288,7 @@ def build_energy_model(gdf, building_reference, wd=None, output_path=None,
                             building_reference=building_reference,
                             shading_filtered=True,
                             epw=getattr(idf, "epw", None) or None)
+        utils.log_step(f"EnergyPlus model written to {output_path}")
     try:
         idf._hc_zone_meta = zone_meta          # zones → space record (for scenarios)
     except Exception:
@@ -5001,7 +5003,7 @@ def building_wwr(row, model=None, default=_DEFAULT_WWR):
             val = float(pred[0] if hasattr(pred, "__len__") else pred)
             return _clamp_wwr(val, default)
     except Exception as _e:
-        sys.stderr.write(f"  wwr: predictor failed ({_e}); using default\n")
+        utils.log_detail(f"wwr: predictor failed ({_e}); using default")
     return _clamp_wwr(default, default)
 
 
@@ -5864,14 +5866,14 @@ def add_energy_systems(idf, zone_meta, latitude=None, longitude=None,
     try:
         _add_co2_balance(idf)
     except Exception as _e:  # noqa: BLE001 - the thermal model stands without it
-        sys.stderr.write(f"  co2: could not add the contaminant balance ({_e})\n")
+        utils.log_detail(f"co2: could not add the contaminant balance ({_e})")
     # Exterior persianas: a real shade layer + a per-zone WindowShadingControl,
     # gated OFF through the heating season (see _add_persiana_controls).
     try:
         _add_persiana_controls(idf, zone_meta,
                                season_by_doy=_season_by_doy(getattr(idf, "epw", None)))
     except Exception as _e:  # noqa: BLE001 - the model is still valid without them
-        sys.stderr.write(f"  persiana: could not add shading control ({_e})\n")
+        utils.log_detail(f"persiana: could not add shading control ({_e})")
     res_ppl = None
     if row is not None and globals().get("_RES_OCC_FROM_CENSUS", True):
         res_ppl = _residential_occupancy_density(row)
@@ -6345,7 +6347,7 @@ def plot_idf_geometry(idf, output_path=None, show=False, opacity=0.8,
         os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
         with open(output_path, "w", encoding="utf-8") as fh:
             fh.write(page)
-        print(f"IDF geometry plot saved to {output_path}")
+        utils.log_step(f"IDF geometry plot saved to {output_path}")
     view = IDFGeometryView(page, output_path or None)
     if show and not output_path:
         view.show()
@@ -6674,8 +6676,8 @@ def _apply_shading_filter(idf, filter_shading=None, max_shading=_FROM_CONFIG,
     except Exception:  # noqa: BLE001 - marking is an optimisation, not a contract
         pass
     if verbose and n1 != n0:
-        print(f"    shading panels {n0} → {n1}"
-              + (f"  [{label}]" if label else ""))
+        utils.log_detail(f"shading panels {n0} → {n1}"
+                         + (f"  [{label}]" if label else ""))
     return (n0, n1)
 
 
@@ -7805,13 +7807,13 @@ def _building_time_use_agenda(wd, row, verbose=False):
         agenda = social.time_use_household_occupancy(wd, row.get("census_tract_code"))
     except Exception as e:  # noqa: BLE001 - the stylised profile is a valid fallback
         if verbose:
-            print(f"  time-use occupancy unavailable ({e}); using the fixed profile")
+            utils.log_detail(f"time-use occupancy unavailable ({e}); using the fixed profile")
         return None
     if agenda and verbose:
-        print(f"  time-use occupancy: autonomous community "
-              f"{agenda['autonomous_community_code']}, household income group "
-              f"{agenda['household_income_group']} "
-              f"({agenda.get('household_income_group_label')})")
+        utils.log_detail(f"time-use occupancy: autonomous community "
+                         f"{agenda['autonomous_community_code']}, household income group "
+                         f"{agenda['household_income_group']} "
+                         f"({agenda.get('household_income_group_label')})")
     return agenda
 
 
@@ -9156,10 +9158,10 @@ def _zone_scenario_kpis(main_df, zone_meta, areas, comfort_cat="II",
                 occ = main_df[occ_c].values > 0.0
             else:
                 occ, has_occ = _np.zeros(len(main_df), bool), False
-                sys.stderr.write(
-                    f"  comfort: no occupant count reported for {zname_u}; its "
+                utils.log_detail(
+                    f"comfort: no occupant count reported for {zname_u}; its "
                     f"out-of-comfort percentages are left empty (they are defined "
-                    f"over occupied hours only)\n")
+                    f"over occupied hours only)")
         top_c = _zone_column(main_df, zname_u, "Zone Operative Temperature")
         heat_c = _zone_column(main_df, zname_u, "Ideal Loads Supply Air Total Heating")
         cool_c = _zone_column(main_df, zname_u, "Ideal Loads Supply Air Total Cooling")
@@ -9578,10 +9580,10 @@ def _census_tract_person_rate(gdf, verbose=False):
             rejected.append((sec, rate))
     if rejected and verbose:
         sec, rate = rejected[0]
-        print(f"  census-tract occupancy: {rate:.3f} people/m² for tract {sec} is "
-              f"outside {lo}–{hi} — the frame holds only part of the tract, so the "
-              f"CTE-default density is used for DHW (pass context_gdf= for the "
-              f"population-driven figure)")
+        utils.log_detail(f"census-tract occupancy: {rate:.3f} people/m² for tract {sec} is "
+                         f"outside {lo}–{hi} — the frame holds only part of the tract, so the "
+                         f"CTE-default density is used for DHW (pass context_gdf= for the "
+                         f"population-driven figure)")
     return rates
 
 
@@ -9822,7 +9824,7 @@ def _write_idf_metadata(idf_path, zone_meta, building_reference=None,
         with open(idf_metadata_path(idf_path), "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=1, ensure_ascii=False)
     except Exception as e:  # noqa: BLE001 - the model is still usable without it
-        sys.stderr.write(f"  idf metadata: could not write sidecar ({e})\n")
+        utils.log_detail(f"idf metadata: could not write sidecar ({e})")
 
 
 def _read_idf_metadata(idf_path):
@@ -9835,7 +9837,7 @@ def _read_idf_metadata(idf_path):
         with open(path, encoding="utf-8") as f:
             return json.load(f)
     except Exception as e:  # noqa: BLE001
-        sys.stderr.write(f"  idf metadata: could not read {path} ({e})\n")
+        utils.log_detail(f"idf metadata: could not read {path} ({e})")
         return None
 
 
@@ -9854,6 +9856,9 @@ def load_energy_model(idf_path, epw_path=None, idd_path=None):
     """
     IDF = _ensure_idd(idd_path)
     idf = IDF(idf_path)
+    # Objects longer than the IDD (shading controls over >10 windows) would
+    # otherwise be truncated the moment the model is copied or saved.
+    _fit_idd_to_objects(idf)
     meta = _read_idf_metadata(idf_path) or {}
     zone_meta = {str(z).upper(): dict(v) for z, v in (meta.get("zone_meta") or {}).items()}
     if zone_meta:
@@ -9864,11 +9869,45 @@ def load_energy_model(idf_path, epw_path=None, idd_path=None):
     if epw:
         idf.epw = epw
     if not zone_meta:
-        sys.stderr.write(
-            f"  idf: no {_IDF_META_SUFFIX} beside {idf_path}; zone use types are "
+        utils.log_detail(
+            f"idf: no {_IDF_META_SUFFIX} beside {idf_path}; zone use types are "
             f"unknown, so nothing will be simulated. Regenerate the model with "
-            f"build_energy_model (which writes it) or supply the sidecar.\n")
+            f"build_energy_model (which writes it) or supply the sidecar.")
     return idf
+
+
+def _fit_idd_to_objects(idf):
+    """Widen eppy's IDD wherever an object of ``idf`` holds more extensible fields
+    than the IDD declares (e.g. a WindowShadingControl over 11 windows, where
+    Energy+.idd lists 10 Fenestration Surface fields).
+
+    eppy widens the IDD when such a field is *set* (which is how
+    build_energy_model creates the object), but not when the object is *read*
+    from a file. Its text form (``idfstr`` / ``saveas``) then pairs values with
+    the declared field names only, silently dropping the extra values AND the
+    closing ``;`` — so the next object is glued onto it when the text is parsed
+    again. Same steps as eppy's ``EpBunch.__setattr__`` extension path.
+    """
+    from eppy import ext_field_functions as _extff
+    from eppy.bunchhelpers import makefieldname as _makefieldname
+    dtls = idf.model.dtls
+    for key, objs in idf.idfobjects.items():
+        over = max((len(o.obj) - len(o.objls) for o in objs), default=0)
+        if over <= 0:
+            continue
+        key_i = dtls.index(key.upper())
+        mult = _extff.getextensible(idf.idd_info[key_i])
+        if not mult:
+            continue
+        _extff.increaseIDDfields(idf.block, idf.idd_info, key_i, key.upper(),
+                                 -(-over // mult) * mult)
+        objidd = idf.idd_info[key_i]
+        fields = [comm.get("field") for comm in objidd]
+        fields[0] = ["key"]
+        objls = [_makefieldname(f[0]) for f in fields]
+        for o in objs:
+            o.objidd = objidd
+            o.objls = objls
 
 
 def _copy_idf(idf):
@@ -9882,6 +9921,7 @@ def _copy_idf(idf):
     explicitly.
     """
     import io as _io
+    _fit_idd_to_objects(idf)
     clone = type(idf)(_io.StringIO(idf.idfstr()))
     for attr in ("epw", "iddname", "_hc_zone_meta", "_hc_shading_filtered",
                  "_hc_patio_walls"):
@@ -10084,7 +10124,10 @@ def run_behavior_scenarios(gdf, wd=None, scenarios=None,
 
     def _log(m):
         if verbose:
-            print(m)
+            utils.log_detail(m)
+
+    if verbose:
+        utils.log_header(f"Behaviour scenarios for building {building_reference}")
 
     def _prepare(model):
         _add_scenario_outputs(model)
@@ -10094,17 +10137,22 @@ def run_behavior_scenarios(gdf, wd=None, scenarios=None,
         n0, n1 = _apply_shading_filter(model, filter_shading=filter_shading,
                                        max_shading=max_shading)
         if verbose and n1 != n0:
-            _log(f"    shading panels {n0} → {n1}")
+            _log(f"shading panels {n0} → {n1}")
         _set_run_period(model, run_period_months, year=weather_year)
 
     def _run(model, tag):
         d = os.path.join(output_dir, f"{building_reference}_{tag}")
         os.makedirs(d, exist_ok=True)
+        t0 = time.time()
         try:
+            # "s": EnergyPlus's own console chatter ("EnergyPlus Completed
+            # Successfully.") is silenced; a failure still raises with the
+            # eplusout.err contents, which is logged below.
             model.run(output_directory=d, expandobjects=True, readvars=True,
-                      verbose="q")
+                      verbose="s")
+            _log(f"EnergyPlus completed in {time.time() - t0:.0f} s")
         except Exception as e:
-            _log(f"    run {tag} failed: {e}")
+            _log(f"EnergyPlus run {tag} failed: {e}")
         return _read_eplus_csv(os.path.join(d, "eplusout.csv"))
 
     all_rows = []
@@ -10163,9 +10211,11 @@ def run_behavior_scenarios(gdf, wd=None, scenarios=None,
     dhw_season_by_doy = None                # cached from the EPW on first scenario
     for name, spec in scenarios.items():
         if spec.get("residential_only") and not has_residential:
-            _log(f"[scenario] {name}: skipped (no residential use)")
+            if verbose:
+                utils.log_step(f"Scenario {name}: skipped (no residential use)")
             continue
-        _log(f"[scenario] {name}")
+        if verbose:
+            utils.log_step(f"Scenario {name}")
         scenario_idf = os.path.join(output_dir, f"{building_reference}_{name}.idf")
         if idf is not None:
             # Work on a copy of the model the caller built and inspected, and
@@ -10219,10 +10269,10 @@ def run_behavior_scenarios(gdf, wd=None, scenarios=None,
         try:
             model.saveas(scenario_idf)
         except Exception as _e:  # noqa: BLE001 - an unwritable copy must not stop the run
-            _log(f"    could not save {scenario_idf}: {_e}")
+            _log(f"could not save {scenario_idf}: {_e}")
         main_df = _run(model, f"{name}")
         if main_df is None:
-            _log(f"    no results for {name}; skipping")
+            _log(f"no results for {name}; skipping")
             continue
         # The OCCUPIED HOURS every comfort / CO2 / air-change KPI is taken over.
         # One definition for the whole comparison — the census tract's Time Use

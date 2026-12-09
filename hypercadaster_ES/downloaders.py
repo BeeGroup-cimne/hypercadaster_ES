@@ -67,7 +67,7 @@ def download_file(dir, url, file, *, skip_if_exists=True, chunk_size=1024, timeo
             if response.status_code in (429, 500, 502, 503, 504):
                 raise requests.exceptions.RequestException(f"transient status {response.status_code}")
             if response.status_code != 200:
-                sys.stderr.write(f"Error downloading {file}: Status {response.status_code}\n")
+                utils.log_detail(f"Error downloading {file}: Status {response.status_code}")
                 return
             with open(part_path, 'wb') as archivo:
                 for chunk in response.iter_content(chunk_size=chunk_size):
@@ -82,7 +82,7 @@ def download_file(dir, url, file, *, skip_if_exists=True, chunk_size=1024, timeo
                 except OSError:
                     pass
             if attempt == max_retries:
-                sys.stderr.write(f"Error downloading {file} after {max_retries} attempts: {e}\n")
+                utils.log_detail(f"Error downloading {file} after {max_retries} attempts: {e}")
                 return
             time.sleep(min(2 ** attempt, 30))
         except Exception as e:
@@ -91,7 +91,7 @@ def download_file(dir, url, file, *, skip_if_exists=True, chunk_size=1024, timeo
                     os.remove(part_path)
                 except OSError:
                     pass
-            sys.stderr.write(f"Unexpected error downloading {file}: {e}\n")
+            utils.log_detail(f"Unexpected error downloading {file}: {e}")
             return
 
 
@@ -163,19 +163,19 @@ def download_osm_pbf(open_street_dir, subregion_slug, skip_if_exists=True):
     url = f"{OSM_PBF_BASE_URL}/{subregion_slug}-latest.osm.pbf"
     part_path = file_path + ".part"
 
-    sys.stderr.write(f"Downloading OSM extract {subregion_slug} from Geofabrik...\n")
+    utils.log_detail(f"Downloading OSM extract {subregion_slug} from Geofabrik...")
     for attempt in range(1, 4):
         try:
             response = requests.get(url, stream=True, timeout=120)
             if response.status_code in (429, 500, 502, 503, 504):
                 raise requests.exceptions.RequestException(f"transient status {response.status_code}")
             if response.status_code != 200:
-                sys.stderr.write(f"Error downloading {file_name}: Status {response.status_code}\n")
+                utils.log_detail(f"Error downloading {file_name}: Status {response.status_code}")
                 return None
             total = int(response.headers.get("Content-Length", 0))
             with open(part_path, "wb") as fh, tqdm(
                 total=total, unit="B", unit_scale=True, unit_divisor=1024,
-                desc=file_name, leave=False,
+                desc=utils.log_desc(file_name), leave=False,
             ) as bar:
                 for chunk in response.iter_content(chunk_size=1024 * 1024):
                     if chunk:
@@ -190,7 +190,7 @@ def download_osm_pbf(open_street_dir, subregion_slug, skip_if_exists=True):
                 except OSError:
                     pass
             if attempt == 3:
-                sys.stderr.write(f"Error downloading {file_name} after 3 attempts: {e}\n")
+                utils.log_detail(f"Error downloading {file_name} after 3 attempts: {e}")
                 return None
             time.sleep(min(2 ** attempt, 30))
 
@@ -217,7 +217,7 @@ def download_postal_codes(postal_codes_dir, province_codes=None):
     -------
     None
     """
-    sys.stderr.write('\nDownloading postal codes from Spain\n')
+    utils.log_step('Downloading postal codes from Spain')
     if province_codes is None:
         province_codes = ["{:02d}".format(i) for i in range(1, 53)]
     os.makedirs(f"{postal_codes_dir}/raw", exist_ok=True)
@@ -234,7 +234,7 @@ def download_postal_codes(postal_codes_dir, province_codes=None):
                 with open(f"{postal_codes_dir}/raw/k{province_code}.geojson", 'w') as f:
                     json.dump(geojson_data, f)
             except Exception as e:
-                sys.stderr.write(f"Error downloading postal code {province_code} file: {e}\n")
+                utils.log_detail(f"Error downloading postal code {province_code} file: {e}")
 
     # Filter and concatenate downloaded geojson files
     patterns = [f'k{pr}.geojson' for pr in province_codes]
@@ -242,7 +242,7 @@ def download_postal_codes(postal_codes_dir, province_codes=None):
                  if any(filename.endswith(pattern) for pattern in patterns)]
     
     if not raw_files:
-        sys.stderr.write("Error: No postal code files were successfully downloaded\n")
+        utils.log_detail("Error: No postal code files were successfully downloaded")
         return
     
     try:
@@ -253,10 +253,10 @@ def download_postal_codes(postal_codes_dir, province_codes=None):
                 if not gdf.empty:
                     geojson_filenames.append(gdf)
             except Exception as e:
-                sys.stderr.write(f"Error reading {file}: {e}\n")
+                utils.log_detail(f"Error reading {file}: {e}")
                 
         if not geojson_filenames:
-            sys.stderr.write("Error: No valid postal code files found\n")
+            utils.log_detail("Error: No valid postal code files found")
             return
             
         concatenated_gdf = gpd.GeoDataFrame(pd.concat(geojson_filenames, ignore_index=True), 
@@ -264,7 +264,7 @@ def download_postal_codes(postal_codes_dir, province_codes=None):
         concatenated_gdf.geometry = concatenated_gdf.geometry.make_valid()
         concatenated_gdf.to_file(f"{postal_codes_dir}/postal_codes.geojson", driver="GeoJSON")
     except Exception as e:
-        sys.stderr.write(f"Error processing postal codes: {e}\n")
+        utils.log_detail(f"Error processing postal codes: {e}")
 
 
 def download_census_tracts(census_tracts_dir, year):
@@ -286,7 +286,7 @@ def download_census_tracts(census_tracts_dir, year):
     -------
     None
     """
-    sys.stderr.write(f"\nDownloading census tract geometries for year: {year}\n")
+    utils.log_step(f"Downloading census tract geometries for year: {year}")
     output_file = f"{census_tracts_dir}/validated_census_{year}.gpkg"
     
     if not os.path.exists(output_file):
@@ -306,21 +306,21 @@ def download_census_tracts(census_tracts_dir, year):
                     with zipfile.ZipFile(zip_file, "r") as zip_ref:
                         zip_ref.extractall(census_tracts_dir)
                 except zipfile.BadZipFile:
-                    sys.stderr.write(f"Error: Downloaded file is not a valid zip file\n")
+                    utils.log_detail(f"Error: Downloaded file is not a valid zip file")
                     return
             else:
-                sys.stderr.write(f"Error downloading census data: Status {response.status_code}\n")
+                utils.log_detail(f"Error downloading census data: Status {response.status_code}")
                 return
 
         # Find and read the shapefile
         extracted_path = os.path.join(census_tracts_dir, extracted_dir)
         if not os.path.exists(extracted_path):
-            sys.stderr.write(f"Error: Extracted directory {extracted_dir} not found\n")
+            utils.log_detail(f"Error: Extracted directory {extracted_dir} not found")
             return
             
         shp_files = [f for f in os.listdir(extracted_path) if f.endswith(".shp")]
         if not shp_files:
-            sys.stderr.write(f"Error: No shapefile found in {extracted_dir}\n")
+            utils.log_detail(f"Error: No shapefile found in {extracted_dir}")
             return
             
         shp_path = os.path.join(extracted_path, shp_files[0])
@@ -330,7 +330,7 @@ def download_census_tracts(census_tracts_dir, year):
             shp.geometry = shp.geometry.make_valid()
             shp.to_file(output_file, driver="GPKG")
         except Exception as e:
-            sys.stderr.write(f"Error processing census shapefile: {e}\n")
+            utils.log_detail(f"Error processing census shapefile: {e}")
             return
 
 
@@ -365,9 +365,9 @@ def _download_inspire_zip(dest_dir, file_name, url):
                 os.remove(dest)
             except OSError:
                 pass
-    sys.stderr.write(
-        f"\nWarning: could not download a valid zip for {file_name} "
-        f"(tried {len(candidates)} URL variant(s)); municipality will be skipped\n")
+    utils.log_detail(
+        f"Warning: could not download a valid zip for {file_name} "
+        f"(tried {len(candidates)} URL variant(s)); municipality will be skipped")
     return False
 
 
@@ -408,7 +408,7 @@ def cadaster_downloader(cadaster_dir, cadaster_codes=None):
         "buildings": "https://www.catastro.hacienda.gob.es/INSPIRE/buildings/ES.SDGC.BU.atom.xml"
     }
     for k, v in inspire_dict.items():
-        sys.stderr.write(f"\nDownloading INSPIRE-harmonised cadaster data: {k}\n")
+        utils.log_step(f"Downloading INSPIRE-harmonised cadaster data: {k}")
         municipalities = utils.list_municipalities(
             province_codes=list(set([code[:2] for code in cadaster_codes])),
             inspire_url=v, echo=False)
@@ -419,16 +419,16 @@ def cadaster_downloader(cadaster_dir, cadaster_codes=None):
             if (not os.path.exists(f"{cadaster_dir}/{k}/zip/{municipality['url'].split('.')[-2]}.zip") and
                     municipality['url'].split('.')[-1] == 'zip'):
                 nf = True
-                sys.stderr.write("\r" + " " * 60)
-                sys.stderr.flush()
-                sys.stderr.write(f"\r\t{municipality['name']}")
+                # One rewritten line naming the municipality being fetched.
+                sys.stderr.write("\r" + " " * 60 + "\r" + utils.log_indent(1) + municipality['name'])
                 sys.stderr.flush()
                 _download_inspire_zip(
                     dest_dir=f"{cadaster_dir}/{k}/zip/",
                     file_name=f"{municipality['url'].split('.')[-2]}.zip",
                     url=municipality['url'])
-        sys.stderr.write("\r" + " " * 60)
         if nf:
+            sys.stderr.write("\r" + " " * 60 + "\r")
+            sys.stderr.flush()
             utils.unzip_directory(f"{cadaster_dir}/{k}/zip/", f"{cadaster_dir}/{k}/unzip/")
 
 
@@ -545,12 +545,12 @@ def cartociudad_downloader(cartociudad_dir, province_codes, timeout=120, max_ret
     try:
         name2sec = _cartociudad_name_to_sec(session, timeout=timeout)
     except Exception as e:
-        sys.stderr.write(f"Error listing CartoCiudad files on the CNIG download center: {e}\n")
+        utils.log_detail(f"Error listing CartoCiudad files on the CNIG download center: {e}")
         name2sec = {}
 
     for province_code in needed:
         gpkg_path = os.path.join(cartociudad_dir, f"{province_code}.gpkg")
-        sys.stderr.write(f"\nDownloading CartoCiudad addresses for province {province_code}\n")
+        utils.log_step(f"Downloading CartoCiudad addresses for province {province_code}")
         prov_name = CARTOCIUDAD_PROVINCE_NAMES.get(province_code)
         sec = name2sec.get(_normalize_province_name(prov_name)) if prov_name else None
         for attempt in range(1, max_retries + 1 if sec is not None else 1):
@@ -575,7 +575,7 @@ def cartociudad_downloader(cartociudad_dir, province_codes, timeout=120, max_ret
                     timeout=timeout,
                 ) as resp:
                     if resp.status_code == 403:
-                        sys.stderr.write("CNIG download center refused the download (403)\n")
+                        utils.log_detail("CNIG download center refused the download (403)")
                         break
                     if resp.status_code in (429, 500, 502, 503, 504):
                         raise requests.exceptions.RequestException(f"transient status {resp.status_code}")
@@ -600,9 +600,9 @@ def cartociudad_downloader(cartociudad_dir, province_codes, timeout=120, max_ret
                 break
             except Exception as e:
                 if attempt == max_retries:
-                    sys.stderr.write(
+                    utils.log_detail(
                         f"Error downloading CartoCiudad province {province_code} "
-                        f"after {max_retries} attempts: {e}\n")
+                        f"after {max_retries} attempts: {e}")
                 else:
                     time.sleep(min(2 ** attempt, 30))
             finally:
@@ -613,13 +613,13 @@ def cartociudad_downloader(cartociudad_dir, province_codes, timeout=120, max_ret
                         pass
 
         if not os.path.exists(gpkg_path) and province_code in CARTOCIUDAD_API_PROVINCE_NAMES:
-            sys.stderr.write(f"Falling back to the CartoCiudad OGC API-Features for province {province_code}\n")
+            utils.log_detail(f"Falling back to the CartoCiudad OGC API-Features for province {province_code}")
             try:
                 cartociudad_api_downloader(gpkg_path, province_code)
             except Exception as e:
-                sys.stderr.write(
+                utils.log_detail(
                     f"Error downloading CartoCiudad province {province_code} from API-Features: {e}; "
-                    f"its addresses will be unavailable\n")
+                    f"its addresses will be unavailable")
 
 
 # ---------------------------------------------------------------------------
@@ -835,7 +835,7 @@ def cartociudad_api_downloader(gpkg_path, province_code, timeout=300, max_retrie
         futures = [pool.submit(_cartociudad_api_page, session, province_name, o, timeout, max_retries)
                    for o in offsets]
         for fut in tqdm(as_completed(futures), total=len(futures),
-                        desc=f"CartoCiudad API-Features ({province_name})", leave=False):
+                        desc=utils.log_desc(f"CartoCiudad API-Features ({province_name})"), leave=False):
             rows.extend(fut.result())
     if len(rows) != n:
         raise RuntimeError(f"API-Features returned {len(rows)} of {n} addresses")
@@ -855,9 +855,9 @@ def cartociudad_api_downloader(gpkg_path, province_code, timeout=300, max_retrie
                   for m in df["municipio"].dropna().unique()}
     unmatched = sorted(m for m, code in mun_to_ine.items() if code is None)
     if unmatched:
-        sys.stderr.write(
+        utils.log_detail(
             f"Warning: {len(unmatched)} CartoCiudad municipality name(s) in province {province_code} "
-            f"not found in the INE dictionary; their addresses get no INE code: {unmatched[:10]}\n")
+            f"not found in the INE dictionary; their addresses get no INE code: {unmatched[:10]}")
     df["ine_mun"] = df["municipio"].map(mun_to_ine)
     is_pk = (df["fuente_datos"].fillna("").str.startswith(_CARTOCIUDAD_PK_SOURCE_PREFIX)
              & df["tipo_vial"].isin(_CARTOCIUDAD_PK_STREET_TYPES))
@@ -959,7 +959,7 @@ def download_DEM_raster(raster_dir, bbox, instance="COPERNICUS_30", max_pixels=2
     tiles_dir = os.path.join(raster_dir, "tiles")
     os.makedirs(tiles_dir, exist_ok=True)
 
-    sys.stderr.write(f"\nRequesting DEM for area: {bbox} with instance {instance}\n")
+    utils.log_step(f"Requesting DEM for area: {bbox} with instance {instance}")
 
     creds = read_dataspace_credentials("hypercadaster_ES")
     access_token = get_dataspace_token(creds["client_id"], creds["client_secret"])
@@ -1009,7 +1009,7 @@ def download_DEM_raster(raster_dir, bbox, instance="COPERNICUS_30", max_pixels=2
         # or truncated tile (e.g. left by an interrupted earlier run) is dropped
         # and re-downloaded rather than crashing the later merge.
         if os.path.exists(tile_path) and not _is_readable_raster(tile_path):
-            sys.stderr.write(f"\r  DEM tile {tile_name}: cached file corrupt, re-downloading\n")
+            utils.log_detail(f"DEM tile {tile_name}: cached file corrupt, re-downloading")
             try:
                 os.remove(tile_path)
             except OSError:
@@ -1066,9 +1066,9 @@ def download_DEM_raster(raster_dir, bbox, instance="COPERNICUS_30", max_pixels=2
                             f"DEM tile {tile_name} failed after {max_retries} attempts: {e}"
                         ) from e
                     sleep_s = min(2 ** attempt, 30)
-                    sys.stderr.write(
-                        f"\r  DEM tile {tile_name}: {type(e).__name__}, retry "
-                        f"{attempt}/{max_retries - 1} in {sleep_s}s\n")
+                    utils.log_detail(
+                        f"DEM tile {tile_name}: {type(e).__name__}, retry "
+                        f"{attempt}/{max_retries - 1} in {sleep_s}s")
                     time.sleep(sleep_s)
 
         tile_files.append(tile_path)
@@ -1086,7 +1086,7 @@ def download_DEM_raster(raster_dir, bbox, instance="COPERNICUS_30", max_pixels=2
     with rasterio.open(merged_path, "w", **out_meta) as dest:
         dest.write(mosaic)
 
-    sys.stderr.write(f"DEM merged and saved to {merged_path}\n")
+    utils.log_detail(f"DEM merged and saved to {merged_path}")
     return merged_path
 
 def load_and_transform_barcelona_ground_premises(open_data_layers_dir):
@@ -2687,7 +2687,7 @@ def parse_CAT_file(cadaster_code, CAT_files_dir, allowed_dataset_types = [14, 15
         # they re-imported heavy optional deps such as networkx/osmnx).
         parsed_rows = [
             process_line(line, allowed_dataset_types)
-            for line in tqdm(lines, desc="Reading the CAT file...")
+            for line in tqdm(lines, desc=utils.log_desc("Reading the CAT file..."))
         ]
 
         # Combine all parsed rows into DataFrames
@@ -2755,17 +2755,16 @@ def parse_CAT_file(cadaster_code, CAT_files_dir, allowed_dataset_types = [14, 15
                     if timeout <= 0:
                         break
                     if not message_displayed:
-                        sys.stderr.write(
-                            f"\nPlease, upload the CAT file in {CAT_files_dir} for municipality {cadaster_code} (cadaster code). "
+                        utils.log_detail(
+                            f"Please, upload the CAT file in {CAT_files_dir} for municipality {cadaster_code} (cadaster code)."
                             "\nYou can download them in subsets of provinces clicking in 'Downloads of alphanumeric information by province (CAT format)'"
                             "\nof the following website: https://www.sedecatastro.gob.es/Accesos/SECAccDescargaDatos.aspx"
                         )
-                        sys.stderr.flush()
                         message_displayed = True
                     time.sleep(3)
                     task_time = time.time() - start_time
             except KeyboardInterrupt:
-                sys.stderr.write("\nProcess interrupted by user. Exiting gracefully...\n")
+                utils.log_detail("Process interrupted by user. Exiting gracefully...")
                 return None
 
         return CAT_file

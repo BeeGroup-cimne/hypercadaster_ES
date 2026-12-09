@@ -26,7 +26,7 @@ from ._db import ResultsHandle
 from . import (mergers, utils, building_inference, downloaders, interoperability,
                energy, weather, social, topology, reporting)
 
-__version__ = "1.4.11"
+__version__ = "1.4.12"
 __author__ = "Jose Manuel Broto Vispe"
 __email__ = "jmbroto@cimne.upc.edu"
 

@@ -187,6 +187,143 @@ def tqdm_joblib(tqdm_object):
 
 
 # ==========================================
+# CONSOLE LOGGING
+# ==========================================
+# Human-facing progress messages go to stderr through these helpers so a whole
+# download()/merge() run reads as one indented tree:
+#
+#   ━━ Merging municipality 25095 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+#     • Reading the CartoCiudad addresses (1 municipality)
+#     • Joining the buildings description (1 municipality)
+#       • Inferring building KPIs
+#           Skipping 118 neighbour pseudo-zones; 91 real zones to process
+#           Inferring building KPIs: 100%|██████████| 91/91 [00:42<00:00]
+#     • Joining the census tracts
+#
+# A header opens a top-level block; log_section() nests the steps logged inside
+# it one level deeper; log_detail() lines and tqdm bars (log_desc) sit under the
+# text of the step they belong to.
+
+_LOG_DEPTH = 0
+_LOG_INDENT = "  "
+_LOG_WIDTH = 78
+
+
+def log_indent(extra=0):
+    """Whitespace prefix for the current log depth (plus ``extra`` levels)."""
+    return _LOG_INDENT * max(_LOG_DEPTH + extra, 0)
+
+
+def log(message, extra=0):
+    """Write ``message`` to stderr, every line indented to the current depth."""
+    pad = log_indent(extra)
+    text = "\n".join(pad + line if line.strip() else ""
+                     for line in str(message).rstrip("\n").split("\n"))
+    stream = getattr(sys.stderr, "_hc_raw", sys.stderr)
+    stream.write(text + "\n")
+    stream.flush()
+
+
+def log_header(title):
+    """Open a top-level block with a ruled ``━━ title ━━━…`` line.
+
+    Resets the depth so the steps that follow sit one level under the rule,
+    whatever nesting an earlier (possibly interrupted) block left behind.
+    """
+    global _LOG_DEPTH
+    _LOG_DEPTH = 0
+    rule = f"━━ {title} "
+    log("\n" + rule + "━" * max(_LOG_WIDTH - len(rule), 3))
+    _LOG_DEPTH = 1
+
+
+def log_step(message):
+    """Log a pipeline step as a bullet at the current depth."""
+    log(f"• {message}")
+
+
+def log_detail(message):
+    """Log a detail/warning line aligned under the text of the current step."""
+    log(message, extra=1)
+
+
+def _tight_layout(fig, rect):
+    """``fig.tight_layout(rect=rect)`` without matplotlib's "Axes that are not
+    compatible with tight_layout" warning: the colorbar/polar axes it refers to
+    are simply left where they are, which is what these plots want."""
+    import warnings
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=".*not compatible with tight_layout.*",
+                                category=UserWarning)
+        fig.tight_layout(rect=rect)
+
+
+def plural(n, singular, plural_form=None):
+    """``"1 municipality"`` / ``"3 municipalities"`` for log messages."""
+    return f"{n} {singular if n == 1 else (plural_form or singular + 's')}"
+
+
+def log_desc(desc):
+    """``desc`` for a tqdm bar, indented like a :func:`log_detail` line."""
+    return log_indent(1) + desc
+
+
+@contextmanager
+def log_section(title):
+    """Log ``title`` as a step and indent everything logged inside one level."""
+    global _LOG_DEPTH
+    log_step(title)
+    depth = _LOG_DEPTH
+    _LOG_DEPTH += 1
+    try:
+        yield
+    finally:
+        _LOG_DEPTH = depth
+
+
+class _IndentingStream:
+    """Text stream proxy that prefixes ``pad`` to every line written through it
+    (``\\r``-rewritten progress lines included). Used by :func:`log_capture` to
+    fold third-party prints and progress bars into the log tree."""
+
+    def __init__(self, raw, pad):
+        self._hc_raw = getattr(raw, "_hc_raw", raw)
+        self._raw = raw
+        self._pad = pad
+        self._bol = True
+
+    def write(self, text):
+        out = []
+        for piece in re.split(r"([\r\n])", text):
+            if piece in ("\r", "\n"):
+                out.append(piece)
+                self._bol = True
+            elif piece:
+                if self._bol:
+                    out.append(self._pad)
+                    self._bol = False
+                out.append(piece)
+        return self._raw.write("".join(out))
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+
+@contextmanager
+def log_capture(extra=1):
+    """Indent whatever third-party code prints to stdout/stderr inside the block
+    (``extra`` levels under the current depth), e.g. social_ES messages and bars."""
+    pad = log_indent(extra)
+    old_out, old_err = sys.stdout, sys.stderr
+    sys.stdout = _IndentingStream(old_out, pad)
+    sys.stderr = _IndentingStream(old_err, pad)
+    try:
+        yield
+    finally:
+        sys.stdout, sys.stderr = old_out, old_err
+
+
+# ==========================================
 # STAGE TIMING / INSTRUMENTATION
 # ==========================================
 # Lightweight, always-flushed stderr markers used to locate the
@@ -262,8 +399,7 @@ def stage_log(message):
     m, s = divmod(rem, 60)
     rss = _rss_mb()
     rss_str = f" | RSS {rss:,.0f} MB" if rss is not None else ""
-    sys.stderr.write(f"[stage +{h}:{m:02d}:{s:02d}{rss_str}] {message}\n")
-    sys.stderr.flush()
+    log(f"[stage +{h}:{m:02d}:{s:02d}{rss_str}] {message}", extra=1)
 
 
 @contextmanager
@@ -913,7 +1049,7 @@ def detect_close_buildings_parallel(gdf_building_parts, buffer_neighbours, neigh
         # Step 2: Create a list to store the chunks with buffer information
         chunks = []
 
-        for unique_value, group in tqdm(groups, desc="Creating the chunks to parallelise the detection of close buildings..."):
+        for unique_value, group in tqdm(groups, desc=log_desc("Creating the chunks to parallelise the detection of close buildings...")):
             # Step 3: Create a GeoSeries of buffered geometries around each point/geometry in the group
             group_buffer = MultiPoint(list(group["centroid"])).convex_hull.buffer(buffer_neighbours)
 
@@ -929,7 +1065,7 @@ def detect_close_buildings_parallel(gdf_building_parts, buffer_neighbours, neigh
     else:
         chunks = np.array_split(gdf_building_parts, num_workers)
 
-    with tqdm_joblib(tqdm(desc="Detect buildings related with others (Nearby, adjacent... depending on the buffer)",
+    with tqdm_joblib(tqdm(desc=log_desc("Detect buildings related with others (Nearby, adjacent... depending on the buffer)"),
                           total=len(chunks))):
         results = Parallel(n_jobs=num_workers)(
             delayed(detect_close_geometries_chunk)(chunk, buffer_neighbours, neighbours_column_name,
@@ -980,7 +1116,7 @@ def detect_close_parcels_parallel(gdf_parcels, buffer_neighbours, neighbours_col
         # Step 2: Create a list to store the chunks with buffer information
         chunks = []
 
-        for unique_value, group in tqdm(groups, desc="Creating the chunks to parallelise the detection of close parcels..."):
+        for unique_value, group in tqdm(groups, desc=log_desc("Creating the chunks to parallelise the detection of close parcels...")):
             # Step 3: Create a GeoSeries of buffered geometries around each point/geometry in the group
             group_buffer = MultiPoint(list(group["parcel_centroid"])).convex_hull.buffer(buffer_neighbours)
 
@@ -996,7 +1132,7 @@ def detect_close_parcels_parallel(gdf_parcels, buffer_neighbours, neighbours_col
     else:
         chunks = np.array_split(gdf_parcels, num_workers)
 
-    with tqdm_joblib(tqdm(desc="Detect buildings related with others (Nearby, adjacent... depending on the buffer)",
+    with tqdm_joblib(tqdm(desc=log_desc("Detect buildings related with others (Nearby, adjacent... depending on the buffer)"),
                           total=len(chunks))):
         results = Parallel(n_jobs=num_workers)(
             delayed(detect_close_geometries_chunk)(
@@ -1258,7 +1394,7 @@ def calculate_floor_footprints(gdf, group_by=None, geometry_name="geometry", onl
     # with an empty frame that promotes int `floor` values to float on concat
     # — which then breaks downstream `range(.floor.max() + 1)` calls.
     if len(chunk_payloads) > 2 and (num_workers == -1 or num_workers > 1):
-        with tqdm_joblib(tqdm(desc="Processing floor above/below ground footprints...",
+        with tqdm_joblib(tqdm(desc=log_desc("Processing floor above/below ground footprints..."),
                               total=len(chunk_payloads))):
             results = Parallel(n_jobs=num_workers)(
                 delayed(calculate_floor_footprints_chunk)(payload, only_exterior_geometry, min_hole_area,
@@ -1628,8 +1764,8 @@ def make_dem_sampler(dem_raster_dir, source_crs):
         _band = None
         # Nearest-pixel sampling steps by metres between neighbouring pixels on a
         # coarse DEM, which flips the terrain-contact typing — say so.
-        sys.stderr.write(f"DEM sampler: bilinear interpolation unavailable ({_e}); "
-                         f"falling back to nearest-pixel sampling\n")
+        log_detail(f"DEM sampler: bilinear interpolation unavailable ({_e}); "
+                         f"falling back to nearest-pixel sampling")
 
     def sampler(xs, ys):
         if not same_crs:
@@ -2553,7 +2689,7 @@ def get_streets_open_street_maps(open_street_dir, ine_code=None, cadaster_code=N
         minx, miny, maxx, maxy = bounds
         bbox = gpd.GeoSeries([box(minx - buffer_m, miny - buffer_m, maxx + buffer_m, maxy + buffer_m)],
                              crs=crs if crs is not None else "EPSG:25831").to_crs("EPSG:4326")
-        sys.stderr.write(f"Parsing streets of {query_location} from OSM extract {subregion_slug}...\n")
+        log_detail(f"Parsing streets of {query_location} from OSM extract {subregion_slug}...")
         osm = OSM(pbf_path, bounding_box=list(bbox.total_bounds))
         streets_gdf = osm.get_data_by_custom_criteria(
             custom_filter={"highway": True}, filter_type="keep",
@@ -2715,7 +2851,7 @@ def load_subregion_pois(subregion_slug, pbf_path, open_street_dir, crs_out="EPSG
 
     from pyrosm import OSM
 
-    sys.stderr.write(f"Parsing POIs from OSM extract {subregion_slug} (one-time)...\n")
+    log_detail(f"Parsing POIs from OSM extract {subregion_slug} (one-time)...")
     osm = OSM(pbf_path)
     pois = osm.get_pois(custom_filter={k: True for k in POI_SOURCE_KEYS})
 
@@ -2755,7 +2891,7 @@ def load_subregion_pois(subregion_slug, pbf_path, open_street_dir, crs_out="EPSG
     try:
         gdf.to_parquet(parquet_path)
     except Exception as e:
-        sys.stderr.write(f"Warning: could not cache parsed POIs to {parquet_path}: {e}\n")
+        log_detail(f"Warning: could not cache parsed POIs to {parquet_path}: {e}")
 
     _SUBREGION_POI_CACHE[cache_key] = gdf
     return gdf
@@ -3941,7 +4077,7 @@ def flat_gdf_to_building_spaces_resolution(gdf, building_reference_col="building
                 break
 
     if not per_space_cols:
-        sys.stderr.write("[FLAT] No per-space columns found\n")
+        log_detail("[FLAT] No per-space columns found")
         return pd.DataFrame()
 
     renamed_space_cols = {
@@ -3954,11 +4090,11 @@ def flat_gdf_to_building_spaces_resolution(gdf, building_reference_col="building
         if c not in per_space_cols
     ]
 
-    sys.stderr.write(f"[FLAT] per-space columns: {len(per_space_cols)}\n")
+    log_detail(f"[FLAT] per-space columns: {len(per_space_cols)}")
 
-    sys.stderr.write(f"[FLAT] context columns: {len(context_cols)}\n")
+    log_detail(f"[FLAT] context columns: {len(context_cols)}")
 
-    sys.stderr.write("[FLAT] Counting building spaces...\n")
+    log_detail("[FLAT] Counting building spaces...")
 
     # Determine how many output rows we need.
     total_records = 0
@@ -3967,7 +4103,7 @@ def flat_gdf_to_building_spaces_resolution(gdf, building_reference_col="building
 
     for start in range(0, n_buildings, chunk_size):
         stop = min(start + chunk_size, n_buildings)
-        sys.stderr.write(f"[FLAT] counting buildings {start:,} -> {stop:,}\n")
+        log_detail(f"[FLAT] counting buildings {start:,} -> {stop:,}")
         part = gdf.iloc[start:stop]
 
         for _, row in part.iterrows():
@@ -3989,12 +4125,12 @@ def flat_gdf_to_building_spaces_resolution(gdf, building_reference_col="building
 
     gc.collect()
 
-    sys.stderr.write(f"[FLAT] Total records: {total_records:,}\n")
+    log_detail(f"[FLAT] Total records: {total_records:,}")
 
     if total_records == 0:
         return pd.DataFrame()
 
-    sys.stderr.write("[FLAT] Allocating output columns...\n")
+    log_detail("[FLAT] Allocating output columns...")
 
     output = {}
 
@@ -4011,7 +4147,7 @@ def flat_gdf_to_building_spaces_resolution(gdf, building_reference_col="building
     for start in range(0, n_buildings, chunk_size):
         stop = min(start + chunk_size, n_buildings)
 
-        sys.stderr.write(f"[FLAT] filling buildings {start:,} -> {stop:,}\n")
+        log_detail(f"[FLAT] filling buildings {start:,} -> {stop:,}")
 
         part = gdf.iloc[start:stop]
 
@@ -4056,14 +4192,14 @@ def flat_gdf_to_building_spaces_resolution(gdf, building_reference_col="building
 
         gc.collect()
 
-        sys.stderr.write(f"[FLAT] filled {pos:,} / {total_records:,}\n")
+        log_detail(f"[FLAT] filled {pos:,} / {total_records:,}")
 
     if pos != total_records:
         raise RuntimeError(
             f"Expected {total_records:,} records but generated {pos:,}"
         )
 
-    sys.stderr.write("[FLAT] Creating final DataFrame...\n")
+    log_detail("[FLAT] Creating final DataFrame...")
 
     result = pd.DataFrame(output)
 
@@ -4076,7 +4212,7 @@ def flat_gdf_to_building_spaces_resolution(gdf, building_reference_col="building
 
     gc.collect()
 
-    sys.stderr.write(f"[FLAT] Final DataFrame: {len(result):,} rows\n")
+    log_detail(f"[FLAT] Final DataFrame: {len(result):,} rows")
 
     return result
 
@@ -4172,7 +4308,7 @@ def compact_addresses(
     geopandas.GeoDataFrame
         One row per building with list-valued address columns.
     """
-    sys.stderr.write(f"\nCompacting the addresses (Polars optimized)\n")
+    log_step("Compacting the addresses (Polars optimized)")
 
     if gdf.empty:
         return gdf
@@ -4446,7 +4582,7 @@ def plot_building_shadows_analysis(gdf, building_reference, output_path=None, in
     # Filter data for the specific building
     building_data = gdf[gdf['building_reference'] == building_reference]
     if building_data.empty:
-        print(f"No data found for building {building_reference}")
+        log_detail(f"No data found for building {building_reference}")
         return None
 
     # Get building data
@@ -4479,8 +4615,8 @@ def plot_building_shadows_analysis(gdf, building_reference, output_path=None, in
                     for col, val in fetched.items():
                         building_row[col] = val
                 except Exception as _hydrate_err:
-                    print(f"Warning: could not auto-hydrate heavy cols "
-                          f"for {building_reference}: {_hydrate_err}")
+                    log_detail(f"Warning: could not auto-hydrate heavy cols "
+                               f"for {building_reference}: {_hydrate_err}")
     
     # Auto-detect floor height if not provided
     if floor_height is None:
@@ -4565,13 +4701,13 @@ def _create_interactive_shadow_plot(building_row, building_reference, output_pat
         import plotly.graph_objects as go
         from plotly.subplots import make_subplots
     except ImportError:
-        print("Plotly not available. Install with: pip install plotly")
+        log_detail("Plotly not available. Install with: pip install plotly")
         return _create_static_shadow_plot(building_row, building_reference, output_path,
                                           include_elevation, floor_height)
 
     shadow_data = _extract_shadow_data(building_row)
     if not shadow_data:
-        print(f"No shadow data found for building {building_reference}")
+        log_detail(f"No shadow data found for building {building_reference}")
         return None
 
     orientations = shadow_data['orientations']
@@ -4690,9 +4826,9 @@ def _create_interactive_shadow_plot(building_row, building_reference, output_pat
             try:
                 fig.write_image(output_path)
             except Exception as e:
-                print(f"Could not write {output_path} ({e}); falling back to HTML")
+                log_detail(f"Could not write {output_path} ({e}); falling back to HTML")
                 fig.write_html(output_path.rsplit('.', 1)[0] + '.html')
-        print(f"Shadow analysis saved to {output_path}")
+        log_step(f"Shadow analysis saved to {output_path}")
         return fig
     fig.show()
     return fig
@@ -5073,7 +5209,7 @@ def _build_polar_shadow_page(shadow_data, building_reference, floor_height):
         f'  (building floors: {bldg_floors}, max floor seen: {max_floors})',
         fontsize=12,
     )
-    fig.tight_layout(rect=[0, 0, 1, 0.96])
+    _tight_layout(fig, rect=[0, 0, 1, 0.96])
     return fig
 
 
@@ -5146,7 +5282,7 @@ def _build_multipoly_shadow_page(shadow_data, building_reference, floor_height):
         f'  (building floors: {bldg_floors}, max floor seen: {max_floors})',
         fontsize=12,
     )
-    fig.tight_layout(rect=[0, 0, 1, 0.96])
+    _tight_layout(fig, rect=[0, 0, 1, 0.96])
     return fig
 
 
@@ -5175,12 +5311,12 @@ def _create_static_shadow_plot(building_row, building_reference, output_path,
         import matplotlib.pyplot as plt
         from matplotlib.backends.backend_pdf import PdfPages
     except ImportError:
-        print("matplotlib not available")
+        log_detail("matplotlib not available")
         return None
 
     shadow_data = _extract_shadow_data(building_row)
     if not shadow_data:
-        print(f"No shadow data found for building {building_reference}")
+        log_detail(f"No shadow data found for building {building_reference}")
         return None
 
     fig_polar = _build_polar_shadow_page(shadow_data, building_reference, floor_height)
@@ -5191,14 +5327,14 @@ def _create_static_shadow_plot(building_row, building_reference, output_path,
             with PdfPages(output_path) as pdf:
                 pdf.savefig(fig_polar, bbox_inches='tight')
                 pdf.savefig(fig_multi, bbox_inches='tight')
-            print(f"Shadow analysis saved to {output_path} (2 pages)")
+            log_step(f"Shadow analysis saved to {output_path} (2 pages)")
         else:
             base, ext = os.path.splitext(output_path)
             path_polar = f"{base}_polar{ext}"
             path_multi = f"{base}_multipoly{ext}"
             fig_polar.savefig(path_polar, bbox_inches='tight', dpi=300)
             fig_multi.savefig(path_multi, bbox_inches='tight', dpi=300)
-            print(f"Shadow analysis saved to {path_polar} and {path_multi}")
+            log_step(f"Shadow analysis saved to {path_polar} and {path_multi}")
         plt.close(fig_polar); plt.close(fig_multi)
     else:
         plt.show()
@@ -5424,7 +5560,7 @@ def get_neighboring_cadaster_codes(
     census_file = f"{census_tracts_dir}//validated_census_{year}.gpkg"
 
     if not os.path.exists(census_file):
-        print("[WARN] Census file not found")
+        log_detail("Warning: Census file not found")
         return cadaster_codes if include_original else []
 
     # This function is called once per municipality inside the batch loop, so
@@ -5435,7 +5571,7 @@ def get_neighboring_cadaster_codes(
     census_gdf = _load_prepared_census(census_file)
 
     if census_gdf is None or census_gdf.empty:
-        print("[WARN] Census GeoDataFrame is empty")
+        log_detail("Warning: Census GeoDataFrame is empty")
         return cadaster_codes if include_original else []
 
     # ------------------------------------------------------------
@@ -5444,7 +5580,7 @@ def get_neighboring_cadaster_codes(
     original_ine_codes = cadaster_to_ine_codes(cadaster_codes)
 
     if not original_ine_codes:
-        print("[WARN] No INE codes derived")
+        log_detail("Warning: No INE codes derived")
         return cadaster_codes if include_original else []
 
     original_ine_codes = [str(code) for code in original_ine_codes]
@@ -5457,7 +5593,7 @@ def get_neighboring_cadaster_codes(
     ]
 
     if original_tracts.empty:
-        print("[WARN] No matching census tracts")
+        log_detail("Warning: No matching census tracts")
         return cadaster_codes if include_original else []
 
     # ------------------------------------------------------------
@@ -5494,7 +5630,7 @@ def get_neighboring_cadaster_codes(
     all_cadaster_codes = ine_to_cadaster_codes(list(final_ine))
 
     if not all_cadaster_codes:
-        print("[WARN] ine_to_cadaster_codes returned empty")
+        log_detail("Warning: ine_to_cadaster_codes returned empty")
 
     return all_cadaster_codes
 
@@ -5914,7 +6050,7 @@ def plot_linestrings_and_polygons(linestrings, polygons=None, pdf_file=None):
 
     if pdf_file:
         plt.savefig(pdf_file, format='pdf', bbox_inches='tight')
-        print(f"Plot saved to {pdf_file}")
+        log_step(f"Plot saved to {pdf_file}")
     else:
         plt.show()
 
@@ -6099,6 +6235,7 @@ def plot_building_reference(
     plt.tight_layout()
     plt.savefig(output_path, dpi=dpi)
     plt.close(fig)
+    log_step(f"Building plot saved to {output_path}")
 
 
 # ==========================================
@@ -6824,7 +6961,7 @@ def plot_building_dem(gdf, building_reference, output_path=None, wd=None, dpi=15
 
     building_data = gdf[gdf['building_reference'] == building_reference]
     if building_data.empty:
-        print(f"No data found for building {building_reference}")
+        log_detail(f"No data found for building {building_reference}")
         return None
     row = building_data.iloc[0].copy()
 
@@ -6842,11 +6979,11 @@ def plot_building_dem(gdf, building_reference, output_path=None, wd=None, dpi=15
                 for col, val in fetched.items():
                     row[col] = val
             except Exception as _e:
-                print(f"Warning: could not fetch terrain grid: {_e}")
+                log_detail(f"Warning: could not fetch terrain grid: {_e}")
 
     terrain_grid = row.get('br__terrain_grid')
     if not (isinstance(terrain_grid, dict) and terrain_grid.get('elev')):
-        print(f"No terrain grid available for building {building_reference}")
+        log_detail(f"No terrain grid available for building {building_reference}")
         return None
 
     bfg = row.get('br__building_footprint_geometry')
@@ -6862,17 +6999,17 @@ def plot_building_dem(gdf, building_reference, output_path=None, wd=None, dpi=15
     fig, ax = plt.subplots(figsize=(8, 7))
     drawn = _render_dem_panel(ax, terrain_grid, bfg, (cx, cy), interp=terrain_interp)
     if not drawn:
-        print(f"Could not render DEM for building {building_reference}")
+        log_detail(f"Could not render DEM for building {building_reference}")
         plt.close(fig)
         return None
 
     fig.suptitle(f'Terrain DEM — {building_reference}', fontsize=13)
-    fig.tight_layout(rect=[0, 0, 1, 0.96])
+    _tight_layout(fig, rect=[0, 0, 1, 0.96])
 
     if output_path:
         plt.savefig(output_path, dpi=dpi, bbox_inches='tight')
         plt.close(fig)
-        print(f"DEM plot saved to {output_path}")
+        log_step(f"DEM plot saved to {output_path}")
     else:
         plt.show()
     return fig
@@ -6903,7 +7040,7 @@ def plot_building_geometry(gdf, building_reference, output_path=None, wd=None, d
 
     building_data = gdf[gdf['building_reference'] == building_reference]
     if building_data.empty:
-        print(f"No data found for building {building_reference}")
+        log_detail(f"No data found for building {building_reference}")
         return None
     row = building_data.iloc[0].copy()
 
@@ -6921,11 +7058,11 @@ def plot_building_geometry(gdf, building_reference, output_path=None, wd=None, d
                 for col, val in fetched.items():
                     row[col] = val
             except Exception as _e:
-                print(f"Warning: could not fetch wall segments: {_e}")
+                log_detail(f"Warning: could not fetch wall segments: {_e}")
 
     wall_segments = row.get('br__wall_segments')
     if not isinstance(wall_segments, list) or not wall_segments:
-        print(f"No wall segment data available for building {building_reference}")
+        log_detail(f"No wall segment data available for building {building_reference}")
         return None
 
     # Decode any remaining bytearray / bytes values in the row so that
@@ -7061,12 +7198,12 @@ def plot_building_geometry(gdf, building_reference, output_path=None, wd=None, d
                bbox_to_anchor=(0.5, 0.0), frameon=True)
 
     fig.suptitle(f'Wall geometry by floor — {building_reference}', fontsize=12)
-    fig.tight_layout(rect=[0, 0.05, 1, 0.96])
+    _tight_layout(fig, rect=[0, 0.05, 1, 0.96])
 
     if output_path:
         plt.savefig(output_path, dpi=dpi, bbox_inches='tight')
         plt.close(fig)
-        print(f"2-D geometry plot saved to {output_path}")
+        log_step(f"2-D geometry plot saved to {output_path}")
     else:
         plt.show()
     return fig
@@ -7158,7 +7295,7 @@ def plot_building_thermal_zones(gdf, building_reference, output_path=None, wd=No
 
     building_data = gdf[gdf['building_reference'] == building_reference]
     if building_data.empty:
-        print(f"No data found for building {building_reference}")
+        log_detail(f"No data found for building {building_reference}")
         return None
     row = building_data.iloc[0].copy()
 
@@ -7178,7 +7315,7 @@ def plot_building_thermal_zones(gdf, building_reference, output_path=None, wd=No
                 for col, val in fetched.items():
                     row[col] = val
             except Exception as _e:
-                print(f"Warning: could not fetch heavy columns: {_e}")
+                log_detail(f"Warning: could not fetch heavy columns: {_e}")
 
     # Decode any bytearray/bytes values (WKB geometry or pickled objects).
     def _robust_decode(v):
@@ -7204,10 +7341,10 @@ def plot_building_thermal_zones(gdf, building_reference, output_path=None, wd=No
     try:
         zones = _energy.synthesize_space_geometry(row)
     except Exception as _e:
-        print(f"Could not synthesize zone geometry: {_e}")
+        log_detail(f"Could not synthesize zone geometry: {_e}")
         return None
     if not zones:
-        print(f"No thermal-zone geometry available for building {building_reference}")
+        log_detail(f"No thermal-zone geometry available for building {building_reference}")
         return None
 
     # Footprint outline per floor (context) from the same source synthesis uses.
@@ -7227,7 +7364,7 @@ def plot_building_thermal_zones(gdf, building_reference, output_path=None, wd=No
         minx, miny, maxx, maxy = poly.bounds
         all_xs.extend([minx, maxx]); all_ys.extend([miny, maxy])
     if not floors_set or not all_xs:
-        print(f"No thermal-zone geometry available for building {building_reference}")
+        log_detail(f"No thermal-zone geometry available for building {building_reference}")
         return None
 
     cx = (min(all_xs) + max(all_xs)) / 2
@@ -7333,12 +7470,12 @@ def plot_building_thermal_zones(gdf, building_reference, output_path=None, wd=No
                    bbox_to_anchor=(0.5, 0.0), frameon=True)
 
     fig.suptitle(f'Thermal-zone floor plan — {building_reference}', fontsize=12)
-    fig.tight_layout(rect=[0, 0.05, 1, 0.96])
+    _tight_layout(fig, rect=[0, 0.05, 1, 0.96])
 
     if output_path:
         plt.savefig(output_path, dpi=dpi, bbox_inches='tight')
         plt.close(fig)
-        print(f"Thermal-zone floor plan saved to {output_path}")
+        log_step(f"Thermal-zone floor plan saved to {output_path}")
     else:
         plt.show()
     return fig
@@ -7488,7 +7625,7 @@ def plot_building_3d_geometry(gdf, building_reference, output_path=None, wd=None
 
     building_data = gdf[gdf['building_reference'] == building_reference]
     if building_data.empty:
-        print(f"No data found for building {building_reference}")
+        log_detail(f"No data found for building {building_reference}")
         return None
     row = building_data.iloc[0].copy()
 
@@ -7508,11 +7645,11 @@ def plot_building_3d_geometry(gdf, building_reference, output_path=None, wd=None
                 for col, val in fetched.items():
                     row[col] = val
             except Exception as _e:
-                print(f"Warning: could not fetch heavy columns: {_e}")
+                log_detail(f"Warning: could not fetch heavy columns: {_e}")
 
     wall_segments = row.get('br__wall_segments')
     if not isinstance(wall_segments, list) or not wall_segments:
-        print(f"No wall segment data available for building {building_reference}")
+        log_detail(f"No wall segment data available for building {building_reference}")
         return None
 
     # ---- Ground elevation (absolute metres) — offsets all building z-coords ---
@@ -7942,7 +8079,7 @@ def plot_building_3d_geometry(gdf, building_reference, output_path=None, wd=None
         os.makedirs(os.path.dirname(output_path) or '.', exist_ok=True)
         with open(output_path, 'w', encoding='utf-8') as fh:
             fh.write(page)
-        print(f"3-D geometry plot saved to {output_path}")
+        log_step(f"3-D geometry plot saved to {output_path}")
     view = _energy.IDFGeometryView(page, output_path or None)
     if show or not output_path:
         view.show()

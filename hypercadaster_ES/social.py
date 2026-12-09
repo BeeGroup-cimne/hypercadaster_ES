@@ -35,6 +35,8 @@ import warnings
 import numpy as np
 import pandas as pd
 
+from hypercadaster_ES import utils
+
 
 # --- Curated indicator maps: {source column in social_ES -> clean output name} ---
 
@@ -573,22 +575,22 @@ def join_social_ES(gdf, wd, n_years=5, datasets=None, use_CAT_files=False,
         run_simple = {d for d in datasets if d in ALL_DATASETS}
         include_ec = ESSENTIAL_CHARACTERISTICS in datasets
         if include_ec and not use_CAT_files:
-            sys.stderr.write(
+            utils.log_detail(
                 "social_ES: essential_characteristics requested but "
                 "use_CAT_files=False; skipping (it needs the CAT-based br__ "
-                "columns)\n")
+                "columns)")
             include_ec = False
 
     if "census_tract_code" not in gdf.columns:
-        sys.stderr.write("social_ES: no census_tract_code column; skipping social layer\n")
+        utils.log_detail("social_ES: no census_tract_code column; skipping social layer")
         return gdf
 
     try:
         from social_ES import INE
     except ImportError:
-        sys.stderr.write(
+        utils.log_detail(
             "social_ES: package not installed; skipping social layer "
-            "(`pip install social_ES`)\n")
+            "(`pip install social_ES`)")
         return gdf
 
     # Announce the join (always, regardless of verbose): the ordered set of
@@ -596,13 +598,13 @@ def join_social_ES(gdf, wd, n_years=5, datasets=None, use_CAT_files=False,
     ds_names = [d for d in ALL_DATASETS if d in run_simple]
     if include_ec:
         ds_names.append(ESSENTIAL_CHARACTERISTICS)
-    sys.stderr.write(
+    utils.log_step(
         f"Joining the socioeconomic and sociodemographic data of last "
-        f"{n_years} years (datasets: {', '.join(ds_names)})\n")
+        f"{n_years} years (datasets: {', '.join(ds_names)})")
 
     def log(msg):
         if verbose:
-            sys.stderr.write(f"social_ES: {msg}\n")
+            utils.log_detail(f"social_ES: {msg}")
 
     gdf = gdf.copy()
     # Normalised join keys (scalars, even after address compaction), stripped so
@@ -670,21 +672,23 @@ def join_social_ES(gdf, wd, n_years=5, datasets=None, use_CAT_files=False,
     if "atlas" in run_simple:
         try:
             log("HouseholdIncomeDistributionAtlas ...")
-            source = INE.HouseholdIncomeDistributionAtlas(wd, municipality_code=muni_list)
+            with utils.log_capture():
+                source = INE.HouseholdIncomeDistributionAtlas(wd, municipality_code=muni_list)
             atlas = source["Census tracts"]
             atlas["_key"] = _census_tract_key(atlas)
             wide = _pivot_wide(atlas, "_key", ATLAS_INDICATORS, n_years)
             release(source, atlas)
             log(f"atlas: matched {_merge(wide, '_sec_key')} buildings")
         except Exception as e:  # noqa: BLE001
-            sys.stderr.write(f"social_ES: atlas failed ({e}); skipping\n")
+            utils.log_detail(f"social_ES: atlas failed ({e}); skipping")
 
     # --- Population census (census tract) ---
     ec_population = None
     if "population" in run_simple:
         try:
             log("PopulationCensus ...")
-            source = INE.PopulationCensus(wd, municipality_code=muni_list)
+            with utils.log_capture():
+                source = INE.PopulationCensus(wd, municipality_code=muni_list)
             pop = source["Census tracts"]
             if include_ec:
                 # Kept for the essential-characteristics downscaling, which would
@@ -697,14 +701,15 @@ def join_social_ES(gdf, wd, n_years=5, datasets=None, use_CAT_files=False,
             release(shares)
             log(f"population: matched {_merge(wide, '_sec_key')} buildings")
         except Exception as e:  # noqa: BLE001
-            sys.stderr.write(f"social_ES: population census failed ({e}); skipping\n")
+            utils.log_detail(f"social_ES: population census failed ({e}); skipping")
 
     # --- Education & employment census (census tract, relative %) ---
     if "education" in run_simple:
         try:
             log("EducationAndEmploymentCensus ...")
-            source = INE.EducationAndEmploymentCensus(
-                wd, municipality_code=muni_list, mode="relative")
+            with utils.log_capture():
+                source = INE.EducationAndEmploymentCensus(
+                    wd, municipality_code=muni_list, mode="relative")
             edu = source["Census tracts"]
             shares = _education_shares(edu)
             release(source, edu)
@@ -713,13 +718,14 @@ def join_social_ES(gdf, wd, n_years=5, datasets=None, use_CAT_files=False,
             release(shares)
             log(f"education: matched {_merge(wide, '_sec_key')} buildings")
         except Exception as e:  # noqa: BLE001
-            sys.stderr.write(f"social_ES: education census failed ({e}); skipping\n")
+            utils.log_detail(f"social_ES: education census failed ({e}); skipping")
 
     # --- Dwelling stock & tenure (census tract, 2021 census) ---
     if "dwellings" in run_simple:
         try:
             log("DwellingsAndPopulationCensus ...")
-            source = INE.DwellingsAndPopulationCensus(wd, municipality_code=muni_list)
+            with utils.log_capture():
+                source = INE.DwellingsAndPopulationCensus(wd, municipality_code=muni_list)
             dwe = source["Census tracts"]
             shares = _dwelling_shares(dwe)
             release(source, dwe)
@@ -728,7 +734,7 @@ def join_social_ES(gdf, wd, n_years=5, datasets=None, use_CAT_files=False,
             release(shares)
             log(f"dwellings: matched {_merge(wide, '_sec_key')} buildings")
         except Exception as e:  # noqa: BLE001
-            sys.stderr.write(f"social_ES: dwellings census failed ({e}); skipping\n")
+            utils.log_detail(f"social_ES: dwellings census failed ({e}); skipping")
 
     # --- Empty & secondary dwellings (municipality, censuses 2001/2011/2021) ---
     if "empty_dwellings" in run_simple:
@@ -737,9 +743,10 @@ def join_social_ES(gdf, wd, n_years=5, datasets=None, use_CAT_files=False,
             # The whole-Spain table is needed before filtering: social_ES fits the
             # models on every municipality that carries a split and calibrates them
             # against whole provinces, so municipality_code is applied afterwards.
-            source = INE.EmptyAndSecondaryDwellingsCensus(
-                wd, municipality_code=muni_list,
-                predict=EMPTY_DWELLINGS_PREDICT)
+            with utils.log_capture():
+                source = INE.EmptyAndSecondaryDwellingsCensus(
+                    wd, municipality_code=muni_list,
+                    predict=EMPTY_DWELLINGS_PREDICT)
             empty = source["Municipality"]
             if _require(empty, ["Municipality code"], "empty_dwellings"):
                 empty = empty.copy()
@@ -750,14 +757,14 @@ def join_social_ES(gdf, wd, n_years=5, datasets=None, use_CAT_files=False,
             else:
                 release(source)
         except Exception as e:  # noqa: BLE001
-            sys.stderr.write(
-                f"social_ES: empty & secondary dwellings failed ({e}); skipping\n")
+            utils.log_detail(f"social_ES: empty & secondary dwellings failed ({e}); skipping")
 
     # --- Household rental price index (district, municipality as fallback) ---
     if "rental" in run_simple:
         try:
             log("HouseholdsRentalPriceIndex ...")
-            rental = INE.HouseholdsRentalPriceIndex(wd, municipality_code=muni_list)
+            with utils.log_capture():
+                rental = INE.HouseholdsRentalPriceIndex(wd, municipality_code=muni_list)
             n_rental = 0
             districts = rental.get("Districts")
             if _require(districts, ["Municipality code", "District code"], "rental"):
@@ -778,13 +785,14 @@ def join_social_ES(gdf, wd, n_years=5, datasets=None, use_CAT_files=False,
             release(rental)
             log(f"rental: matched {n_rental} buildings")
         except Exception as e:  # noqa: BLE001
-            sys.stderr.write(f"social_ES: rental price index failed ({e}); skipping\n")
+            utils.log_detail(f"social_ES: rental price index failed ({e}); skipping")
 
     # --- Housing price index (province, quarterly -> annual mean) ---
     if "price" in run_simple:
         try:
             log("HouseholdsPriceIndex ...")
-            source = INE.HouseholdsPriceIndex(wd, municipality_code=muni_list)
+            with utils.log_capture():
+                source = INE.HouseholdsPriceIndex(wd, municipality_code=muni_list)
             price = source["Province"]
             if _require(price, ["Province code"], "price"):
                 price = price.dropna(subset=["Province code"]).copy()
@@ -795,13 +803,14 @@ def join_social_ES(gdf, wd, n_years=5, datasets=None, use_CAT_files=False,
             else:
                 release(source)
         except Exception as e:  # noqa: BLE001
-            sys.stderr.write(f"social_ES: housing price index failed ({e}); skipping\n")
+            utils.log_detail(f"social_ES: housing price index failed ({e}); skipping")
 
     # --- Aggregated electricity consumption (district) ---
     if "electricity" in run_simple:
         try:
             log("AggregatedElectricityConsumption ...")
-            source = INE.AggregatedElectricityConsumption(wd, municipality_code=muni_list)
+            with utils.log_capture():
+                source = INE.AggregatedElectricityConsumption(wd, municipality_code=muni_list)
             elec = source["Districts"]
             if _require(elec, ["Municipality code", "District code"], "electricity"):
                 elec["_key"] = (_code(elec["Municipality code"], 5)
@@ -812,7 +821,7 @@ def join_social_ES(gdf, wd, n_years=5, datasets=None, use_CAT_files=False,
             else:
                 release(source)
         except Exception as e:  # noqa: BLE001
-            sys.stderr.write(f"social_ES: electricity consumption failed ({e}); skipping\n")
+            utils.log_detail(f"social_ES: electricity consumption failed ({e}); skipping")
 
     gdf = gdf.drop(columns=["_sec_key", "_dist_key", "_muni_key", "_prov_key"],
                    errors="ignore")
@@ -929,20 +938,19 @@ def join_essential_characteristics(gdf, wd, prefix=EC_PREFIX,
     """
     def log(msg):
         if verbose:
-            sys.stderr.write(f"social_ES: {msg}\n")
+            utils.log_detail(f"social_ES: {msg}")
 
     missing = [c for c in _EC_REQUIRED_COLS if c not in gdf.columns]
     if missing:
-        sys.stderr.write(
+        utils.log_detail(
             "social_ES: essential characteristics needs CAT-based columns "
-            f"{missing}; skipping (run with use_CAT_files=True)\n")
+            f"{missing}; skipping (run with use_CAT_files=True)")
         return gdf
 
     try:
         from social_ES import INE
     except ImportError:
-        sys.stderr.write(
-            "social_ES: package not installed; skipping essential characteristics\n")
+        utils.log_detail("social_ES: package not installed; skipping essential characteristics")
         return gdf
 
     # The social_ES downscaling merges on a *scalar* census_tract_code; after address
@@ -965,15 +973,15 @@ def join_essential_characteristics(gdf, wd, prefix=EC_PREFIX,
                            .str.strip().str[:5].unique() if m)
         with np.errstate(divide="ignore", invalid="ignore"), \
                 warnings.catch_warnings(), \
-                _scoped_ec_sources(INE, muni_list, population):
+                _scoped_ec_sources(INE, muni_list, population), \
+                utils.log_capture():
             warnings.filterwarnings(
                 "ignore", category=RuntimeWarning,
                 message="invalid value encountered in divide")
             proportions = INE.EssentialCharacteristicsOfPopulationAndHouseholds(
                 wd, hypercadaster_ES_input_gdf=work)
     except Exception as e:  # noqa: BLE001
-        sys.stderr.write(
-            f"social_ES: essential characteristics failed ({e}); skipping\n")
+        utils.log_detail(f"social_ES: essential characteristics failed ({e}); skipping")
         return gdf
 
     # Returns a dict {variable -> DataFrame indexed by building_reference}, keyed
@@ -1112,7 +1120,8 @@ def _time_use_tables(wd, municipality_code):
     try:
         from social_ES import INE
         with _social_es_numeric_round():
-            tus = INE.TimeUseSurvey(wd, municipality_code=[str(municipality_code)])
+            with utils.log_capture():
+                tus = INE.TimeUseSurvey(wd, municipality_code=[str(municipality_code)])
         tracts = tus["Census tracts"]
         occupancy = tus["WeeklyScheduleHouseholdOccupancy"]
         shares = tus.get("WeeklyScheduleHouseholdOccupancyValue") or {}
@@ -1121,10 +1130,11 @@ def _time_use_tables(wd, municipality_code):
         # The weekly/holiday schedules are not used here and are the bulk of it.
         release(tus.get("WeeklySchedule"), tus.get("HolidaySchedule"))
     except ImportError:
-        sys.stderr.write("social_ES: package not installed; no time-use occupancy\n")
+        utils.log_detail("social_ES: package not installed; no time-use occupancy")
     except Exception as e:  # noqa: BLE001
-        sys.stderr.write(f"social_ES: time use survey failed ({e}); "
-                         "no time-use occupancy\n")
+        utils.log_detail(
+            f"social_ES: time use survey failed ({e}); "
+            "no time-use occupancy")
 
     _TIME_USE_CACHE[key] = result
     return result

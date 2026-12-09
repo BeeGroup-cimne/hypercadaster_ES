@@ -4,6 +4,44 @@ All notable changes to hypercadaster_ES will be documented in this file. The for
 
 ## [Unreleased]
 
+## [1.4.12] - 2026-12-09
+
+### 🧾 Console output reads as one indented tree
+
+`download()`, `merge()`, the energy model and the scenario runs no longer mix bare
+`print`s and `sys.stderr` writes. Everything goes through new `hc.utils` log helpers
+(`log_header`, `log_step`, `log_detail`, `log_section`, `log_capture`, `log_desc`),
+so a run reads as one indented tree:
+
+```
+━━ Merging municipality 25095 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  • Reading the CartoCiudad addresses (1 municipality)
+  • Joining the buildings description (1 municipality)
+    • Inferring building KPIs
+        Inferring building KPIs: 100%|██████████| 91/91 [00:42<00:00]
+  • Joining the census tracts
+```
+
+Progress bars and third-party output (social_ES messages and bars) are indented
+under the step they belong to. EnergyPlus's own console chatter is silenced: each run
+logs its duration instead, and a failure still raises with the `eplusout.err`
+contents. matplotlib's "not compatible with tight_layout" warning is silenced on
+the shadow plots. The example script logs the same way and prints only the
+headline KPIs (the full table stays in the CSV).
+
+### 🐛 Reloaded models keep shading controls over more than 10 windows
+
+Energy+.idd declares ten window fields on a `WindowShadingControl`. eppy widens
+the IDD when a longer object is built, but not when it is read from a file, so a
+model loaded with `load_energy_model` lost the 11th window and its closing `;` as
+soon as it was copied for a scenario, and EnergyPlus rejected the input.
+`load_energy_model` now widens the IDD to fit the objects it reads.
+
+### 🐛 Missing CDS credentials raise a readable error
+
+`download_ERA5Land` raised the return value of `sys.stderr.write` when
+`~/.cdsapirc` was missing. It now raises a `RuntimeError` with the instructions.
+
 ## [1.4.11] - 2026-12-09
 
 ### 🏗️ Envelope archetypes follow the effective year

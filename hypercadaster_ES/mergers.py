@@ -375,10 +375,10 @@ def get_cadaster_address(cadaster_dir, cadaster_codes, building_references=None)
         addr["cadaster_code"] = code
         frames.append(addr)
     if missing:
-        sys.stderr.write(
+        utils.log_detail(
             f"Warning: cadastral Address GML missing for {len(missing)} municipalities "
             f"(re-run download() to fetch them); buildings without a CartoCiudad "
-            f"address there stay address-less: {missing}\n")
+            f"address there stay address-less: {missing}")
     if not frames:
         return gpd.GeoDataFrame()
 
@@ -640,7 +640,8 @@ def get_cartociudad_address(cartociudad_dir, cadaster_dir, cadaster_codes):
     geopandas.GeoDataFrame
         One row per address with geometry ``location``.
     """
-    sys.stderr.write(f"\nReading the CartoCiudad addresses for {len(cadaster_codes)} municipalities\n")
+    utils.log_step(f"Reading the CartoCiudad addresses "
+                   f"({utils.plural(len(cadaster_codes), 'municipality', 'municipalities')})")
 
     # The gpkg is keyed by INE municipality code; map both ways.
     ine_codes = utils.cadaster_to_ine_codes(cadaster_codes)
@@ -656,9 +657,9 @@ def get_cartociudad_address(cartociudad_dir, cadaster_dir, cadaster_codes):
     for province_code in province_codes:
         gpkg_path = f"{cartociudad_dir}/{province_code}.gpkg"
         if not os.path.exists(gpkg_path):
-            sys.stderr.write(
+            utils.log_detail(
                 f"Warning: CartoCiudad file missing for province {province_code} "
-                f"({gpkg_path}); its addresses will be unavailable\n")
+                f"({gpkg_path}); its addresses will be unavailable")
             continue
         prov_ine = [c for c in ine_codes if c[:2] == province_code]
         where = "ine_mun IN (" + ",".join("'%s'" % c for c in prov_ine) + ")"
@@ -749,7 +750,7 @@ def assign_building_zones(gdf, cadaster_dir, cadaster_codes):
 
     processed_buildings = 0
 
-    codes = tqdm(cadaster_codes, desc="Processing zones by municipality") \
+    codes = tqdm(cadaster_codes, desc=utils.log_desc("Processing zones by municipality")) \
         if isinstance(cadaster_codes, list) else [cadaster_codes]
 
     # Tag every row with the current municipality code. The first 5 chars of a
@@ -842,7 +843,7 @@ def assign_building_zones(gdf, cadaster_dir, cadaster_codes):
             )
 
         except Exception as e:
-            sys.stderr.write(f"Error processing zones for {code}: {e}\n")
+            utils.log_detail(f"Error processing zones for {code}: {e}")
             continue
 
     # Remove temporary columns (only if we added it)
@@ -899,14 +900,14 @@ def join_other_constructions(building_gdf_, cadaster_dir, code):
     try:
         layers = set(gpd.list_layers(path)["name"])
     except Exception as _e:  # noqa: BLE001 - unreadable file: warn below, once
-        sys.stderr.write(f"Could not read OtherConstruction for {code}: {_e}\n")
+        utils.log_detail(f"Could not read OtherConstruction for {code}: {_e}")
         return building_gdf_
     if "OtherConstruction" not in layers:
         return building_gdf_
     try:
         oc = gpd.read_file(path, layer="OtherConstruction")
     except Exception as _e:  # noqa: BLE001 - the layer is there but unreadable
-        sys.stderr.write(f"Could not read OtherConstruction for {code}: {_e}\n")
+        utils.log_detail(f"Could not read OtherConstruction for {code}: {_e}")
         return building_gdf_
     if oc.empty or "localId" not in oc.columns:
         return building_gdf_
@@ -949,12 +950,11 @@ def join_other_constructions(building_gdf_, cadaster_dir, code):
         f"natures={dict(nat_counts)}; mapped={mapped}\n"
     )
     if unmapped:
-        sys.stderr.write(
+        utils.log_detail(
             f"join_other_constructions[{code}]: WARNING unmapped "
             f"constructionNature {unmapped} kept in br__other_constructions but "
             f"NOT routed to a thermal zone — add to "
-            f"mergers._CONSTRUCTION_NATURE_USE_TYPE to map.\n"
-        )
+            f"mergers._CONSTRUCTION_NATURE_USE_TYPE to map.")
 
     if "br__thermal_zones" in building_gdf_.columns:
         from shapely.ops import unary_union as _uu
@@ -1138,7 +1138,6 @@ def join_cadaster_building(gdf, cadaster_dir, census_tracts_dir, DEM_raster_dir,
         Address×building frame with building attributes (and ``br__*`` inference
         columns when enabled).
     """
-    sys.stderr.write(f"\nJoining the buildings description for {len(cadaster_codes)} municipalities\n")
 
     # Drop stale buildings table when force_update is requested so the first
     # write below uses 'replace' and the schema matches the current run.
@@ -1151,7 +1150,7 @@ def join_cadaster_building(gdf, cadaster_dir, census_tracts_dir, DEM_raster_dir,
         except Exception:
             pass
 
-    for code in tqdm(cadaster_codes, desc="Iterating by cadaster codes...") if len(cadaster_codes)>1 else cadaster_codes:
+    for code in tqdm(cadaster_codes, desc=utils.log_desc("Iterating by cadaster codes...")) if len(cadaster_codes)>1 else cadaster_codes:
         # sys.stderr.write("\r" + " " * 60)
         # sys.stderr.flush()
         # sys.stderr.write(f"\r\tCadaster code: {code}")
@@ -1295,7 +1294,6 @@ def join_cadaster_building(gdf, cadaster_dir, census_tracts_dir, DEM_raster_dir,
             # ------------------------------------------------------------
             # 5️⃣ Continue original pipeline
             # ------------------------------------------------------------
-            sys.stderr.write("\r" + " " * 60)
 
             building_part_gdf_.rename(columns={
                 'geometry': 'building_part_geometry',
@@ -1390,6 +1388,7 @@ def join_cadaster_building(gdf, cadaster_dir, census_tracts_dir, DEM_raster_dir,
                 building_part_gdf_['elevation'] = 0.0
 
             # Process the building parts
+            utils.log_step(f"Inferring building parts and KPIs ({code})")
             building_part_gdf_ = building_inference.process_building_parts(
                 code=code, building_part_gdf_=building_part_gdf_, buildings_CAT=buildings_CAT,
                 parcels_gdf=parcels_gdf, results_dir=results_dir, cadaster_dir=cadaster_dir,
@@ -1596,7 +1595,7 @@ def join_cadaster_building(gdf, cadaster_dir, census_tracts_dir, DEM_raster_dir,
                 if central_con is not None:
                     central_con.close()
             else:
-                sys.stderr.write("Warning: Building parts inference returned no results\n")
+                utils.log_detail("Warning: Building parts inference returned no results")
                 building_gdf_ = building_gdf_[['gml_id', 'building_status', 'building_reference', 'building_use',
                                               'building_geometry', 'year_of_construction', 'year_of_effective_construction',
                                               'zone_reference', 'zone_type']]
@@ -1876,7 +1875,7 @@ def join_cadaster_parcel(gdf, cadaster_dir, cadaster_codes, how="left"):
         ``(gdf_joined, parcel_gdf)`` where ``parcel_gdf`` also carries
         ``parcel_centroid``); otherwise just the parcel frame.
     """
-    for code in tqdm(cadaster_codes, desc="Iterating by cadaster codes...") if len(cadaster_codes)>1 else cadaster_codes:
+    for code in tqdm(cadaster_codes, desc=utils.log_desc("Iterating by cadaster codes...")) if len(cadaster_codes)>1 else cadaster_codes:
         # sys.stderr.write("\r" + " " * 60)
         # sys.stderr.flush()
         # sys.stderr.write(f"\r\tJoining cadastral parcels for buildings in cadaster code: {code}")
@@ -1970,10 +1969,9 @@ def join_cadaster_data(cadaster_dir, census_tracts_dir, DEM_raster_dir, cadaster
     present = [c for c in cadaster_codes if _has_cadaster_files(c)]
     missing = [c for c in cadaster_codes if c not in present]
     if missing:
-        sys.stderr.write(
-            f"\nWarning: skipping {len(missing)} of {len(cadaster_codes)} municipalities "
-            f"with missing cadastral GML files (re-run download() to fetch them): {missing}\n"
-        )
+        utils.log_detail(
+            f"Warning: skipping {len(missing)} of {len(cadaster_codes)} municipalities "
+            f"with missing cadastral GML files (re-run download() to fetch them): {missing}")
     if not present:
         raise FileNotFoundError(
             f"None of the {len(cadaster_codes)} requested municipalities have their "
@@ -1989,23 +1987,25 @@ def join_cadaster_data(cadaster_dir, census_tracts_dir, DEM_raster_dir, cadaster
         cadaster_codes=cadaster_codes,
     )
 
-    # Buildings
+    # Buildings (the DEM join and the building inference log nested under this step)
     # building_parts_inference_using_CAT_files = use_CAT_files
     # code = "08900"
-    gdf = join_cadaster_building(gdf=gdf, cadaster_dir=cadaster_dir,
-                                 census_tracts_dir=census_tracts_dir,
-                                 DEM_raster_dir=DEM_raster_dir,
-                                 cadaster_codes=cadaster_codes,
-                                 results_dir=results_dir, open_street_dir=open_street_dir,
-                                 building_parts_plots=building_parts_plots,
-                                 plot_zones_ratio=plot_zones_ratio,
-                                 building_parts_inference=building_parts_inference,
-                                 building_parts_inference_using_CAT_files=use_CAT_files,
-                                 open_data_layers=open_data_layers, open_data_layers_dir=open_data_layers_dir,
-                                 CAT_files_dir = CAT_files_dir,
-                                 floor_height=floor_height, ground_floor_height=ground_floor_height,
-                                 num_workers=num_workers,
-                                 force_update=force_update, cleanup_shards=cleanup_shards)
+    with utils.log_section(f"Joining the buildings description "
+                           f"({utils.plural(len(cadaster_codes), 'municipality', 'municipalities')})"):
+        gdf = join_cadaster_building(gdf=gdf, cadaster_dir=cadaster_dir,
+                                     census_tracts_dir=census_tracts_dir,
+                                     DEM_raster_dir=DEM_raster_dir,
+                                     cadaster_codes=cadaster_codes,
+                                     results_dir=results_dir, open_street_dir=open_street_dir,
+                                     building_parts_plots=building_parts_plots,
+                                     plot_zones_ratio=plot_zones_ratio,
+                                     building_parts_inference=building_parts_inference,
+                                     building_parts_inference_using_CAT_files=use_CAT_files,
+                                     open_data_layers=open_data_layers, open_data_layers_dir=open_data_layers_dir,
+                                     CAT_files_dir = CAT_files_dir,
+                                     floor_height=floor_height, ground_floor_height=ground_floor_height,
+                                     num_workers=num_workers,
+                                     force_update=force_update, cleanup_shards=cleanup_shards)
     # Administrative layers naming
     gdf = join_adm_div_naming(gdf=gdf, cadaster_dir=cadaster_dir, cadaster_codes=cadaster_codes)
 
@@ -2041,7 +2041,7 @@ def join_DEM_raster(gdf, raster_dir, geometry_column=None, chunk_size=100_000):
     import numpy as np
     import pyproj
 
-    sys.stderr.write("\nJoining the Digital Elevation Model information\n")
+    utils.log_step("Joining the Digital Elevation Model information")
 
     geom = gdf[geometry_column] if geometry_column is not None else gdf.geometry
     # GeoSeries set on a non-active column inherits the gdf's CRS.
@@ -2109,7 +2109,7 @@ def join_by_census_tracts(gdf, census_tract_dir, columns=None, geometry_column =
             "CUDIS": "district_code",
             "geometry": "census_geometry"
         }
-    sys.stderr.write(f"\nJoining the census tracts\n")
+    utils.log_step("Joining the census tracts")
 
     census_gdf = gpd.read_file(f"{census_tract_dir}/validated_census_{year}.gpkg")
     census_gdf.rename(columns = columns, inplace = True)
@@ -2181,12 +2181,12 @@ def join_sociodemographics(gdf, wd, year=None):
     the frame is returned unchanged (behaviour then falls back to per-dwelling
     area estimates + default demographic buckets)."""
     if "census_tract_code" not in gdf.columns:
-        sys.stderr.write("sociodemographics: no census_tract_code column; skipping\n")
+        utils.log_detail("sociodemographics: no census_tract_code column; skipping")
         return gdf
     try:
         census = _ine_census2021_census_tracts(wd)
     except Exception as e:
-        sys.stderr.write(f"sociodemographics: INE Census 2021 fetch failed ({e}); skipping\n")
+        utils.log_detail(f"sociodemographics: INE Census 2021 fetch failed ({e}); skipping")
         return gdf
 
     def _num(col):
@@ -2222,7 +2222,7 @@ def join_sociodemographics(gdf, wd, year=None):
     gdf["_sd_key"] = gdf["census_tract_code"].map(_scalar)
     n_match = gdf["_sd_key"].isin(socio["_sd_key"]).sum()
     gdf = gdf.merge(socio, on="_sd_key", how="left").drop(columns="_sd_key")
-    sys.stderr.write(f"sociodemographics: matched {n_match}/{len(gdf)} buildings to census-tract demographics\n")
+    utils.log_detail(f"sociodemographics: matched {n_match}/{len(gdf)} buildings to census-tract demographics")
     return gdf
 
 
@@ -2258,7 +2258,7 @@ def get_census_gdf(census_tract_dir, columns=None, geometry_column="geometry", y
             "CUDIS": "district_code",
             "geometry": "geometry"
         }
-    sys.stderr.write(f"\nReading census administrative divisions\n")
+    utils.log_step("Reading census administrative divisions")
 
     census_gdf = gpd.read_file(f"{census_tract_dir}/validated_census_{year}.gpkg")
     census_gdf.rename(columns = columns, inplace = True)
@@ -2298,7 +2298,7 @@ def join_by_neighbourhoods(gdf, neighbourhoods_dir, columns=None, geometry_colum
             "nom_districte": "district_name",
             "geometria_etrs89": "neighborhood_geometry"
         }
-    sys.stderr.write(f"\nJoining the neighborhoods description\n")
+    utils.log_step("Joining the neighborhoods description")
 
     neighbourhoods_gdf = gpd.read_file(f"{neighbourhoods_dir}/neighbourhoods.csv")
     neighbourhoods_gdf.rename(columns = columns, inplace = True)
@@ -2341,7 +2341,7 @@ def join_by_postal_codes(gdf, postal_codes_dir, columns=None, geometry_column="p
             "CODPOS": "postal_code",
             "geometry": "postal_code_geometry"
         }
-    sys.stderr.write(f"\nJoining the postal codes\n")
+    utils.log_step("Joining the postal codes")
 
     pc_col = columns.get("CODPOS", "postal_code")
 
@@ -2388,12 +2388,13 @@ def join_pois(gdf, open_street_dir, cadaster_dir, cadaster_codes):
     DISTANCES = [100, 250, 500, 1000, 1500]
     METRIC_CRS = "EPSG:25831"
 
-    sys.stderr.write(f"\nJoining POI indicators for {len(cadaster_codes)} municipalities\n")
+    utils.log_step(f"Joining POI indicators "
+                   f"({utils.plural(len(cadaster_codes), 'municipality', 'municipalities')})")
 
     # Collect POIs across all cadaster codes, keyed by (group, subgroup)
     poi_collections = defaultdict(list)
 
-    codes_iter = tqdm(cadaster_codes, desc="Fetching POIs by cadaster code") if len(cadaster_codes) > 1 else cadaster_codes
+    codes_iter = tqdm(cadaster_codes, desc=utils.log_desc("Fetching POIs by cadaster code")) if len(cadaster_codes) > 1 else cadaster_codes
     for code in codes_iter:
         try:
             pois = utils.get_pois_open_street_maps(
@@ -2405,7 +2406,7 @@ def join_pois(gdf, open_street_dir, cadaster_dir, cadaster_codes):
                 buffer_m=max(DISTANCES),
             )
         except Exception as e:
-            sys.stderr.write(f"Warning: Could not get POIs for {code}: {e}\n")
+            utils.log_detail(f"Warning: Could not get POIs for {code}: {e}")
             continue
 
         for group, value in pois.items():
@@ -2490,7 +2491,7 @@ def join_pois(gdf, open_street_dir, cadaster_dir, cadaster_codes):
         buildings_pts["building_centroid"] = buildings_pts.geometry.centroid
         buildings_pts = buildings_pts.set_geometry("building_centroid").drop(columns=["building_geometry"])
     else:
-        sys.stderr.write("Warning: No building geometry found for POI distance calculation\n")
+        utils.log_detail("Warning: No building geometry found for POI distance calculation")
         return gdf
 
     buildings_pts = buildings_pts[buildings_pts.geometry.notna()].to_crs(METRIC_CRS)
@@ -2662,9 +2663,7 @@ def aggregate_to_grid(gdf, cell_size_m=100, aggregations=None,
                                    "postal_addresses_location", "building_centroid")]
     agg_map, dropped, missing = _resolve_aggregations(candidate_cols, aggregations)
     if missing:
-        sys.stderr.write(
-            f"aggregate_to_grid: ignoring {len(missing)} aggregations for columns not in gdf: {missing}\n"
-        )
+        utils.log_detail(f"aggregate_to_grid: ignoring {len(missing)} aggregations for columns not in gdf: {missing}")
 
     pts_subset = pts[["__ix", "__iy"] + list(agg_map.keys())]
     grouped = pts_subset.groupby(["__ix", "__iy"], as_index=False)
@@ -2720,9 +2719,7 @@ def aggregate_to_h3(gdf, resolution=10, aggregations=None,
                                    "postal_addresses_location", "building_centroid")]
     agg_map, dropped, missing = _resolve_aggregations(candidate_cols, aggregations)
     if missing:
-        sys.stderr.write(
-            f"aggregate_to_h3: ignoring {len(missing)} aggregations for columns not in gdf: {missing}\n"
-        )
+        utils.log_detail(f"aggregate_to_h3: ignoring {len(missing)} aggregations for columns not in gdf: {missing}")
 
     pts_subset = pts[["__h3"] + list(agg_map.keys())]
     grouped = pts_subset.groupby("__h3", as_index=False)
@@ -2852,7 +2849,7 @@ def join_census_tract_aggregations(gdf, prefix=CTAGG_PREFIX, verbose=True):
     """
     def log(msg):
         if verbose:
-            sys.stderr.write(f"census-tract aggregations: {msg}\n")
+            utils.log_detail(f"census-tract aggregations: {msg}")
 
     cols = list(getattr(gdf, "columns", []))
     if "census_tract_code" not in cols:
