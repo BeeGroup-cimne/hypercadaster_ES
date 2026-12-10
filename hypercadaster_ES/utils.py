@@ -471,6 +471,10 @@ def weather_era5_dir_(wd):
     """Path to the ERA5-Land raw/parquet weather cache subdirectory of ``wd``."""
     return f"{wd}/weather/era5land"
 
+def remote_sensing_dir_(wd):
+    """Path to the satellite NDVI/LST raster cache subdirectory of ``wd``."""
+    return f"{wd}/remote_sensing"
+
 def create_dirs(data_dir):
     """Create the full working-directory tree used by :func:`hypercadaster_ES.download`.
 
@@ -619,6 +623,19 @@ def cadaster_to_ine_codes(cadaster_codes):
         ine_codes = None
     return ine_codes
 
+def municipality_area(cadaster_dir, code, crs, closing_m=25.0):
+    """The municipality's polygon in ``crs``: the union of its cadastral zoning
+    (urban blocks and rural polygons), closed by ``closing_m`` to take in the
+    streets between the blocks. ``None`` when the zoning file is missing."""
+    path = f"{cadaster_dir}/parcels/unzip/A.ES.SDGC.CP.{code}.cadastralzoning.gml"
+    if not os.path.exists(path):
+        return None
+    z = gpd.read_file(path, layer="CadastralZoning").to_crs(crs)
+    if z.empty:
+        return None
+    return z.geometry.union_all().buffer(closing_m).buffer(-closing_m)
+
+
 def municipality_name(ine_codes):
     """Return the official municipality name(s) for the given INE code(s).
 
@@ -697,6 +714,28 @@ def get_ine_codes_from_bounding_box(wd, bbox, year=2022):
     
     # Return list of INE codes
     return intersecting_municipalities['ine_municipality_code'].tolist()
+
+def municipalities_bbox(wd, ine_codes, year=2022, margin_deg=0.005):
+    """WGS84 bounding box ``[min_lon, min_lat, max_lon, max_lat]`` of the whole
+    outline of the municipalities ``ine_codes`` (their census tracts), widened
+    by ``margin_deg``.
+
+    :func:`get_ine_codes_from_bounding_box` returns every municipality that
+    *touches* a box, so parts of them usually lie outside it; this is the box
+    that holds them completely, for the weather grid (``weather_bbox``) and the
+    satellite layer (``remote_sensing_bbox`` / ``join_remote_sensing(bbox=)``).
+    Available before any cadastre download.
+    """
+    from hypercadaster_ES.mergers import get_census_gdf
+    census_gdf = get_census_gdf(census_tracts_dir_(wd), year=year, crs="EPSG:4326")
+    wanted = {str(c) for c in ine_codes}
+    sel = census_gdf[census_gdf["ine_municipality_code"].astype(str).isin(wanted)]
+    if sel.empty:
+        raise ValueError(f"No census tract for the municipalities {sorted(wanted)[:5]}...")
+    x0, y0, x1, y1 = sel.total_bounds
+    return [round(float(x0) - margin_deg, 4), round(float(y0) - margin_deg, 4),
+            round(float(x1) + margin_deg, 4), round(float(y1) + margin_deg, 4)]
+
 
 def get_administrative_divisions_naming(cadaster_codes):
     """Return municipality/province/autonomous-community naming for the codes.

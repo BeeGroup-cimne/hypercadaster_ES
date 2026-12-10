@@ -17,6 +17,7 @@ from hypercadaster_ES import mergers
 from hypercadaster_ES import utils
 from hypercadaster_ES import downloaders
 from hypercadaster_ES import social
+from hypercadaster_ES import remote_sensing
 
 
 def _as_code_list(value, width):
@@ -230,6 +231,11 @@ def merge(wd, province_codes=None, ine_codes=None, cadaster_codes=None,
           census_tract_aggregations=True,
           weather_layer=False, weather_years=5, weather_indicators=None,
           weather_hdd_base=18.0, weather_cdd_base=21.0, weather_bbox=None,
+          weather_elevation_correction=True,
+          remote_sensing_layer=False, remote_sensing_year=None,
+          remote_sensing_months=(6, 8), remote_sensing_buffers=(100,),
+          remote_sensing_lst_model=False, remote_sensing_lst_model_years=5,
+          remote_sensing_lst_fusion=False, remote_sensing_bbox=None,
           floor_height=3.0, ground_floor_height=5.0, num_workers=-1,
           force_update=False, cleanup_shards=True, verbose="simple"):
     """Merge the downloaded cadastral and contextual layers into one GeoDataFrame.
@@ -394,6 +400,56 @@ def merge(wd, province_codes=None, ine_codes=None, cadaster_codes=None,
         over which to download the ERA5-Land weather grid, instead of deriving
         the extent from the buildings. When given, the weather layer always uses
         the grid (the single-municipality point download is skipped).
+    weather_elevation_correction : bool, default True
+        Bring each ERA5-Land grid point to the building's ground elevation
+        before the bilinear interpolation (temperature -6.5 K/km, dew point
+        -2 K/km, indicators recomputed; ``weather.join_weather``). Needs the
+        buildings' ``elevation`` (``elevations_layer=True``) and the DEM tiles.
+    remote_sensing_layer : bool, default False
+        Join satellite surface indicators onto every building: the season's
+        median NDVI (Sentinel-2 L2A, 10 m) and land surface temperature (Landsat
+        8/9 Collection 2 Level-2, °C), fetched through ``greenshadow`` (optional
+        dependency: ``pip install 'hypercadaster_ES[remote_sensing]'``) onto
+        one co-registered 10 m raster per municipality, cached under
+        ``{wd}/remote_sensing``. Adds ``rs__ndvi_{year}`` / ``rs__lst_{year}``
+        (footprint mean) and, per buffer ``b``, ``rs__ndvi_{b}m_{year}``,
+        ``rs__lst_{b}m_{year}`` and ``rs__green_share_{b}m_{year}`` (share of
+        pixels with NDVI >= 0.3 within ``b`` m). The same raster aggregates to a
+        grid, H3 or a street network with
+        :mod:`hypercadaster_ES.remote_sensing`. Runs **before** the POI join;
+        skipped with a warning when greenshadow is missing.
+    remote_sensing_year : int, optional
+        Season year; default the latest season whose scenes are all published.
+    remote_sensing_months : (int, int), default (6, 8)
+        First and last month of the season (June-August).
+    remote_sensing_buffers : sequence[float], default (100,)
+        Radii (m) around each building for the neighbourhood indicators.
+    remote_sensing_lst_model : bool, default False
+        Also fit the per-pixel land-surface-temperature model at the Landsat
+        overpass (:mod:`hypercadaster_ES.lst_model`: every clear Landsat date of
+        the training years against the ERA5-Land weather at its acquisition
+        minute) and add ``rs__lst_model_{season,heatwave,hottest}_{year}``: the
+        predicted ~12:40 (local summer time) LST averaged over the season, over
+        its heatwave days and on its hottest day. Needs greenshadow >= 1.3.0 and
+        CDS credentials; cached under ``{wd}/remote_sensing``.
+    remote_sensing_lst_model_years : int | sequence[int], default 5
+        Training years of the LST model (and of the MODIS fusion).
+    remote_sensing_lst_fusion : bool, default False
+        Also predict the LST in the afternoon (~15:45), the evening (~23:15) and
+        the night (~04:50, local summer time) from MODIS day/night observations
+        (:mod:`hypercadaster_ES.lst_fusion`: a 1 km ERA5-Land-driven model per
+        pass, sharpened to 10 m with the overpass LST, NDVI and the cadastral
+        built fraction) and add
+        ``rs__lst_{afternoon,evening,night}_{season,heatwave,hottest}_{year}``.
+        Implies ``remote_sensing_lst_model``; masked to the municipality. Needs
+        greenshadow >= 1.4.0 (cached MODIS years).
+    remote_sensing_bbox : sequence[float], optional
+        WGS84 ``[min_lon, min_lat, max_lon, max_lat]``: one satellite raster (and
+        LST model / fusion) over this box for all the municipalities of the call,
+        instead of one per municipality. When a box is processed in several
+        ``merge`` calls (batches), leave the layer off in them and run
+        :func:`hypercadaster_ES.remote_sensing.join_remote_sensing` once on the
+        gathered frame with ``bbox=`` (see ``examples/buildings_batched_processing.py``).
     floor_height : float, default 3.0
         Assumed above-ground storey height (m) used by the inference geometry.
     ground_floor_height : float, default 5.0
@@ -625,6 +681,25 @@ def merge(wd, province_codes=None, ine_codes=None, cadaster_codes=None,
                 # (timeseries endpoint) instead of the whole province grid. Ignored
                 # when weather_bbox is set (a box always uses the grid).
                 use_point_location=(len(cadaster_codes) == 1),
+                dem_dir=(utils.DEM_raster_dir_(wd) if weather_elevation_correction else None),
+                verbose=(verbose == "full"),
+            )
+
+    if remote_sensing_layer:
+        with utils.stage_timer("merge(): join_remote_sensing"):
+            gdf = remote_sensing.join_remote_sensing(
+                gdf=gdf,
+                rs_dir=utils.remote_sensing_dir_(wd),
+                year=remote_sensing_year,
+                months=remote_sensing_months,
+                buffers=remote_sensing_buffers,
+                update=force_update,
+                lst_model=remote_sensing_lst_model,
+                lst_model_years=remote_sensing_lst_model_years,
+                lst_fusion=remote_sensing_lst_fusion,
+                cadaster_dir=utils.cadaster_dir_(wd),
+                bbox=remote_sensing_bbox,
+                era5_dir=utils.weather_era5_dir_(wd),
                 verbose=(verbose == "full"),
             )
 

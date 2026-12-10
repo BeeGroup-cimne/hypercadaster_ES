@@ -31,6 +31,11 @@ bbox = [1.9, 41.2, 2.6, 41.6]
 
 # Processing configuration
 BATCH_SIZE = 10  # Process 10 municipalities at a time
+# Satellite NDVI / LST: joined once on the gathered batches, over the whole box
+# (one raster, continuous across municipal borders), not inside each merge().
+REMOTE_SENSING = True        # needs: pip install 'hypercadaster_ES[remote_sensing]'
+LST_MODEL = False            # overpass LST model (ERA5-Land driven); memory grows with the box
+LST_FUSION = False           # afternoon / evening / night LST from MODIS (implies the model)
 MAX_TOTAL_TIME = 60 * 30  # Maximum 30 minutes total processing
 
 print("=== OPTIMIZED BATCHED BUILDING ANALYSIS ===")
@@ -52,6 +57,9 @@ try:
 
     # Convert INE codes to cadastral codes
     all_cadaster_codes = hc.utils.ine_to_cadaster_codes(ine_codes)
+    # The municipalities touching the box extend beyond it: the satellite layer
+    # covers their whole outline.
+    full_bbox = hc.utils.municipalities_bbox(wd, ine_codes)
     print(f"\nTotal cadastral codes to process: {len(all_cadaster_codes)}")
     
     # Process in batches
@@ -138,6 +146,13 @@ try:
         
         print(f"✓ Combined results in {combine_time:.1f}s")
         print(f"✓ Final dataset: {len(final_gdf):,} building records")
+
+        if REMOTE_SENSING:
+            print("Joining the satellite NDVI / LST over the whole bounding box...")
+            final_gdf = hc.remote_sensing.join_remote_sensing(
+                final_gdf, hc.utils.remote_sensing_dir_(wd), bbox=full_bbox,
+                lst_model=LST_MODEL, lst_fusion=LST_FUSION,
+                era5_dir=hc.utils.weather_era5_dir_(wd), cadaster_dir=hc.utils.cadaster_dir_(wd))
         
         # Save results
         output_filename = f"{wd}/optimized_barcelona_metro_{len(final_gdf)}_buildings.pkl" 

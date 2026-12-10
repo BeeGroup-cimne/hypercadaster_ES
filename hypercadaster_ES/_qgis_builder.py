@@ -1,0 +1,222 @@
+# -*- coding: utf-8 -*-
+"""Write a QGIS project from the manifest that
+:func:`hypercadaster_ES.aggregation.write_qgis_project` prepares.
+
+Runs under QGIS's own Python (PyQGIS), not hypercadaster's venv, and imports
+nothing from hypercadaster::
+
+    /usr/bin/python3 hypercadaster_ES/_qgis_builder.py manifest.json
+
+Manifest (JSON)::
+
+    {"project": "/out/name.qgz", "crs": "EPSG:25831", "title": "...",
+     "extent": [xmin, ymin, xmax, ymax],
+     "groups": [{"name": "grid_100m", "expanded": true, "visible": true,
+                 "layers": [{"name": "LST", "type": "vector", "source": "/out/name.gpkg",
+                             "layer": "grid_100m", "style": "graduated",
+                             "params": {...}, "visible": true}, ...]}]}
+
+Paths are stored relative to the project, so the output folder can be moved.
+"""
+
+import json
+import os
+import sys
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from qgis.core import (  # noqa: E402
+    QgsApplication, QgsClassificationEqualInterval, QgsClassificationJenks,
+    QgsClassificationPrettyBreaks, QgsClassificationQuantile, QgsColorRampShader,
+    QgsCoordinateReferenceSystem, QgsFillSymbol, QgsGradientColorRamp, QgsGradientStop,
+    QgsGraduatedSymbolRenderer, QgsProject, QgsRasterLayer, QgsRasterShader,
+    QgsRectangle, QgsReferencedRectangle, QgsRendererRange, QgsSingleBandPseudoColorRenderer,
+    QgsVectorLayer,
+)
+from qgis.PyQt.QtGui import QColor  # noqa: E402
+
+RAMPS = {
+    "inferno": ["#000004", "#420a68", "#932667", "#dd513a", "#fca50a", "#fcffa4"],
+    "magma": ["#000004", "#3b0f70", "#8c2981", "#de4968", "#fe9f6d", "#fcfdbf"],
+    "viridis": ["#440154", "#3b528b", "#21918c", "#5ec962", "#fde725"],
+    "rdylgn": ["#a50026", "#f46d43", "#fee08b", "#d9ef8b", "#66bd63", "#006837"],
+    "greens": ["#f7fcf5", "#c7e9c0", "#74c476", "#238b45", "#00441b"],
+    "blues": ["#f7fbff", "#c6dbef", "#6baed6", "#2171b5", "#08306b"],
+    "reds": ["#fff5f0", "#fcbba1", "#fb6a4a", "#cb181d", "#67000d"],
+    "ylorrd": ["#ffffcc", "#fed976", "#fd8d3c", "#e31a1c", "#800026"],
+    "spectral": ["#9e0142", "#f46d43", "#fee08b", "#e6f598", "#66c2a5", "#5e4fa2"],
+}
+METHODS = {
+    "quantile": QgsClassificationQuantile, "equal": QgsClassificationEqualInterval,
+    "jenks": QgsClassificationJenks, "pretty": QgsClassificationPrettyBreaks,
+}
+
+
+def _colours(name):
+    return RAMPS.get(name, RAMPS["viridis"])
+
+
+def _ramp(name):
+    colours = _colours(name)
+    stops = [QgsGradientStop(i / (len(colours) - 1), QColor(c))
+             for i, c in enumerate(colours)][1:-1]
+    return QgsGradientColorRamp(QColor(colours[0]), QColor(colours[-1]), False, stops)
+
+
+def _label(lo, hi, p):
+    if p.get("percent"):
+        return f"{lo * 100:.0f} - {hi * 100:.0f} %"
+    decimals = int(p.get("decimals", 0))
+    sep = "," if p.get("grouping", True) else ""
+    return f"{lo:{sep}.{decimals}f} - {hi:{sep}.{decimals}f} {p.get('unit', '')}".strip()
+
+
+def style_graduated(layer, p):
+    """Graduated fill over ``expression``. With ``breaks`` (class edges computed
+    by the caller) the ranges are set as given; otherwise QGIS classifies. With
+    ``zero_class``, a light-grey class for exactly 0 comes first (QGIS takes the
+    first range holding a value, so 0 lands there and the rest in ``breaks``)."""
+    symbol = QgsFillSymbol.createSimple({"color": "#888888", "outline_color": "#ffffff",
+                                         "outline_width": "0.05", "outline_style": "no"})
+    symbol.setOpacity(p.get("alpha", 200) / 255.0)
+    ramp = _ramp(p.get("ramp", "viridis"))
+    breaks = p.get("breaks")
+    if breaks:
+        n = len(breaks) - 1
+        ranges = []
+        if p.get("zero_class"):
+            s = symbol.clone()
+            s.setColor(QColor("#e6e6e6"))
+            ranges.append(QgsRendererRange(0.0, 0.0, s, "0"))
+        for i in range(n):
+            s = symbol.clone()
+            s.setColor(ramp.color(i / (n - 1) if n > 1 else 1.0))
+            ranges.append(QgsRendererRange(breaks[i], breaks[i + 1], s,
+                                           _label(breaks[i], breaks[i + 1], p)))
+        renderer = QgsGraduatedSymbolRenderer(p["expression"], ranges)
+        renderer.setSourceSymbol(symbol)
+        renderer.setSourceColorRamp(ramp)
+    else:
+        renderer = QgsGraduatedSymbolRenderer(p["expression"])
+        renderer.setSourceSymbol(symbol)
+        renderer.setClassificationMethod(METHODS.get(p.get("method"), QgsClassificationQuantile)())
+        renderer.updateClasses(layer, int(p.get("classes", 7)))
+        renderer.updateColorRamp(ramp)
+        for i, r in enumerate(renderer.ranges()):
+            renderer.updateRangeLabel(i, _label(r.lowerValue(), r.upperValue(), p))
+    layer.setRenderer(renderer)
+
+
+def style_pseudocolor(layer, p):
+    """Single-band colours: with ``breaks`` (class edges computed by the
+    caller) one discrete colour per class, labelled like the vector maps;
+    otherwise a continuous ramp between ``lo`` and ``hi``."""
+    breaks = p.get("breaks")
+    if breaks and len(breaks) >= 2:
+        lo, hi = float(breaks[0]), float(breaks[-1])
+        ramp_q = _ramp(p.get("ramp", "viridis"))
+        n = len(breaks) - 1
+        items = [QgsColorRampShader.ColorRampItem(float(breaks[i + 1]),
+                                                  ramp_q.color(i / (n - 1) if n > 1 else 1.0),
+                                                  _label(breaks[i], breaks[i + 1], p))
+                 for i in range(n)]
+        ramp = QgsColorRampShader(lo, hi)
+        ramp.setColorRampType(QgsColorRampShader.Discrete)
+    else:
+        lo, hi = float(p["lo"]), float(p["hi"])
+        colours = _colours(p.get("ramp", "viridis"))
+        n = len(colours)
+        items = [QgsColorRampShader.ColorRampItem(lo + (hi - lo) * i / (n - 1), QColor(c),
+                                                  f"{lo + (hi - lo) * i / (n - 1):.2f}")
+                 for i, c in enumerate(colours)]
+        ramp = QgsColorRampShader(lo, hi)
+        ramp.setColorRampType(QgsColorRampShader.Interpolated)
+    ramp.setColorRampItemList(items)
+    ramp.setClip(False)
+    shader = QgsRasterShader()
+    shader.setRasterShaderFunction(ramp)
+    renderer = QgsSingleBandPseudoColorRenderer(layer.dataProvider(), int(p.get("band", 1)), shader)
+    renderer.setClassificationMin(lo)
+    renderer.setClassificationMax(hi)
+    layer.setRenderer(renderer)
+
+
+STYLES = {"graduated": style_graduated, "pseudocolor": style_pseudocolor}
+
+
+def _make_layer(spec):
+    kind, name, source = spec["type"], spec["name"], spec["source"]
+    if kind == "xyz":
+        layer = QgsRasterLayer(source, name, "wms")
+    elif kind == "raster":
+        layer = QgsRasterLayer(source, name, "gdal")
+    else:
+        uri = source if not spec.get("layer") else f"{source}|layername={spec['layer']}"
+        layer = QgsVectorLayer(uri, name, "ogr")
+        if layer.isValid() and spec.get("subset"):
+            layer.setSubsetString(spec["subset"])
+    if not layer.isValid():
+        print(f"warning: invalid layer {name!r}: {source}", file=sys.stderr)
+        return None
+    style = STYLES.get(spec.get("style") or "")
+    if style is not None:
+        try:
+            style(layer, spec.get("params") or {})
+        except Exception as exc:  # a style never stops the project
+            print(f"warning: style {spec.get('style')} of {name!r}: {exc}", file=sys.stderr)
+    return layer
+
+
+def build(manifest):
+    project = QgsProject.instance()
+    project.clear()
+    crs = QgsCoordinateReferenceSystem(manifest["crs"])
+    project.setCrs(crs)
+    project.setTitle(manifest.get("title", ""))
+    project.writeEntryBool("Paths", "/Absolute", False)
+    counts = {"layers": 0, "invalid": 0}
+    root = project.layerTreeRoot()
+    for gspec in manifest["groups"]:
+        group = root.addGroup(gspec["name"])
+        group.setExpanded(gspec.get("expanded", False))
+        group.setItemVisibilityChecked(gspec.get("visible", True))
+        # One map at a time: checking a layer unchecks the others, so a map
+        # never hides under another one of the same cells.
+        group.setIsMutuallyExclusive(bool(gspec.get("exclusive", False)))
+        for spec in gspec.get("layers", []):
+            layer = _make_layer(spec)
+            if layer is None:
+                counts["invalid"] += 1
+                continue
+            project.addMapLayer(layer, False)
+            node = group.addLayer(layer)
+            node.setItemVisibilityChecked(spec.get("visible", False))
+            node.setExpanded(False)
+            counts["layers"] += 1
+    if manifest.get("extent"):
+        project.viewSettings().setDefaultViewExtent(
+            QgsReferencedRectangle(QgsRectangle(*manifest["extent"]), crs))
+    if not project.write(manifest["project"]):
+        raise RuntimeError(f"could not write {manifest['project']}: {project.error()}")
+    return counts
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if len(argv) != 1:
+        print("usage: _qgis_builder.py manifest.json", file=sys.stderr)
+        return 2
+    with open(argv[0], encoding="utf-8") as fh:
+        manifest = json.load(fh)
+    app = QgsApplication([], False)
+    app.initQgis()
+    try:
+        counts = build(manifest)
+    finally:
+        QgsProject.instance().clear()
+    print(f"{counts['layers']} layers ({counts['invalid']} invalid): {manifest['project']}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

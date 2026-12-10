@@ -3850,6 +3850,167 @@ def aggregate_CAT_file_building_spaces(building_CAT_df):
     }
 
 
+def _pyround(values, digits):
+    """Python's ``round`` (decimal-correct) over an array, NaN kept: what the
+    per-building ``_safe_round`` does, so both paths give the same digits."""
+    return np.array([round(float(v), digits) if v == v else np.nan
+                     for v in np.asarray(values, dtype=float)], dtype=float)
+
+
+def _rel_pct(num, den):
+    """``round(num / den, 2) * 100`` with NaN for a missing or zero ``den``."""
+    num, den = np.asarray(num, dtype=float), np.asarray(den, dtype=float)
+    ok = np.isfinite(num) & np.isfinite(den) & (den != 0)
+    out = np.full(len(num), np.nan)
+    out[ok] = _pyround(num[ok] / den[ok], 2)
+    return out * 100
+
+
+def aggregate_CAT_building_spaces_all(buildings_CAT):
+    """:func:`aggregate_CAT_file_building_spaces` for every building at once.
+
+    Same tables as running it on each building's rows and concatenating the
+    results in the order the buildings first appear (rows, columns and values),
+    but with grouped vectorised operations over the whole frame instead of
+    Python-level ``groupby.apply`` per building, per floor and per use: the
+    loop took over an hour on Barcelona (1.5 M space rows, 69 k buildings).
+    Rows without ``building_reference`` are left out, as the per-building
+    ``groupby`` does.
+
+    Returns ``{"by_floors": ..., "building": ...}`` (pandas DataFrames).
+    """
+    empty = {"by_floors": _empty_frame(_AGG_CAT_BY_FLOORS_SCHEMA),
+             "building": _empty_frame(_AGG_CAT_BUILDING_SCHEMA)}
+    if buildings_CAT is None or len(buildings_CAT) == 0:
+        return empty
+    df = buildings_CAT[buildings_CAT["building_reference"].notna()].copy()
+    if df.empty:
+        return empty
+    B, ADDR, INNER = "building_reference", "building_space_address", "building_space_inner_address"
+    FLOOR, USE, REF = "building_space_floor_number", "building_space_inferred_use_type", "building_space_reference"
+    df["_b"] = pd.factorize(df[B])[0]                  # first-appearance order
+
+    # Floor names -> ordering values, classified once per distinct name.
+    names = df["building_space_floor_name"]
+    uniq = [n for n in pd.unique(names) if n is not None and n == n]
+
+    def _cls(fn, n):
+        v = fn(n)
+        return np.nan if v is None else float(v)
+    above = names.map({n: _cls(utils.classify_above_ground_floor_names, n) for n in uniq}).astype(float)
+    below = names.map({n: _cls(utils.classify_below_ground_floor_names, n) for n in uniq}).astype(float)
+    # Per building: consecutive integers (0.. above ground, -1.. below ground).
+    df["_above"], df["_below"] = above, below
+    above = df.groupby("_b")["_above"].rank(method="dense") - 1
+    below = -df.groupby("_b")["_below"].rank(method="dense")
+    order = above.where(above.notna(), below)
+    # Per building and address: compacted to consecutive floors from the lowest.
+    df["_order"] = order
+    g = df.groupby(["_b", ADDR])["_order"]
+    df[FLOOR] = (g.rank(method="dense") - 1 + g.transform("min")).astype("Int32")
+    df["building_space_floor_order_above_ground"] = above.astype("Int32")
+    df["building_space_floor_order_below_ground"] = below.astype("Int32")
+
+    df["building_floor_total_area"] = df.groupby(["_b", FLOOR])[
+        "building_space_area_with_communal"].transform("sum")
+    df["building_total_area"] = df.groupby("_b")["building_space_area_with_communal"].transform("sum")
+    for c in ("building_space_area_without_communal", "building_space_area_with_communal",
+              "building_space_economic_value"):
+        df[c] = df[c].round(2)
+    df = df.sort_values(["_b", ADDR, INNER], kind="stable")
+    category_map = {"A": "1", "B": "2", "C": "3", "0": "1", "O": "1"}
+    cat = df["building_space_typology_category"]
+    df["_typ_cat_int"] = pd.to_numeric(
+        cat.map({v: category_map.get(v, v) for v in pd.unique(cat) if v is not None and v == v}),
+        errors="coerce").astype(float)
+
+    # ---- by floor and use ------------------------------------------------
+    AWC, ANC, COM, ECO = ("building_space_area_with_communal", "building_space_area_without_communal",
+                          "building_space_communal_area", "building_space_economic_value")
+    g = df.groupby(["_b", FLOOR, USE], dropna=False, sort=True)
+    bf = pd.DataFrame({"building_reference": g[B].first(),
+                       "br__building_spaces_by_floor": g[REF].count().astype("int64")})
+    for name, col, d in (("br__mean_building_space_area_with_communals_by_floor", AWC, 2),
+                         ("br__mean_building_space_area_without_communals_by_floor", ANC, 2),
+                         ("br__mean_building_space_communal_area_by_floor", COM, 2),
+                         ("br__mean_building_space_effective_year_by_floor", "building_space_effective_year", 1),
+                         ("br__mean_building_space_category_by_floor", "_typ_cat_int", 1),
+                         ("br__mean_building_space_economic_value_by_floor", ECO, 2)):
+        bf[name] = _pyround(g[col].mean().to_numpy(), d)
+    sums = {c: g[c].sum() for c in (AWC, ANC, COM, ECO)}
+    bf["br__area_with_communals_by_floor"] = sums[AWC]
+    bf["br__area_without_communals_by_floor"] = sums[ANC]
+    bf["br__communal_area_by_floor"] = sums[COM]
+    bf["br__economic_value_by_floor"] = sums[ECO]
+    fta = g["building_floor_total_area"].mean().to_numpy()
+    bf["br__relative_area_with_communals_by_floor"] = _rel_pct(sums[AWC], fta)
+    bf["br__relative_area_without_communals_by_floor"] = _rel_pct(sums[ANC], fta)
+    bf["br__relative_communal_area_by_floor"] = _rel_pct(sums[COM], fta)
+    bf = (bf.reset_index()
+            .rename(columns={FLOOR: "floor_number", USE: "use_type"})
+            .drop(columns="_b"))
+    bf = bf[list(_AGG_CAT_BY_FLOORS_SCHEMA)]
+
+    # ---- by use: one row per space first ------------------------------------
+    keys = ["_b", USE, REF]
+    agg_spec = {AWC: "sum", ANC: "sum", COM: "sum", ECO: "sum",
+                ADDR: "first", INNER: "first", FLOOR: "first", "_typ_cat_int": "first",
+                "building_space_effective_year": "first", "building_space_detailed_use_type": "first",
+                B: "first"}
+    agg_spec = {c: how for c, how in agg_spec.items() if c in df.columns}
+    gs = df.groupby(keys, sort=False, dropna=False)
+    dedup = gs.agg(agg_spec).reset_index()
+    # Floors each space spans (a duplex is listed once per floor), sorted. The
+    # space ids follow dedup's row order (first appearance), NaN keys included.
+    df["_space"] = gs.ngroup()
+    fl = (df.loc[df[FLOOR].notna(), ["_space", FLOOR]]
+            .assign(**{FLOOR: lambda d: d[FLOOR].astype(int)})
+            .drop_duplicates()
+            .sort_values(["_space", FLOOR], kind="stable")
+            .groupby("_space")[FLOOR].agg(list))
+    dedup["_floors"] = [list(v) for v in fl.reindex(range(len(dedup))).map(
+        lambda v: v if isinstance(v, list) else [])]
+    # Group order: buildings, then use types sorted (NaN last), spaces in order.
+    dedup["_use_missing"] = dedup[USE].isna()
+    dedup = dedup.sort_values(["_b", "_use_missing", USE], kind="stable", na_position="last")
+    gu = dedup.groupby(["_b", USE], dropna=False, sort=True)
+    bu = pd.DataFrame({"building_reference": gu[B].first(),
+                       "br__building_spaces": gu.size().astype("int64")})
+    bu["br__floors"] = gu[FLOOR].agg(lambda v: sorted(pd.unique(v.dropna()).tolist()))
+    for name, col, d in (("br__mean_building_space_area_with_communals", AWC, 2),
+                         ("br__mean_building_space_area_without_communals", ANC, 2),
+                         ("br__mean_building_space_communal_area", COM, 2),
+                         ("br__mean_building_space_effective_year", "building_space_effective_year", 1),
+                         ("br__mean_building_space_category", "_typ_cat_int", 1),
+                         ("br__mean_building_space_economic_value", ECO, 2)):
+        bu[name] = _pyround(gu[col].mean().to_numpy(), d)
+    usums = {c: gu[c].sum() for c in (AWC, ANC, COM, ECO)}
+    bu["br__area_with_communals"] = usums[AWC]
+    bu["br__area_without_communals"] = usums[ANC]
+    bu["br__communal_area"] = usums[COM]
+    bu["br__economic_value"] = usums[ECO]
+    total = df.groupby("_b")["building_total_area"].first()
+    tot = total.reindex(bu.index.get_level_values("_b")).to_numpy()
+    bu["br__relative_area_with_communals"] = _rel_pct(usums[AWC], tot)
+    bu["br__relative_area_without_communals"] = _rel_pct(usums[ANC], tot)
+    bu["br__relative_communal_area"] = _rel_pct(usums[COM], tot)
+    for name, col in (("br__building_spaces_reference", REF),
+                      ("br__building_spaces_postal_address", ADDR),
+                      ("br__building_spaces_inner_address", INNER),
+                      ("br__building_spaces_floor_number", FLOOR),
+                      ("br__building_spaces_floors", "_floors"),
+                      ("br__building_spaces_category", "_typ_cat_int"),
+                      ("br__building_spaces_effective_year", "building_space_effective_year"),
+                      ("br__building_spaces_area_without_communal", ANC),
+                      ("br__building_spaces_area_with_communal", AWC),
+                      ("br__building_spaces_economic_value", ECO),
+                      ("br__building_spaces_detailed_use_type", "building_space_detailed_use_type")):
+        bu[name] = gu[col].agg(list) if col in dedup.columns else [[] for _ in range(len(bu))]
+    bu = bu.reset_index().rename(columns={USE: "use_type"}).drop(columns="_b")
+    bu = bu[list(_AGG_CAT_BUILDING_SCHEMA)]
+    return {"by_floors": bf.reset_index(drop=True), "building": bu.reset_index(drop=True)}
+
+
 _NON_OCCUPIED_USE_KEYS = ("parking", "warehouse", "storage", "garage", "agriculture")
 
 
@@ -3961,7 +4122,39 @@ def _synthesize_thermal_zones(row):
     return zones
 
 
-def _br_aggregate_from_agg_CAT(agg_CAT, compute_thermal_zones=True):
+def _one_row_group_map(frame, grouping, col, round_2):
+    """``utils.agg_op(frame, grouping, col)`` for the CAT tables, where every
+    group is a single row (one per building, use and floor / building and use):
+    the nested ``{building: {use: [{floor:] value}}`` dict, keys in sorted order,
+    rows with a missing key or value left out, numbers as float (rounded to 2
+    decimals with ``round_2``, as ``round(series, 2)``) and lists copied, as
+    agg_op's ``[round]`` / ``[sum]`` / ``[chain.from_iterable, list]`` give them.
+    Built in one sorted pass instead of agg_op's ``groupby.apply``, whose
+    result concatenation grew faster than linearly (minutes per 5 000
+    buildings). Returns ``None`` when a group has several rows (agg_op then)."""
+    d = frame.dropna(subset=grouping + [col])
+    if d.empty:
+        return {}
+    if d.duplicated(grouping).any():
+        return None
+    d = d.sort_values(grouping, kind="stable")
+    keys = [d[c].to_numpy() for c in grouping]
+    if d[col].dtype != "object":
+        vals = d[col].to_numpy() * 1 / 1
+        if round_2:
+            vals = np.round(vals, 2)
+    else:
+        vals = [list(v) for v in d[col].to_numpy()]
+    root, last = {}, len(grouping) - 1
+    for i in range(len(vals)):
+        node = root
+        for lvl in range(last):
+            node = node.setdefault(keys[lvl][i], {})
+        node[keys[last][i]] = vals[i]
+    return root
+
+
+def _br_aggregate_from_agg_CAT(agg_CAT, compute_thermal_zones=True, fast=True):
     """Apply the br-level aggregation over the dict produced by
     ``aggregate_CAT_file_building_spaces``.
 
@@ -3988,7 +4181,9 @@ def _br_aggregate_from_agg_CAT(agg_CAT, compute_thermal_zones=True):
             grouping = ["building_reference", "use_type"]
             if suffix == "_by_floor":
                 grouping.append("floor_number")
-            maps[col] = utils.agg_op(
+            m = (_one_row_group_map(frame, grouping, col, round_2=(suffix == "_by_floor"))
+                 if fast else None)
+            maps[col] = m if m is not None else utils.agg_op(
                 frame, funcs=ops, grouping=grouping, variable=col,
                 multiplier=multiplier, divider=divider,
             )
@@ -4079,24 +4274,12 @@ def br_attributes_from_CAT(buildings_CAT):
     if df.empty:
         return pd.DataFrame(columns=["building_reference"])
 
-    # aggregate_CAT_file_building_spaces compacts floor ordering *within* each
-    # building, so it must stay per-building; but _br_aggregate_from_agg_CAT
-    # groups by building_reference internally, so we collect the per-building
-    # slices and reduce them in a single vectorized pass (identical output,
-    # ~O(buildings) fewer pandas groupby.apply invocations).
-    by_floors_parts, building_parts = [], []
-    for _br, sub in df.groupby("building_reference", sort=False):
-        agg_CAT = aggregate_CAT_file_building_spaces(building_CAT_df=sub)
-        by_floors_parts.append(agg_CAT["by_floors"])
-        building_parts.append(agg_CAT["building"])
-
-    if not by_floors_parts:
+    # One vectorised pass over every building (aggregate_CAT_building_spaces_all
+    # gives the per-building aggregate_CAT_file_building_spaces tables,
+    # concatenated); _br_aggregate_from_agg_CAT then groups by building.
+    combined_agg_CAT = aggregate_CAT_building_spaces_all(df)
+    if combined_agg_CAT["building"].empty:
         return pd.DataFrame(columns=["building_reference"])
-
-    combined_agg_CAT = {
-        "by_floors": pd.concat(by_floors_parts, ignore_index=True),
-        "building": pd.concat(building_parts, ignore_index=True),
-    }
     # br__thermal_zones is only meaningful with the geometric building-parts
     # inference; the CAT-only path must not emit it.
     out = _br_aggregate_from_agg_CAT(combined_agg_CAT, compute_thermal_zones=False)

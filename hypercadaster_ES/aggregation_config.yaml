@@ -1,0 +1,279 @@
+# Aggregation of a merged building frame (hc.merge) and of the satellite
+# NDVI / LST raster onto a square grid and H3 cells.
+# Read by hypercadaster_ES.aggregation (aggregate_and_export); used by
+# examples/buildings_without_inference_and_satellite_data_aggregated.py.
+#
+# Anything listed here that the merged frame does not have (a layer left off,
+# a source that failed, inference-only columns, an all-NaN column) is skipped
+# and NOT stored; the GeoPackage's `aggregation_columns` table lists what was
+# aggregated and what was skipped, and why.
+
+# ----------------------------------------------------------------- grids
+# Cell ids are absolute (same cell -> same id across runs and municipalities):
+# grid "{floor(x/size)}_{floor(y/size)}" in the frame's metric CRS; H3 index.
+tessellations:
+  - type: grid
+    name: grid_100m
+    cell_size_m: 100
+  - type: h3
+    name: h3_r10
+    resolution: 10          # ~15 000 m2 hexagons (edge ~66 m); 9 ~ 105 000 m2, 11 ~ 2 100 m2
+
+# all            : every cell with buildings or satellite pixels (fields and
+#                  parks included)
+# with_buildings : only the cells holding at least one building
+cells: all
+
+# ----------------------------------------------------------------- buildings
+# Each building counts in every cell its FOOTPRINT overlaps, by the share of
+# the footprint in that cell: amounts (sum, sum_per_ha, count) are split by that
+# share; means, median, std, mode and share are weighted by the footprint area
+# in the cell (a mean's `weight`, e.g. n_dwellings, times that share); min, max
+# and nunique take every building touching the cell. Every cell also gets
+# n_buildings (buildings touching it) and cell_area_ha.
+#
+# Entry keys:
+#   column : merged-frame column; `{year}` stands for a 4-digit year suffix
+#            (so__net_income_per_household_{year}); `*` / `?` are wildcards
+#   agg    : sum | mean | median | min | max | std | count | nunique | mode
+#            | sum_per_ha  (sum divided by the cell area in hectares)
+#            | share       (share of the cell's buildings whose value is in
+#                           `values`)
+#   weight : with agg mean, a weighted mean (e.g. by building_area / n_dwellings)
+#   values : with agg share, the value or list of values counted (share of the
+#            footprint area in the cell)
+#   name   : output column (default "{column}_{agg}", "{column}_wmean" when
+#            weighted); `{year}` in it is replaced by the matched year
+#   years  : with `{year}` columns, latest (default) | all | [2021, 2023]
+#   empty  : what a cell WITHOUT buildings gets:
+#            zero        - 0 inside the municipality (`area`), NULL outside
+#                          (amounts: dwellings, residents, m2; default for
+#                          sum, sum_per_ha and count)
+#            null        - NULL (means of nothing: income, floors, year of
+#                          construction, education, shares; default otherwise)
+#            interpolate - linear interpolation between the cells with
+#                          buildings, nearest beyond them (fields that exist
+#                          everywhere: the climate)
+buildings:
+  years: latest
+  # footprint (default): split by the footprint's overlap with the cells;
+  # centroid: each building whole in the cell of its centroid (faster).
+  assign: footprint
+
+  # Computed per building before aggregating (pandas expressions over the
+  # merged columns; skipped when an input is missing). `footprint_area_m2` is
+  # always available (footprint polygon area).
+  derived:
+    # Residents per building from the tract's people per cadastral dwelling.
+    estimated_residents: "n_dwellings * ctagg__people_per_dwelling"
+    # Above-ground built area that is residential (share 0-1).
+    residential_area_share: "building_area_residential / building_area"
+    # Residents of foreign nationality (census-tract share, %).
+    estimated_foreign_residents: "estimated_residents * so__pct_foreign_nationality_{year} / 100"
+
+  columns:
+    # --- stock and density
+    - {column: n_dwellings, agg: sum, name: dwellings}
+    - {column: n_dwellings, agg: sum_per_ha, name: dwellings_per_ha}
+    - {column: n_building_units, agg: sum, name: building_units}
+    - {column: estimated_residents, agg: sum, name: residents_est}
+    - {column: estimated_residents, agg: sum_per_ha, name: residents_est_per_ha}
+    - {column: estimated_foreign_residents, agg: sum, name: foreign_residents_est}
+    - {column: estimated_foreign_residents, agg: sum_per_ha, name: foreign_residents_est_per_ha}
+    - {column: building_area, agg: sum, name: built_area_m2}
+    - {column: building_area, agg: sum_per_ha, name: built_area_m2_per_ha}   # /10000 = floor area ratio
+    - {column: footprint_area_m2, agg: sum_per_ha, name: footprint_m2_per_ha} # /10000 = ground coverage
+
+    # --- uses (cadastral floor area, m2)
+    - {column: building_area_residential, agg: sum, name: area_residential_m2}
+    - {column: building_area_residential, agg: sum_per_ha, name: area_residential_m2_per_ha}
+    - {column: building_area_commercial, agg: sum, name: area_commercial_m2}
+    - {column: building_area_offices, agg: sum, name: area_offices_m2}
+    - {column: building_area_industrial, agg: sum, name: area_industrial_m2}
+    - {column: building_area_warehouse_parking, agg: sum, name: area_warehouse_parking_m2}
+    - {column: building_area_agricultural, agg: sum, name: area_agricultural_m2}
+    - {column: residential_area_share, agg: mean, weight: building_area, name: residential_area_share}
+    # INSPIRE current use of the building (share of the cell's buildings)
+    - {column: building_use, agg: share, values: 1_residential, name: share_residential}
+    - {column: building_use, agg: share, values: [4_1_office, 4_2_retail, 4_3_publicServices], name: share_services}
+    - {column: building_use, agg: share, values: 3_industrial, name: share_industrial}
+    - {column: building_use, agg: share, values: 2_agriculture, name: share_agriculture}
+
+    # --- form and age
+    - {column: n_floors_above_ground, agg: mean, weight: footprint_area_m2, name: floors_wmean}
+    - {column: n_floors_above_ground, agg: max, name: floors_max}
+    - {column: year_of_construction, agg: mean, weight: building_area, name: year_built_wmean}
+    - {column: year_of_construction, agg: median, name: year_built_median}
+    - {column: year_of_construction, agg: min, name: year_built_min}
+    - {column: year_of_effective_construction, agg: mean, weight: building_area, name: year_effective_wmean}
+    - {column: building_status, agg: share, values: [declined, ruin], name: share_declined_or_ruin}
+    - {column: zone_type, agg: share, values: urban, name: share_urban_zone}
+    - {column: elevation, agg: mean, name: elevation_mean}
+
+    # --- inference columns (only with building_parts_inference=True)
+    - {column: br__above_ground_roof_area, agg: sum, name: roof_area_m2}
+    - {column: br__detached, agg: mean, name: share_detached}
+    - {column: br__street_width_main_orientation, agg: mean, name: street_width_mean}
+
+    # --- socioeconomic (census-tract values on every building: average them,
+    #     weighted by dwellings for the household indicators; never sum them)
+    - {column: "so__net_income_per_household_{year}", agg: mean, weight: n_dwellings, name: "net_income_per_household_{year}"}
+    - {column: "so__net_income_per_person_{year}", agg: mean, weight: n_dwellings, name: "net_income_per_person_{year}"}
+    - {column: "so__gini_index_{year}", agg: mean, weight: n_dwellings, name: "gini_index_{year}"}
+    - {column: "so__average_age_{year}", agg: mean, weight: n_dwellings, name: "average_age_{year}"}
+    - {column: "so__average_household_size_{year}", agg: mean, weight: n_dwellings, name: "household_size_{year}"}
+    - {column: "so__pct_foreign_nationality_{year}", agg: mean, weight: n_dwellings, name: "pct_foreign_{year}"}
+    - {column: "so__pct_foreign_born_{year}", agg: mean, weight: n_dwellings, name: "pct_foreign_born_{year}"}
+    - {column: "so__pct_unemployed_{year}", agg: mean, weight: n_dwellings, name: "pct_unemployed_{year}"}
+    - {column: "so__pct_edu_lte_lower_secondary_{year}", agg: mean, weight: n_dwellings, name: "pct_edu_lte_lower_secondary_{year}"}
+    - {column: "so__pct_dwellings_use_empty_{year}", agg: mean, weight: n_dwellings, name: "pct_dwellings_empty_{year}"}
+    - {column: "so__pct_main_dwellings_rented_{year}", agg: mean, weight: n_dwellings, name: "pct_rented_{year}"}
+    - {column: ctagg__people_per_dwelling, agg: mean, weight: n_dwellings, name: people_per_dwelling}
+
+    # --- climate (weather_layer=True; ERA5-Land 0.1° grid, interpolated
+    #     bilinearly to each building and linearly between cells, so every
+    #     cell has a value). Heat-stress counts follow CR_BCN_meteo: hourly heat
+    #     index, local night 21-08 h, daylight 09-20 h; days per year.
+    - {column: "we__hdd_{year}", agg: mean, name: "hdd_{year}", empty: interpolate}
+    - {column: "we__cdd_{year}", agg: mean, name: "cdd_{year}", empty: interpolate}
+    - {column: "we__heatwave_days_{year}", agg: mean, name: "heatwave_days_{year}", empty: interpolate}
+    - {column: "we__tropical_nights_{year}", agg: mean, name: "tropical_nights_{year}", empty: interpolate}
+    - {column: "we__torrid_nights_{year}", agg: mean, name: "torrid_nights_{year}", empty: interpolate}
+    - {column: "we__infernal_nights_{year}", agg: mean, name: "infernal_nights_{year}", empty: interpolate}
+    - {column: "we__hi_max_caution_days_{year}", agg: mean, name: "hi_max_caution_days_{year}", empty: interpolate}
+    - {column: "we__hi_max_extreme_caution_days_{year}", agg: mean, name: "hi_max_extreme_caution_days_{year}", empty: interpolate}
+    - {column: "we__hi_max_hazardous_days_{year}", agg: mean, name: "hi_max_hazardous_days_{year}", empty: interpolate}
+    - {column: "we__hi_max_extreme_hazardous_days_{year}", agg: mean, name: "hi_max_extreme_hazardous_days_{year}", empty: interpolate}
+
+    # --- satellite at the buildings (remote_sensing_layer=True): the roofs
+    #     themselves, next to the whole-cell pixel statistics below
+    - {column: "rs__lst_{year}", agg: mean, weight: footprint_area_m2, name: lst_roofs_mean}
+    - {column: "rs__ndvi_{year}", agg: mean, weight: footprint_area_m2, name: ndvi_roofs_mean}
+
+# ----------------------------------------------------------------- buildings layer
+# The footprints themselves (GeoPackage layer `name`, and a "Buildings" group
+# of maps in the QGIS project), with the columns below: merged columns, the
+# `derived` ones above, `{year}` = latest year, `*` / `?` wildcards; missing ones
+# are left out. With the municipalities' outline, only the buildings inside it.
+building_layer:
+  enabled: true
+  name: buildings
+  columns:
+    - building_reference
+    - cadaster_code
+    - building_use
+    - building_status
+    - year_of_construction
+    - year_of_effective_construction
+    - n_floors_above_ground
+    - n_dwellings
+    - n_building_units
+    - building_area
+    - building_area_residential
+    - footprint_area_m2
+    - estimated_residents
+    - estimated_foreign_residents
+    - "so__net_income_per_household_{year}"
+    - "so__pct_foreign_nationality_{year}"
+    - "so__pct_edu_lte_lower_secondary_{year}"
+    - "we__hdd_{year}"
+    - "we__cdd_{year}"
+    - "we__heatwave_days_{year}"
+    - "we__tropical_nights_{year}"
+    - "we__hi_max_hazardous_days_{year}"
+    - "rs__ndvi_{year}"
+    - "rs__lst_{year}"
+    - "rs__green_share_100m_{year}"
+    - "rs__lst_model_season_{year}"
+    - "rs__lst_model_heatwave_{year}"
+    - "rs__lst_afternoon_heatwave_{year}"
+    - "rs__lst_evening_heatwave_{year}"
+    - "rs__lst_night_heatwave_{year}"
+  # Same keys as qgis.maps below, on the building columns.
+  maps:
+    - {column: year_of_construction, title: "Year of construction", ramp: spectral, grouping: false}
+    - {column: n_floors_above_ground, title: "Floors above ground", ramp: blues}
+    - {column: n_dwellings, title: "Dwellings", ramp: viridis}
+    - {column: estimated_residents, title: "Estimated residents", ramp: viridis, decimals: 1}
+    - {column: "so__net_income_per_household_{year}", title: "Net income per household {year} (€, census tract)", ramp: viridis}
+    - {column: "so__pct_foreign_nationality_{year}", title: "Foreign nationality {year} (%, census tract)", ramp: viridis, decimals: 1}
+    - {column: "so__pct_edu_lte_lower_secondary_{year}", title: "Lower-secondary studies or less {year} (%, census tract)", ramp: viridis, decimals: 1}
+    - {column: "rs__lst_{year}", title: "Roof LST, summer composite {year} (°C)", ramp: inferno, decimals: 1}
+    - {column: "rs__ndvi_{year}", title: "Roof NDVI {year}", ramp: rdylgn, decimals: 2}
+    - {column: "rs__green_share_100m_{year}", title: "Green share within 100 m {year}", ramp: greens, percent: true}
+    - {column: "rs__lst_model_heatwave_{year}", title: "LST model, heatwave days {year} (°C, overpass)", ramp: inferno, decimals: 1}
+    - {column: "rs__lst_afternoon_heatwave_{year}", title: "LST afternoon, heatwave days {year} (°C)", ramp: inferno, decimals: 1}
+    - {column: "rs__lst_night_heatwave_{year}", title: "LST night, heatwave days {year} (°C)", ramp: inferno, decimals: 1}
+    - {column: "we__heatwave_days_{year}", title: "Heatwave days {year} (ERA5-Land)", ramp: ylorrd, decimals: 1}
+    - {column: "we__tropical_nights_{year}", title: "Tropical nights {year} (ERA5-Land, heat index)", ramp: ylorrd, decimals: 1}
+    - {column: "we__cdd_{year}", title: "Cooling degree days {year}", ramp: ylorrd}
+
+# ----------------------------------------------------------------- satellite
+# Cell statistics from the NDVI / LST PIXELS (the raster cached by
+# remote_sensing_layer=True), so cells without buildings get values too.
+satellite:
+  enabled: true
+  # Of: mean, std, p10, p90 (for ndvi_* and lst_*), green_share (pixels with
+  # NDVI >= 0.3), interpolated_share (pixels filled by the gap filling),
+  # n_pixels
+  statistics: [mean, std, p10, p90, green_share, interpolated_share, n_pixels]
+  # With the municipalities' outline (aggregate_and_export(area=...)), keep
+  # only its pixels: cells, statistics and rasters follow the municipal border.
+  clip_to_area: true
+  # Pixels with no clear observation (clouds, unreadable tiles) are
+  # interpolated (inverse distance) from the valid pixels within reach.
+  gap_fill:
+    enabled: true
+    max_distance_m: 300
+    smoothing_iterations: 0
+
+# ----------------------------------------------------------------- QGIS
+# One group per tessellation in the project, one layer per map below (the
+# first is visible); maps whose column was not produced are left out.
+# ramp: inferno, magma, viridis, rdylgn, greens, blues, reds, ylorrd, spectral
+# method: jenks (default) | quantile | equal | pretty; classes: 9 (default); decimals: label decimals;
+# grouping: false drops the thousands separator (years); percent: true for 0-1 shares; `{year}` in column/title = latest year
+qgis:
+  enabled: true
+  # Legend of every map (vector and raster): classes and method, unless a map
+  # sets its own `classes` / `method`. Amount maps whose cells are mostly 0
+  # (dwellings in the fields) give 0 a grey class of its own, within these.
+  classes: 9
+  method: jenks
+  maps:
+    - {column: lst_mean, title: "Land surface temperature (°C)", ramp: inferno, decimals: 1}
+    - {column: ndvi_mean, title: "NDVI", ramp: rdylgn, decimals: 2}
+    - {column: green_share, title: "Green share (NDVI >= 0.3)", ramp: greens, percent: true}
+    - {column: lst_roofs_mean, title: "LST of the roofs (°C)", ramp: inferno, decimals: 1}
+    # LST model at the Landsat overpass (remote_sensing_lst_model=True)
+    - {column: lst_model_heatwave_mean, title: "LST model: heatwave days (°C)", ramp: inferno, decimals: 1}
+    - {column: lst_model_season_mean, title: "LST model: season mean (°C)", ramp: inferno, decimals: 1}
+    - {column: lst_model_hottest_mean, title: "LST model: hottest day (°C)", ramp: inferno, decimals: 1}
+    - {column: lst_model_rmse_mean, title: "LST model: residual error (°C)", ramp: reds, decimals: 1}
+    # Afternoon (~15:45), evening (~23:15) and night (~04:50, local summer
+    # time) LST from MODIS, sharpened to 10 m (remote_sensing_lst_fusion=True)
+    - {column: lst_afternoon_heatwave_mean, title: "LST afternoon: heatwave days (°C)", ramp: inferno, decimals: 1}
+    - {column: lst_afternoon_season_mean, title: "LST afternoon: season mean (°C)", ramp: inferno, decimals: 1}
+    - {column: lst_evening_heatwave_mean, title: "LST evening: heatwave days (°C)", ramp: inferno, decimals: 1}
+    - {column: lst_night_heatwave_mean, title: "LST night: heatwave days (°C)", ramp: inferno, decimals: 1}
+    - {column: lst_night_season_mean, title: "LST night: season mean (°C)", ramp: inferno, decimals: 1}
+    - {column: lst_night_hottest_mean, title: "LST night: warmest night (°C)", ramp: inferno, decimals: 1}
+    - {column: dwellings_per_ha, title: "Dwellings per ha", ramp: viridis}
+    - {column: residents_est_per_ha, title: "Estimated residents per ha", ramp: viridis}
+    - {column: foreign_residents_est_per_ha, title: "Estimated residents of foreign nationality per ha", ramp: viridis, decimals: 1}
+    - {column: "pct_foreign_{year}", title: "Foreign nationality {year} (%)", ramp: viridis, decimals: 1}
+    - {column: "pct_edu_lte_lower_secondary_{year}", title: "Adults with lower-secondary studies or less {year} (%)", ramp: viridis, decimals: 1}
+    - {column: area_residential_m2_per_ha, title: "Residential floor area (m²/ha)", ramp: ylorrd}
+    - {column: built_area_m2_per_ha, title: "Built floor area (m²/ha)", ramp: ylorrd}
+    - {column: footprint_m2_per_ha, title: "Built footprint (m²/ha)", ramp: ylorrd}
+    - {column: floors_wmean, title: "Floors above ground", ramp: blues, decimals: 1}
+    - {column: year_built_wmean, title: "Year of construction", ramp: spectral, grouping: false}
+    - {column: share_residential, title: "Residential buildings", ramp: blues, percent: true}
+    - {column: share_declined_or_ruin, title: "Declined or ruined buildings", ramp: reds, percent: true}
+    - {column: "net_income_per_household_{year}", title: "Net income per household {year} (€)", ramp: viridis}
+    - {column: lst_interpolated_share, title: "LST pixels interpolated", ramp: reds, percent: true}
+    - {column: "heatwave_days_{year}", title: "Heatwave days {year}", ramp: ylorrd, decimals: 1}
+    - {column: "tropical_nights_{year}", title: "Tropical nights {year}", ramp: ylorrd, decimals: 1}
+    - {column: "hi_max_hazardous_days_{year}", title: "Hazardous heat-index days {year}", ramp: reds, decimals: 1}
+    - {column: "cdd_{year}", title: "Cooling degree days {year}", ramp: ylorrd}
+    - {column: "hdd_{year}", title: "Heating degree days {year}", ramp: blues}

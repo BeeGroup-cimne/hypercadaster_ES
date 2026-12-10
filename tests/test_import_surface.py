@@ -10,11 +10,19 @@ PUBLIC = ["download", "merge", "ResultsHandle"]
 SUBMODULE_API = {
     "utils": ["get_ine_codes_from_bounding_box", "ine_to_cadaster_codes",
               "municipality_name"],
-    "mergers": ["aggregate_to_grid", "aggregate_to_h3"],
+    "mergers": ["aggregate_to_grid", "aggregate_to_h3", "aggregate_to_network",
+                "street_graph"],
     "energy": ["build_energy_model", "building_archetype", "building_wwr",
                "plot_idf_geometry", "configure", "get_config"],
     "weather": ["get_municipality_weather", "municipality_epw",
                 "weather_statistics", "join_weather"],
+    "aggregation": ["aggregate_and_export", "load_config", "write_qgis_project"],
+    "lst_model": ["fit_pixel_model", "predict", "cross_validate", "screen_dates",
+                  "season_products", "lst_model_for_area", "area_weather", "write_stack"],
+    "lst_fusion": ["Sharpener", "pass_models", "built_fraction",
+                   "modis_stack", "lst_fusion_for_area"],
+    "remote_sensing": ["fill_gaps", "mosaic_surface_indicators", "join_remote_sensing", "download_surface_indicators",
+                       "read_surface_indicators", "building_surface_indicators"],
 }
 
 
@@ -49,5 +57,5 @@ def test_all_matches_module_attrs():
 
 def test_submodules_importable():
     for sub in ("mergers", "utils", "building_inference", "downloaders",
-                "interoperability", "energy", "weather", "social"):
+                "interoperability", "energy", "weather", "social", "remote_sensing"):
         assert hasattr(hc, sub)

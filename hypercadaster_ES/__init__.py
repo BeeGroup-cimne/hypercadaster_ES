@@ -20,13 +20,15 @@ Examples:
 
 # Minimal top-level API. Everything else is reached through the submodules
 # (e.g. hc.utils.ine_to_cadaster_codes, hc.mergers.aggregate_to_grid,
-# hc.energy.build_energy_model, hc.weather.municipality_epw).
+# hc.energy.build_energy_model, hc.weather.municipality_epw,
+# hc.remote_sensing.aggregate_to_h3).
 from .functions import download, merge
 from ._db import ResultsHandle
 from . import (mergers, utils, building_inference, downloaders, interoperability,
-               energy, weather, social, topology, reporting)
+               energy, weather, social, topology, reporting, remote_sensing,
+               aggregation, lst_model, lst_fusion)
 
-__version__ = "1.4.12"
+__version__ = "1.5.0"
 __author__ = "Jose Manuel Broto Vispe"
 __email__ = "jmbroto@cimne.upc.edu"
 
@@ -38,6 +40,8 @@ __all__ = [
     # Top-level API
     "download", "merge", "ResultsHandle",
     # Submodules (this order drives the API-docs index)
-    "downloaders", "energy", "interoperability", "mergers", "reporting", "social",
-    "topology", "utils", "weather",
+    "aggregation", "downloaders", "energy", "interoperability", "lst_fusion", "lst_model",
+    "mergers",
+    "remote_sensing", "reporting",
+    "social", "topology", "utils", "weather",
 ]

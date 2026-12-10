@@ -4,7 +4,7 @@ A comprehensive Python library for downloading, processing, and analyzing Spanis
 
 [![Python Version](https://img.shields.io/badge/python-3.12+-blue.svg)](https://python.org)
 [![License](https://img.shields.io/badge/license-EUPL%20v1.2-blue.svg)](https://joinup.ec.europa.eu/collection/eupl/eupl-text-eupl-12)
-[![Version](https://img.shields.io/badge/version-1.4.12-green.svg)](https://github.com/BeeGroup-cimne/hypercadaster_ES)
+[![Version](https://img.shields.io/badge/version-1.5.0-green.svg)](https://github.com/BeeGroup-cimne/hypercadaster_ES)
 
 ## 🎯 Overview
 
@@ -15,6 +15,7 @@ A comprehensive Python library for downloading, processing, and analyzing Spanis
 - 🏘️ **Comprehensive Cadastral Data Access**: Download building and parcel data from the Spanish Cadastre, and nationwide address points from CartoCiudad (CNIG)
 - 🗺️ **Multi-source Data Integration**: Merge with census tracts, postal codes, elevation models, and OpenStreetMap data
 - 🧮 **Socioeconomic Enrichment**: INE indicators via `social_ES` (income atlas, population, education, dwelling stock & tenure, empty & secondary dwellings, rental & housing prices, electricity) joined per building, plus per-building Essential-Characteristics downscaling
+- 🛰️ **Satellite Surface Indicators**: Summer NDVI (Sentinel-2) and land surface temperature (Landsat 8/9) per building and its surroundings via `merge(remote_sensing_layer=True)` (through [greenshadow](https://github.com/BeeGroup-cimne/greenshadow)), aggregated to square grids, H3 hexagons and street networks ([city2graph](https://city2graph.net))
 - 🌦️ **Weather Enrichment**: Annual ERA5-Land climate indicators per building (heating/cooling degree days, precipitation, solar irradiation, temperature, humidity, wind) via `merge(weather_layer=True)`, gathered from the Copernicus analysis-ready (ARCO) Zarr stores
 - 🏗️ **Advanced Building Analysis**: Geometric inference, floor footprint calculation, building space classification, shadow analysis
 - 📊 **Orientation & Environmental Analysis**: Building orientation analysis, street relationships, shadow calculations, terrain analysis
@@ -30,6 +31,7 @@ A comprehensive Python library for downloading, processing, and analyzing Spanis
 
 ### Library Reference
 - [**Energy Model & Scenarios**](docs/energy-model.md) - How the EnergyPlus model is built, the occupant-behaviour model, and the scenarios
+- [**Land Surface Temperature Models**](docs/lst-model.md) - How the satellite NDVI / LST layer, the per-pixel LST model at the Landsat overpass and the MODIS afternoon / evening / night fusion are computed and validated
 - [**Library Structure**](docs/library-structure.md) - Module overview and key entry points
 - [**Visualisation**](docs/visualisation.md) - Every plot the library draws, with figures: maps, terrain, wall types, thermal zones, shadows, the 3-D views and the scenario report
 - [**Data Sources & Coverage**](docs/data-sources-coverage.md) - Available datasets and geographic coverage
@@ -103,6 +105,7 @@ For detailed installation instructions and advanced examples, see [Installation 
 - **Energy Simulation Ready**: Export formats compatible with building energy simulation tools (EnergyPlus IDF via hc.energy.build_energy_model)
 - **POI Proximity Analysis**: Points of interest from OpenStreetMap with distance-based indicators
 - **Socioeconomic Layer**: INE indicators via `social_ES` joined at the finest geographic level (`merge(social_ES_layer=True)`), each figure taken from a single source dataset, with `ec__*` Essential-Characteristics downscaling when CAT files are used
+- **Satellite Layer**: NDVI and land surface temperature on one 10 m raster per municipality (`merge(remote_sensing_layer=True)` → `rs__*`), plus pixel aggregations to grid / H3 / street network (`hc.remote_sensing`); ERA5-Land-driven LST models for the season, its heatwave days and its hottest day at the Landsat overpass (`hc.lst_model`) and in the afternoon, evening and night from MODIS (`hc.lst_fusion`)
 - **Weather Layer**: Annual ERA5-Land climate indicators per building (`merge(weather_layer=True)`) — degree days, precipitation, irradiation, temperature, humidity, wind — via the Copernicus analysis-ready (ARCO) Zarr stores with `cdsapi` fallback
 - **Commercial Premises Analysis**: Barcelona-specific ground floor commercial data
 
@@ -132,4 +135,4 @@ This project is licensed under the **EUPL v1.2**. See the [license](https://join
 
 *hypercadaster_ES - Built with ❤️ for the Spanish urban analysis and building research community*
 
-*Last updated: December 2026 | Version 1.4.12*
+*Last updated: December 2026 | Version 1.5.0*

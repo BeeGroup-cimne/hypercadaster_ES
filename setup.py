@@ -3,7 +3,7 @@ from setuptools import find_packages, setup
 
 HERE = pathlib.Path(__file__).parent
 
-VERSION = "1.4.12"
+VERSION = "1.5.0"
 PACKAGE_NAME = "hypercadaster_es"
 AUTHOR = "Jose Manuel Broto Vispe"
 AUTHOR_EMAIL = "jmbroto@cimne.upc.edu"
@@ -19,7 +19,7 @@ INSTALL_REQUIRES = [
     "numpy>=1.24,<3.0",
     "scipy>=1.10,<2.0",
     "pandas>=2.1,<3.0",
-    "polars>=1.0,<2.0",
+    "polars>=1.21,<2.0",  # rolling_min(min_samples=...)
     "scikit-learn>=1.3,<2.0",
     "joblib>=1.3",
     "threadpoolctl>=3.3",
@@ -61,6 +61,7 @@ INSTALL_REQUIRES = [
     "xarray>=2024.1",  # (Apache-2.0)
     "cfgrib>=0.9.10",  # GRIB engine for xarray; pulls eccodes (Apache-2.0)
     "pvlib>=0.11",  # solar position / irradiance (BSD-3)
+    "pythermalcomfort>=4.0",  # heat index (Lu & Romps) for the heat-stress counts (MIT)
 
     # --- Web / HTTP ---
     "requests>=2.33,<3.0",
@@ -102,8 +103,10 @@ INSTALL_REQUIRES = [
 
     # --- Socioeconomic INE datasets (EUPL-1.2) ---
     # 1.0.3 emits the Essential-Characteristics variables already translated to
-    # English snake_case and adds the dwellings / empty-and-secondary censuses.
-    "social_ES>=1.0.5",
+    # English snake_case and adds the dwellings / empty-and-secondary censuses;
+    # 1.0.6 reads the cached censuses without contacting www.ine.es (before, an
+    # INE outage lost the population/education/essential-characteristics layers).
+    "social_ES>=1.0.6",
 ]
 
 
@@ -121,7 +124,7 @@ setup(
     include_package_data=True,
     package_data={
         'hypercadaster_es': ['cached_files/*.xlsx'],
-        'hypercadaster_ES': ['energy_config.yaml'],
+        'hypercadaster_ES': ['energy_config.yaml', 'aggregation_config.yaml'],
     },
     license_files=("LICENSE",),
     install_requires=INSTALL_REQUIRES,
@@ -139,6 +142,12 @@ setup(
     keywords="cadastral data, geospatial, spain, gis, real estate",
     extras_require={
         "dev": ["black>=24.0", "ruff>=0.4", "pytest>=7.0", "pytest-cov>=4.0", "pdoc>=14.0"],
+        # Satellite NDVI / LST layer (greenshadow is EUPL-1.2 and needs GDAL;
+        # its satellite extra brings pystac-client, planetary-computer, odc-stac,
+        # rioxarray: MIT/Apache-2.0).
+        "remote_sensing": ["greenshadow[satellite]>=1.4.0"],
+        # H3 and street-network aggregations (h3: Apache-2.0, city2graph: BSD-3).
+        "aggregation": ["h3>=4.0", "city2graph>=1.2"],
         # "pdal": ["pdal>=3.0"],  # if/when you wire PDAL features
     },
 )

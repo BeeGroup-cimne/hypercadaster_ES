@@ -1,0 +1,996 @@
+"""Aggregate a merged building frame, and the satellite NDVI / LST, onto a
+square grid and H3 cells; export a GeoPackage and a styled QGIS project.
+
+What is aggregated is set in a YAML file (default: the packaged
+``aggregation_config.yaml``; see :func:`load_config`):
+
+- **buildings**: per-building columns and how each is aggregated per cell
+  (``sum``, ``mean``, ``median``, ``min``, ``max``, ``std``, ``count``,
+  ``nunique``, ``mode``, ``sum_per_ha``, an area-``weight``-ed mean, or the
+  ``share`` of buildings with some ``values``). Columns may carry a ``{year}``
+  placeholder (``so__net_income_per_household_{year}``) and ``derived`` columns
+  can be computed first from a pandas expression. **An entry whose column is
+  not in the frame is skipped** (and listed in the ``aggregation_columns``
+  table of the GeoPackage), so one file serves frames with and without the
+  optional layers.
+- **satellite**: which statistics of the NDVI / LST raster
+  (:mod:`hypercadaster_ES.remote_sensing`) to keep. Cell values come from the
+  **pixels**, not from the buildings, after interpolating the pixels with no
+  clear observation (:func:`hypercadaster_ES.remote_sensing.fill_gaps`), so
+  every cell gets a value, with or without buildings.
+- **tessellations**, **cells** and **qgis**: the grids, which cells to keep,
+  and the maps of the QGIS project.
+
+Cell ids are absolute: ``"{floor(x/size)}_{floor(y/size)}"`` in the frame's
+metric CRS for the grid and the H3 index for hexagons, so the building and
+satellite aggregations of a cell join, and the same cell keeps its id across
+runs and municipalities.
+
+Entry point: :func:`aggregate_and_export`.
+"""
+
+import fnmatch
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+import numpy as np
+import pandas as pd
+import geopandas as gpd
+import shapely
+import yaml
+from shapely.geometry import Polygon
+
+from hypercadaster_ES import utils
+
+CONFIG_PATH = os.path.join(os.path.dirname(__file__), "aggregation_config.yaml")
+"""The packaged default aggregation config."""
+
+_BUILDER = os.path.join(os.path.dirname(__file__), "_qgis_builder.py")
+_NUMERIC_OPS = {"sum", "mean", "median", "min", "max", "std", "sum_per_ha"}
+_ALL_OPS = _NUMERIC_OPS | {"count", "nunique", "mode", "share"}
+#: What a cell without buildings gets, per entry (``empty``): ``zero`` (it has
+#: no dwellings, no residents...: amounts), ``null`` (a mean of nothing: income,
+#: floors, year of construction, shares) or ``interpolate`` (a field that exists
+#: everywhere, e.g. the climate: linear between the cells with buildings).
+_EMPTY = {"zero", "null", "interpolate"}
+_EMPTY_DEFAULT = {"sum": "zero", "sum_per_ha": "zero", "count": "zero"}
+_YEAR = re.compile(r"(19|20)\d{2}")
+
+
+# --------------------------------------------------------------------------- #
+# Config
+# --------------------------------------------------------------------------- #
+def load_config(path=None):
+    """Read an aggregation config (YAML); ``None`` reads the packaged
+    ``aggregation_config.yaml``. A dict is returned as is."""
+    if isinstance(path, dict):
+        return path
+    with open(path or CONFIG_PATH, encoding="utf-8") as fh:
+        return yaml.safe_load(fh) or {}
+
+
+def _year_columns(columns, pattern):
+    """``{year: column}`` for the columns matching ``pattern`` with ``{year}``
+    standing for a 4-digit year (and ``*`` / ``?`` as shell wildcards)."""
+    rx = re.compile("^" + re.escape(pattern).replace(r"\{year\}", r"(?P<year>\d{4})")
+                    .replace(r"\*", ".*").replace(r"\?", ".") + "$")
+    out = {}
+    for c in columns:
+        m = rx.match(str(c))
+        if m:
+            out[int(m.group("year"))] = c
+    return out
+
+
+def _is_listlike(series):
+    sample = series.dropna().head(200)
+    return bool(len(sample)) and sample.map(
+        lambda v: isinstance(v, (list, tuple, dict, set, np.ndarray, bytes, bytearray))).any()
+
+
+_YEAR_TOKEN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\{year\}[A-Za-z0-9_]*")
+
+
+def _expand_year(expr, columns):
+    """``expr`` with its ``{year}`` columns set to the latest year all of them
+    have (``None`` when there is none)."""
+    tokens = set(_YEAR_TOKEN.findall(str(expr)))
+    if not tokens:
+        return str(expr)
+    common = None
+    for t in tokens:
+        ys = set(_year_columns(columns, t))
+        common = ys if common is None else common & ys
+    if not common:
+        return None
+    return str(expr).replace("{year}", str(max(common)))
+
+
+def add_derived_columns(frame, derived):
+    """Evaluate the ``derived`` ``{name: pandas expression}`` entries on
+    ``frame`` (``{year}`` in a column name: the latest year its columns share).
+    Returns ``(frame, skipped)``, ``skipped`` mapping each name that could not
+    be computed (e.g. a referenced column is absent) to the reason."""
+    skipped = {}
+    for name, expr in (derived or {}).items():
+        expanded = _expand_year(expr, frame.columns)
+        if expanded is None:
+            skipped[name] = f"derived '{expr}': no year with all its columns"
+            continue
+        expr = expanded
+        try:
+            frame[name] = pd.to_numeric(frame.eval(str(expr), engine="python"), errors="coerce")
+        except Exception as exc:  # noqa: BLE001 - a missing input skips the entry
+            skipped[name] = f"derived '{expr}': {type(exc).__name__}: {exc}"
+    return frame, skipped
+
+
+def resolve_building_specs(frame, entries, years="latest"):
+    """Match the config's ``buildings`` entries to the frame's columns.
+
+    Returns ``(specs, skipped)``: ``specs`` is a list of dicts ``{name, column,
+    agg, weight, values, empty}`` ready for :func:`aggregate_buildings`;
+    ``skipped`` lists ``(entry, reason)`` for the entries with no usable column.
+    """
+    specs, skipped = [], []
+    cols = list(frame.columns)
+    for entry in entries or []:
+        entry = {"column": entry} if isinstance(entry, str) else dict(entry)
+        pattern = str(entry.get("column", ""))
+        agg = str(entry.get("agg", "mean"))
+        if agg not in _ALL_OPS:
+            skipped.append((pattern, f"unknown agg '{agg}'"))
+            continue
+        empty = str(entry.get("empty", _EMPTY_DEFAULT.get(agg, "null")))
+        if empty not in _EMPTY:
+            skipped.append((pattern, f"unknown empty '{empty}' (zero, null or interpolate)"))
+            continue
+        if "{year}" in pattern:
+            found = _year_columns(cols, pattern)
+            if not found:
+                skipped.append((pattern, "no column in the frame"))
+                continue
+            entry_years = entry.get("years", years)
+            chosen = (sorted(found) if entry_years == "all"
+                      else [max(found)] if entry_years == "latest"
+                      else [y for y in sorted(found) if y in set(map(int, entry_years))])
+            matches = [found[y] for y in chosen]
+        elif any(ch in pattern for ch in "*?"):
+            matches = [c for c in cols if fnmatch.fnmatchcase(str(c), pattern)]
+        else:
+            matches = [pattern] if pattern in frame.columns else []
+        if not matches:
+            skipped.append((pattern, "no column in the frame"))
+            continue
+        weight = entry.get("weight")
+        if weight and weight not in frame.columns:
+            skipped.append((pattern, f"weight column '{weight}' not in the frame"))
+            continue
+        for col in matches:
+            if _is_listlike(frame[col]):
+                skipped.append((col, "list/dict-valued column"))
+                continue
+            if agg in _NUMERIC_OPS and pd.to_numeric(frame[col], errors="coerce").notna().sum() == 0 \
+                    and frame[col].notna().any():
+                skipped.append((col, f"not numeric, cannot '{agg}'"))
+                continue
+            if agg == "share":
+                values = entry.get("values")
+                if values is None:
+                    skipped.append((col, "'share' needs 'values'"))
+                    continue
+                values = values if isinstance(values, list) else [values]
+                default = f"share_{_slug(col)}_{'_'.join(_slug(v) for v in values)}"
+                name = entry.get("name", default)
+                specs.append({"name": name, "column": col, "agg": agg, "values": values,
+                              "empty": empty})
+                continue
+            suffix = "wmean" if (agg == "mean" and weight) else agg
+            name = entry.get("name") if len(matches) == 1 else None
+            if name and "{year}" in name:
+                y = _YEAR.search(str(col))
+                name = name.replace("{year}", y.group(0) if y else "")
+            specs.append({"name": name or f"{col}_{suffix}", "column": col, "agg": agg,
+                          "weight": weight, "empty": empty})
+    return specs, skipped
+
+
+def _slug(v):
+    return re.sub(r"[^0-9a-zA-Z]+", "_", str(v)).strip("_").lower()
+
+
+# --------------------------------------------------------------------------- #
+# Cells
+# --------------------------------------------------------------------------- #
+def grid_cell_ids(xs, ys, cell_size_m):
+    """Absolute square-grid ids ``"{floor(x/size)}_{floor(y/size)}"``."""
+    ix = np.floor(np.asarray(xs) / cell_size_m).astype(np.int64)
+    iy = np.floor(np.asarray(ys) / cell_size_m).astype(np.int64)
+    return np.char.add(np.char.add(ix.astype(str), "_"), iy.astype(str))
+
+
+def grid_cell_geometries(ids, cell_size_m):
+    """Square polygons of :func:`grid_cell_ids` ids (in their metric CRS)."""
+    ij = np.array([s.split("_") for s in ids], dtype=np.int64).reshape(-1, 2)
+    x0, y0 = ij[:, 0] * cell_size_m, ij[:, 1] * cell_size_m
+    return shapely.box(x0, y0, x0 + cell_size_m, y0 + cell_size_m)
+
+
+def h3_cell_ids(xs, ys, crs, resolution):
+    """H3 indexes of points given in ``crs``."""
+    import h3
+    import pyproj
+    lon, lat = pyproj.Transformer.from_crs(crs, "EPSG:4326", always_xy=True).transform(
+        np.asarray(xs), np.asarray(ys))
+    return np.array([h3.latlng_to_cell(a, b, resolution) for a, b in zip(lat.tolist(), lon.tolist())],
+                    dtype=object)
+
+
+def h3_cell_geometries(ids, crs):
+    """Hexagon polygons of H3 ids, in ``crs``."""
+    import h3
+    geoms = [Polygon([(x, y) for y, x in h3.cell_to_boundary(h)]) for h in ids]
+    return gpd.GeoSeries(geoms, crs="EPSG:4326").to_crs(crs).values
+
+
+# --------------------------------------------------------------------------- #
+# Building aggregation
+# --------------------------------------------------------------------------- #
+def building_cell_overlaps(geoms, kind, arg, crs):
+    """Every (building, cell) pair whose footprint and cell overlap.
+
+    Parameters
+    ----------
+    geoms : array of shapely geometries
+        Footprints, in ``crs`` (metric).
+    kind, arg : "grid" and the cell size (m), or "h3" and the resolution.
+
+    Returns
+    -------
+    pandas.DataFrame
+        ``row`` (position in ``geoms``), ``cell`` (:func:`grid_cell_ids` /
+        :func:`h3_cell_ids` id), ``area`` (m² of the footprint in the cell) and
+        ``frac`` (that area over the footprint's; 1 over a building's cells). A
+        footprint without area (a point, a line) goes whole to the cell of its
+        centroid, with ``area`` 0.
+    """
+    geoms = np.asarray(geoms, dtype=object)
+    n = len(geoms)
+    full = shapely.area(geoms)
+    b = shapely.bounds(geoms)
+    if kind == "grid":
+        size = float(arg)
+        ix0 = np.floor(b[:, 0] / size).astype(np.int64)
+        iy0 = np.floor(b[:, 1] / size).astype(np.int64)
+        ix1 = np.maximum(np.ceil(b[:, 2] / size).astype(np.int64) - 1, ix0)
+        iy1 = np.maximum(np.ceil(b[:, 3] / size).astype(np.int64) - 1, iy0)
+        nx, ny = ix1 - ix0 + 1, iy1 - iy0 + 1
+        cnt = nx * ny
+        rows = np.repeat(np.arange(n), cnt)
+        off = np.arange(cnt.sum()) - np.repeat(np.cumsum(cnt) - cnt, cnt)
+        cx = np.repeat(ix0, cnt) + off % np.repeat(nx, cnt)
+        cy = np.repeat(iy0, cnt) + off // np.repeat(nx, cnt)
+        cells = shapely.box(cx * size, cy * size, (cx + 1) * size, (cy + 1) * size)
+        ids = np.char.add(np.char.add(cx.astype(str), "_"), cy.astype(str))
+    else:
+        import h3
+        res = int(arg)
+        centre = shapely.centroid(geoms)
+        home = h3_cell_ids(shapely.get_x(centre), shapely.get_y(centre), crs, res)
+        # Rings enough to reach the farthest bounding-box corner from the centre.
+        edge = h3.average_hexagon_edge_length(res, unit="m")
+        reach = np.hypot(np.maximum(b[:, 2] - shapely.get_x(centre), shapely.get_x(centre) - b[:, 0]),
+                         np.maximum(b[:, 3] - shapely.get_y(centre), shapely.get_y(centre) - b[:, 1]))
+        k = np.ceil(reach / (np.sqrt(3) * edge)).astype(int) + 1
+        disks = [h3.grid_disk(h, int(kk)) for h, kk in zip(home, k)]
+        cnt = np.array([len(d) for d in disks])
+        rows = np.repeat(np.arange(n), cnt)
+        ids = np.array([h for d in disks for h in d], dtype=object)
+        uniq, inv = np.unique(ids, return_inverse=True)
+        cells = np.asarray(h3_cell_geometries(uniq, crs), dtype=object)[inv]
+    area = shapely.area(shapely.intersection(geoms[rows], cells))
+    keep = area > 1e-6
+    out = pd.DataFrame({"row": rows[keep], "cell": ids[keep], "area": area[keep]})
+    # Footprints without area: whole, to the cell of their centroid.
+    flat = np.flatnonzero(~(full > 0))
+    if len(flat):
+        c = shapely.centroid(geoms[flat])
+        cid = (grid_cell_ids(shapely.get_x(c), shapely.get_y(c), float(arg)) if kind == "grid"
+               else h3_cell_ids(shapely.get_x(c), shapely.get_y(c), crs, int(arg)))
+        out = pd.concat([out[~out["row"].isin(flat)],
+                         pd.DataFrame({"row": flat, "cell": cid, "area": 0.0})], ignore_index=True)
+    tot = out.groupby("row")["area"].transform("sum")
+    out["frac"] = np.where(tot > 0, out["area"] / tot.where(tot > 0, 1.0), 1.0)
+    return out
+
+
+def _weighted_median(key, x, w):
+    d = pd.DataFrame({"k": key, "x": x, "w": w}).dropna()
+    d = d[d["w"] > 0].sort_values(["k", "x"])
+    cw = d.groupby("k")["w"].cumsum()
+    half = d.groupby("k")["w"].transform("sum") / 2
+    return d[cw >= half].groupby("k")["x"].first()
+
+
+def aggregate_buildings(frame, overlaps, specs):
+    """Aggregate ``frame`` rows per cell with the resolved ``specs``.
+
+    ``overlaps`` is :func:`building_cell_overlaps`'s table, so a building whose
+    footprint spans several cells counts in each **by the share of its footprint
+    there**: amounts (``sum``, ``sum_per_ha``, ``count``) are split by that share,
+    means and ``share`` are weighted by the footprint area in the cell (times the
+    entry's ``weight`` share, e.g. its dwellings there), ``median`` / ``std`` /
+    ``mode`` are area-weighted, ``min`` / ``max`` / ``nunique`` take every
+    building touching the cell. An array of one cell id per row instead assigns
+    each building whole, with equal weights.
+
+    Returns a DataFrame indexed by cell id with ``n_buildings`` (buildings
+    touching the cell) and one column per spec (``sum_per_ha`` holds the plain
+    sum here; :func:`aggregate_and_export` divides by the cell area).
+    """
+    if not isinstance(overlaps, pd.DataFrame):
+        keys = np.asarray(overlaps)
+        overlaps = pd.DataFrame({"row": np.arange(len(keys)), "cell": keys,
+                                 "area": 1.0, "frac": 1.0})
+    r = overlaps["row"].to_numpy()
+    keys = pd.Series(overlaps["cell"].to_numpy(), name="__cell")
+    a = pd.Series(overlaps["area"].to_numpy(dtype=float))
+    a = a.where(a > 0, 1e-9)                      # footprints without area: tiny weight
+    f = pd.Series(overlaps["frac"].to_numpy(dtype=float))
+    out = pd.DataFrame({"n_buildings": keys.groupby(keys).size()})
+    for spec in specs:
+        raw = frame[spec["column"]].to_numpy()[r]
+        agg = spec["agg"]
+        if agg in _NUMERIC_OPS:
+            x = pd.to_numeric(pd.Series(raw), errors="coerce")
+            ok = x.notna()
+            if agg in ("sum", "sum_per_ha"):
+                res = (x * f).groupby(keys).sum(min_count=1)
+            elif agg == "mean":
+                if spec.get("weight"):
+                    w = pd.to_numeric(pd.Series(frame[spec["weight"]].to_numpy()[r]),
+                                      errors="coerce") * f
+                else:
+                    w = a.copy()
+                w = w.where(ok)
+                num = (x * w).groupby(keys).sum(min_count=1)
+                den = w.groupby(keys).sum(min_count=1)
+                res = num / den.where(den > 0)
+            elif agg == "median":
+                res = _weighted_median(keys, x, a.where(ok))
+            elif agg == "std":
+                w = a.where(ok)
+                den = w.groupby(keys).sum(min_count=1)
+                m = (x * w).groupby(keys).sum(min_count=1) / den.where(den > 0)
+                dev = (x - keys.map(m)) ** 2 * w
+                res = np.sqrt(dev.groupby(keys).sum(min_count=1) / den.where(den > 0))
+            else:                                   # min, max
+                res = x.groupby(keys).agg(agg)
+        elif agg == "count":
+            res = (pd.Series(raw).notna().astype(float) * f).groupby(keys).sum()
+        elif agg == "nunique":
+            res = pd.Series(raw).groupby(keys).nunique()
+        elif agg == "mode":
+            d = pd.DataFrame({"k": keys, "v": raw, "w": a}).dropna(subset=["v"])
+            tot = d.groupby(["k", "v"])["w"].sum().reset_index()
+            res = tot.sort_values("w").groupby("k")["v"].last()
+        elif agg == "share":
+            v = pd.Series(raw)
+            hit = v.astype(str).isin([str(val) for val in spec["values"]]).astype(float)
+            w = a.where(v.notna())
+            res = (hit * w).groupby(keys).sum(min_count=1) / w.groupby(keys).sum(min_count=1)
+        out[spec["name"]] = res
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# Main entry
+# --------------------------------------------------------------------------- #
+def _satellite_stats(raster, kind, size_or_res, keep, crs):
+    from hypercadaster_ES import remote_sensing as rs
+    if kind == "grid":
+        sat = rs.aggregate_to_grid(raster, cell_size_m=size_or_res)
+        key = "cell_id"
+    else:
+        sat = rs.aggregate_to_h3(raster, resolution=size_or_res)
+        key = "h3_id"
+    sat = pd.DataFrame(sat.drop(columns="geometry")).set_index(key)
+    stats = keep or list(sat.columns)
+    # A statistic matches a column by its name (n_pixels, green_share) or as
+    # the suffix of a band's statistic (lst_mean, lst_model_heatwave_p90, ...).
+    cols = [c for c in sat.columns if c in stats or any(c.endswith(f"_{s}") for s in stats)]
+    return sat[cols]
+
+
+def _add_bands(raster, paths):
+    """Add the bands of the rasters at ``paths`` to ``raster`` (a
+    read_surface_indicators dict), reprojected onto its grid when needed. A
+    raster tagged ``gap_fill=false`` adds its bands to ``raster["no_gap_fill"]``."""
+    from hypercadaster_ES import remote_sensing as rs
+    from rasterio.warp import reproject, Resampling
+    for p in paths:
+        extra = rs.read_surface_indicators(p)
+        shape = next(iter(raster["bands"].values())).shape
+        if str(extra["tags"].get("gap_fill", "true")).lower() == "false":
+            raster.setdefault("no_gap_fill", []).extend(extra["bands"])
+        for name, a in extra["bands"].items():
+            if a.shape == shape and extra["transform"] == raster["transform"] \
+                    and extra["crs"] == raster["crs"]:
+                raster["bands"][name] = a
+                continue
+            out = np.full(shape, np.nan)
+            reproject(a, out, src_transform=extra["transform"], src_crs=extra["crs"],
+                      dst_transform=raster["transform"], dst_crs=raster["crs"],
+                      src_nodata=np.nan, dst_nodata=np.nan, resampling=Resampling.bilinear)
+            raster["bands"][name] = out
+    return raster
+
+
+def _interpolate_cells(x, y, values, known):
+    """``values`` with every cell but the ``known`` ones replaced by a linear
+    interpolation (Delaunay triangles) between the known cells' centres; beyond
+    their hull, or with fewer than three of them, the nearest known value."""
+    from scipy.interpolate import LinearNDInterpolator, NearestNDInterpolator
+    v = np.asarray(values, dtype=float).copy()
+    k = np.asarray(known, dtype=bool) & np.isfinite(v)
+    tgt = ~k
+    if not k.any() or not tgt.any():
+        return v
+    pts = np.column_stack([x[k], y[k]])
+    out = np.full(int(tgt.sum()), np.nan)
+    if k.sum() >= 3:
+        try:
+            out = LinearNDInterpolator(pts, v[k])(x[tgt], y[tgt])
+        except Exception:  # noqa: BLE001 - collinear points: nearest below
+            pass
+    miss = ~np.isfinite(out)
+    if miss.any():
+        out[miss] = NearestNDInterpolator(pts, v[k])(x[tgt][miss], y[tgt][miss])
+    v[tgt] = out
+    return v
+
+
+def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
+                         satellite_label=None, qgis_python=None, verbose=True,
+                         extra_rasters=None, area=None):
+    """Aggregate ``gdf`` (and the satellite rasters) per the config onto the
+    configured grids, write ``{out_dir}/{name}.gpkg`` and, when PyQGIS is
+    available, ``{out_dir}/{name}.qgz``.
+
+    Parameters
+    ----------
+    gdf : geopandas.GeoDataFrame
+        Merged building frame (``hc.merge``), in a metric CRS (a geographic CRS
+        is handled in EPSG:25831). Each building counts in every cell its
+        footprint overlaps, by the share of the footprint there
+        (:func:`aggregate_buildings`; config ``buildings: assign``).
+    out_dir : str
+        Output folder (created). The GeoPackage, the gap-filled satellite raster
+        and the project sit together, with relative paths, so the folder can be
+        moved.
+    name : str
+        Base name of the outputs.
+    config : str | dict, optional
+        Aggregation config path or dict (default: the packaged one).
+    rasters : str | sequence[str], optional
+        Surface-indicators rasters (:mod:`hypercadaster_ES.remote_sensing`) to
+        aggregate; ``None`` or missing files leave the satellite columns out.
+    extra_rasters : str | sequence[str], optional
+        More rasters whose bands are aggregated with them, e.g. the LST model
+        products (``*_lstmodel.tif``, :mod:`hypercadaster_ES.lst_model`);
+        reprojected onto the surface-indicators grid when needed.
+    area : shapely geometry | geopandas.GeoSeries | geopandas.GeoDataFrame, optional
+        The municipalities' extent (e.g. :func:`hypercadaster_ES.utils.municipality_area`;
+        a geometry is taken in the frame's CRS). Cells without buildings inside it
+        get 0 for the ``empty: zero`` entries (no dwellings there); cells outside
+        it, whose buildings are not in the frame, get NULL. The satellite pixels
+        outside it are dropped (config ``satellite: clip_to_area``), so the
+        cells and rasters follow its outline. ``None``: every cell is treated as
+        inside and the whole raster is kept.
+    satellite_label : str, optional
+        Text for the satellite group of the project (e.g. "summer 2025").
+    qgis_python : str, optional
+        Python interpreter with PyQGIS (default: ``$HC_QGIS_PYTHON`` or
+        ``python3``).
+    verbose : bool, default True
+        Log the skipped config entries.
+
+    Returns
+    -------
+    dict
+        ``{"gpkg": path, "qgis": path or None, "layers": {layer: GeoDataFrame},
+        "skipped": [(entry, reason)], "raster": path or None}``.
+    """
+    from hypercadaster_ES import remote_sensing as rs
+    cfg = load_config(config)
+    os.makedirs(out_dir, exist_ok=True)
+    gpkg = os.path.join(out_dir, f"{name}.gpkg")
+    utils.log_step(f"Aggregating {len(gdf)} buildings onto the configured grids")
+
+    # Buildings: points and the frame restricted to the configured columns.
+    crs = gdf.crs if (gdf.crs is not None and gdf.crs.is_projected) else "EPSG:25831"
+    area_geom = None
+    if area is not None:
+        if isinstance(area, (gpd.GeoSeries, gpd.GeoDataFrame)):
+            area_geom = area.to_crs(crs).geometry.union_all() if area.crs else area.geometry.union_all()
+        else:
+            area_geom = area
+        shapely.prepare(area_geom)
+    geoms = gdf.geometry.to_crs(crs) if gdf.crs != crs else gdf.geometry
+    ok = geoms.notna().to_numpy() & ~geoms.is_empty.to_numpy()
+    frame = pd.DataFrame(gdf.drop(columns=[c for c in gdf.columns
+                                           if isinstance(gdf[c].dtype, gpd.array.GeometryDtype)]))
+    frame = frame.loc[ok].reset_index(drop=True)
+    pts = shapely.centroid(geoms.values[ok])
+    xs, ys = shapely.get_x(pts), shapely.get_y(pts)
+    # Available to the config like any merged column.
+    frame["footprint_area_m2"] = shapely.area(geoms.values[ok])
+
+    bcfg = cfg.get("buildings") or {}
+    frame, skipped_derived = add_derived_columns(frame, bcfg.get("derived"))
+    specs, skipped = resolve_building_specs(frame, bcfg.get("columns"),
+                                            years=bcfg.get("years", "latest"))
+    skipped = [(k, v) for k, v in skipped_derived.items()] + skipped
+    if verbose:
+        for entry, reason in skipped:
+            utils.log_detail(f"aggregation: skipped {entry} ({reason})")
+
+    # Satellite raster: mosaic, gap-fill, keep a copy next to the project.
+    scfg = cfg.get("satellite") or {}
+    raster, raster_out = None, None
+    paths = [rasters] if isinstance(rasters, (str, os.PathLike)) else list(rasters or [])
+    paths = [p for p in paths if p and os.path.exists(p)]
+    if scfg.get("enabled", True) and paths:
+        raster = rs.mosaic_surface_indicators(paths)
+        extra = ([extra_rasters] if isinstance(extra_rasters, (str, os.PathLike))
+                 else list(extra_rasters or []))
+        raster = _add_bands(raster, [p for p in extra if p and os.path.exists(p)])
+        # float32 as on disk: a metropolitan raster with the model and fusion
+        # bands is ~16 bands x 26 M pixels (the statistics upcast per band).
+        raster["bands"] = {k: v.astype("float32", copy=False) for k, v in raster["bands"].items()}
+        gap = scfg.get("gap_fill") or {}
+        if gap.get("enabled", True):
+            raster = rs.fill_gaps(raster, gap.get("max_distance_m", 300),
+                                  gap.get("smoothing_iterations", 0))
+        # Only the pixels inside the municipalities: the cell statistics, the
+        # cells kept and the project's rasters follow their outline.
+        if area_geom is not None and scfg.get("clip_to_area", True):
+            raster = _clip_raster(raster, area_geom, crs)
+        raster_out = os.path.join(out_dir, f"{name}_satellite.tif")
+        _write_raster(raster, raster_out)
+    elif scfg.get("enabled", True):
+        skipped.append(("satellite", "no surface-indicators raster"))
+
+    layers = {}
+    cells_mode = cfg.get("cells", "all")
+    for tcfg in cfg.get("tessellations") or []:
+        if not tcfg.get("enabled", True):
+            continue
+        kind = tcfg.get("type", "grid")
+        if kind == "grid":
+            size = float(tcfg.get("cell_size_m", 100))
+            layer_name = tcfg.get("name", f"grid_{size:g}m")
+            id_col, arg = "cell_id", size
+        elif kind == "h3":
+            try:
+                import h3  # noqa: F401 - the aggregation extra
+            except ImportError:
+                skipped.append((f"tessellation {tcfg.get('name', 'h3')}",
+                                "h3 not installed: pip install 'hypercadaster_ES[aggregation]'"))
+                if verbose:
+                    utils.log_detail("aggregation: H3 layer skipped (h3 not installed: "
+                                     "pip install 'hypercadaster_ES[aggregation]')")
+                continue
+            res = int(tcfg.get("resolution", 10))
+            layer_name = tcfg.get("name", f"h3_r{res}")
+            id_col, arg = "h3_id", res
+        else:
+            skipped.append((f"tessellation {kind}", "unknown type"))
+            continue
+
+        # Each building in the cells its footprint overlaps, by the share of its
+        # footprint in each (``assign: centroid``: whole, in its centroid's cell).
+        if bcfg.get("assign", "footprint") == "centroid":
+            keys = grid_cell_ids(xs, ys, arg) if kind == "grid" else h3_cell_ids(xs, ys, crs, arg)
+            overlaps = pd.DataFrame({"row": np.arange(len(keys)), "cell": keys,
+                                     "area": frame["footprint_area_m2"].to_numpy(), "frac": 1.0})
+        else:
+            overlaps = building_cell_overlaps(geoms.values[ok], kind, arg, crs)
+        table = aggregate_buildings(frame, overlaps, specs)
+        if raster is not None:
+            sat = _satellite_stats(raster, kind, arg, scfg.get("statistics"), crs)
+            how = "outer" if cells_mode == "all" else "left"
+            table = table.join(sat, how=how)
+        table["n_buildings"] = table["n_buildings"].fillna(0).astype(int)
+        ids = table.index.to_numpy()
+        geom = grid_cell_geometries(ids, arg) if kind == "grid" else h3_cell_geometries(ids, crs)
+        layer = gpd.GeoDataFrame(table.reset_index(names=id_col), geometry=geom, crs=crs)
+        layer["cell_area_ha"] = layer.geometry.area / 1e4
+        # Cells without buildings, per entry: 0 inside the area (amounts), NULL
+        # (means of nothing), or interpolated (fields such as the climate).
+        centre = shapely.centroid(layer.geometry.values)
+        cx, cy = shapely.get_x(centre), shapely.get_y(centre)
+        empty = (layer["n_buildings"] == 0).to_numpy()
+        inside = (shapely.contains_xy(area_geom, cx, cy) if area_geom is not None
+                  else np.ones(len(layer), dtype=bool))
+        for spec in specs:
+            col = spec["name"]
+            if spec["empty"] == "zero":
+                layer.loc[empty & inside, col] = 0.0
+                layer.loc[empty & ~inside, col] = np.nan
+            elif spec["empty"] == "interpolate":
+                layer[col] = _interpolate_cells(cx, cy, layer[col], ~empty)
+        for spec in specs:
+            if spec["agg"] == "sum_per_ha":
+                layer[spec["name"]] = layer[spec["name"]] / layer["cell_area_ha"]
+        layers[layer_name] = layer
+        utils.log_detail(f"{layer_name}: {len(layer)} cells, "
+                         f"{int(layer['n_buildings'].gt(0).sum())} with buildings"
+                         + (f", {int(inside.sum())} inside the area" if area_geom is not None else ""))
+
+    # An output with no value in any layer (e.g. its input column is all NaN
+    # because an optional source failed) is not stored either.
+    for spec in list(specs):
+        # Judged on the cells with buildings: the others hold the 0 fill.
+        if all(spec["name"] not in lyr.columns
+               or lyr.loc[lyr["n_buildings"] > 0, spec["name"]].isna().all()
+               for lyr in layers.values()):
+            for lyr in layers.values():
+                lyr.drop(columns=[spec["name"]], errors="ignore", inplace=True)
+            specs.remove(spec)
+            skipped.append((spec["column"], f"no values ({spec['name']})"))
+            if verbose:
+                utils.log_detail(f"aggregation: skipped {spec['name']} (no values)")
+
+    # GeoPackage: one layer per tessellation + the column provenance table.
+    if os.path.exists(gpkg):
+        os.remove(gpkg)
+    for layer_name, layer in layers.items():
+        layer.to_file(gpkg, layer=layer_name, driver="GPKG")
+    provenance = pd.DataFrame(
+        [{"output": s["name"], "source_column": s["column"], "aggregation": s["agg"]
+          + (f" weighted by {s['weight']}" if s.get("weight") else "")
+          + (f" in {s['values']}" if s["agg"] == "share" else "")
+          + {"zero": "; cells without buildings: 0 (NULL outside the area)",
+             "null": "; cells without buildings: NULL",
+             "interpolate": "; cells without buildings: linear interpolation"}[s["empty"]],
+          "status": "aggregated"}
+         for s in specs]
+        + [{"output": "", "source_column": str(k), "aggregation": "", "status": f"skipped: {r}"}
+           for k, r in skipped])
+    import pyogrio
+    pyogrio.write_dataframe(provenance, gpkg, layer="aggregation_columns", driver="GPKG")
+
+    # The footprints themselves, with their own indicators.
+    lcfg = cfg.get("building_layer") or {}
+    building_layer = None
+    if lcfg.get("enabled", True) and lcfg.get("columns"):
+        bname = lcfg.get("name", "buildings")
+        cols = _building_layer_columns(frame, lcfg["columns"])
+        blayer = gpd.GeoDataFrame(frame[cols].copy(), geometry=geoms.values[ok], crs=crs)
+        for c in cols:  # GeoPackage fields must be scalars
+            if _is_listlike(blayer[c]):
+                blayer[c] = blayer[c].map(lambda v: None if v is None else str(v))
+        if area_geom is not None:
+            pts = shapely.centroid(blayer.geometry.values)
+            blayer = blayer[shapely.contains_xy(area_geom, shapely.get_x(pts), shapely.get_y(pts))]
+        blayer.to_file(gpkg, layer=bname, driver="GPKG")
+        building_layer = (bname, blayer, lcfg.get("maps") or [])
+        utils.log_detail(f"{bname}: {len(blayer)} footprints, {len(cols)} columns")
+
+    qgz = None
+    qcfg = cfg.get("qgis") or {}
+    if qcfg.get("enabled", True) and layers:
+        qgz = write_qgis_project(out_dir, name, layers, raster_out, crs, qcfg,
+                                 satellite_label=satellite_label, qgis_python=qgis_python,
+                                 building_columns={s["name"]: s["empty"] for s in specs},
+                                 building_layer=building_layer)
+    return {"gpkg": gpkg, "qgis": qgz, "layers": layers, "skipped": skipped, "raster": raster_out}
+
+
+def _building_layer_columns(frame, patterns):
+    """The frame's columns matching ``patterns`` (plain names, ``{year}`` = the
+    latest year, ``*`` / ``?`` wildcards), in order, without duplicates."""
+    out = []
+    for pat in patterns:
+        pat = str(pat)
+        if "{year}" in pat:
+            found = _year_columns(frame.columns, pat)
+            matches = [found[max(found)]] if found else []
+        elif any(ch in pat for ch in "*?"):
+            matches = [c for c in frame.columns if fnmatch.fnmatchcase(str(c), pat)]
+        else:
+            matches = [pat] if pat in frame.columns else []
+        out += [c for c in matches if c not in out]
+    return out
+
+
+def _clip_raster(raster, area, crs):
+    """``raster`` (read_surface_indicators dict) with NaN outside ``area`` (a
+    geometry in ``crs``, reprojected to the raster's CRS when they differ)."""
+    from rasterio import features
+    if str(raster["crs"]) != str(gpd.GeoSeries([], crs=crs).crs):
+        area = gpd.GeoSeries([area], crs=crs).to_crs(raster["crs"]).iloc[0]
+    shape = next(iter(raster["bands"].values())).shape
+    inside = features.rasterize([(area, 1)], out_shape=shape, transform=raster["transform"],
+                                fill=0, dtype="uint8").astype(bool)
+    out = dict(raster)
+    out["bands"] = {k: np.where(inside, v, np.nan) for k, v in raster["bands"].items()}
+    if "interpolated" in raster:
+        out["interpolated"] = {k: v & inside for k, v in raster["interpolated"].items()}
+    return out
+
+
+def _write_raster(raster, path):
+    import rasterio
+    bands = raster["bands"]
+    arr = np.stack([b.astype("float32") for b in bands.values()])
+    with rasterio.open(path, "w", driver="GTiff", height=arr.shape[1], width=arr.shape[2],
+                       count=len(bands), dtype="float32", crs=raster["crs"],
+                       transform=raster["transform"], nodata=np.nan, compress="deflate",
+                       tiled=True) as dst:
+        dst.write(arr)
+        for i, n in enumerate(bands, start=1):
+            dst.set_band_description(i, n)
+
+
+# --------------------------------------------------------------------------- #
+# QGIS project
+# --------------------------------------------------------------------------- #
+def _jenks_breaks(values, k, max_sample=1500):
+    """Fisher-Jenks natural breaks (exact dynamic programme on the sorted values,
+    on an evenly spaced sample of at most ``max_sample`` of them, as QGIS does)."""
+    v = np.sort(np.asarray(values, dtype=float))
+    if len(v) > max_sample:
+        v = v[np.linspace(0, len(v) - 1, max_sample).round().astype(int)]
+    n = len(v)
+    k = min(k, n)
+    c1, c2 = np.concatenate([[0], np.cumsum(v)]), np.concatenate([[0], np.cumsum(v * v)])
+
+    def ssd(i, j):  # sum of squared deviations of v[i:j] (vectorised over i)
+        m = j - i
+        s = c1[j] - c1[i]
+        return (c2[j] - c2[i]) - s * s / m
+
+    cost = ssd(np.zeros(n, dtype=int), np.arange(1, n + 1))  # one class over v[:j]
+    back = []
+    for _ in range(1, k):
+        new = np.full(n, np.inf)
+        arg = np.zeros(n, dtype=int)
+        for j in range(1, n + 1):
+            i = np.arange(1, j)  # last class v[i:j], previous ones v[:i]
+            if len(i) == 0:
+                continue
+            tot = cost[i - 1] + ssd(i, j)
+            b = int(np.argmin(tot))
+            new[j - 1], arg[j - 1] = tot[b], i[b]
+        back.append(arg)
+        cost = new
+    edges, j = [v[-1]], n
+    for arg in reversed(back):
+        i = arg[j - 1]
+        edges.append(v[i - 1])
+        j = i
+    return [v[0]] + sorted(edges)[:-1] + [v[-1]]
+
+
+def _pretty_breaks(lo, hi, k):
+    """Round-number breaks covering [lo, hi] (R's ``pretty``)."""
+    raw = (hi - lo) / max(k, 1)
+    mag = 10 ** np.floor(np.log10(raw))
+    step = min((s * mag for s in (1, 2, 2.5, 5, 10) if s * mag >= raw), default=10 * mag)
+    start = np.floor(lo / step) * step
+    return list(np.arange(start, hi + step * 0.999, step))
+
+
+def class_breaks(values, method="quantile", classes=7):
+    """Class edges (``classes + 1`` at most, unique, ascending) of ``values``
+    for a graduated map: ``quantile``, ``equal`` interval, ``jenks`` natural
+    breaks or ``pretty`` round numbers. NaNs are ignored; computed here rather
+    than by QGIS, whose classification counts NULLs as 0."""
+    v = np.asarray(pd.to_numeric(pd.Series(values), errors="coerce").dropna(), dtype=float)
+    if len(v) == 0:
+        return []
+    lo, hi = float(v.min()), float(v.max())
+    if lo == hi:
+        return [lo, hi]
+    if method == "equal":
+        edges = list(np.linspace(lo, hi, classes + 1))
+    elif method == "jenks":
+        # An outlier class of a single value has equal edges and vanishes:
+        # ask for one class more until the legend has ``classes`` again.
+        edges, k = _jenks_breaks(v, classes), classes
+        while len(set(edges)) < classes + 1 and k < classes + 3 and len(np.unique(v)) > classes + 1:
+            k += 1
+            more = _jenks_breaks(v, k)
+            if len(set(more)) > classes + 1:
+                break
+            edges = more
+    elif method == "pretty":
+        edges = _pretty_breaks(lo, hi, classes)
+    else:
+        edges = list(np.quantile(v, np.linspace(0, 1, classes + 1)))
+        # Mostly-equal values (a share that is 0 in most cells) collapse the
+        # quantiles into one or two classes: use equal intervals then.
+        if len(set(edges)) < min(classes, 3) + 1:
+            edges = list(np.linspace(lo, hi, classes + 1))
+    edges = sorted(set(float(e) for e in edges))
+    edges[0], edges[-1] = min(edges[0], lo), max(edges[-1], hi)
+    return edges
+
+def find_qgis_python(qgis_python=None):
+    """A Python interpreter that imports ``qgis.core``: ``qgis_python``,
+    ``$HC_QGIS_PYTHON``, or ``python3`` (QGIS's on Linux); ``None`` when none
+    does."""
+    for cand in (qgis_python, os.environ.get("HC_QGIS_PYTHON"), shutil.which("python3"),
+                 "/usr/bin/python3"):
+        if not cand or not os.path.exists(cand):
+            continue
+        try:
+            r = subprocess.run([cand, "-c", "import qgis.core"], capture_output=True,
+                               timeout=60, env={**os.environ, "QT_QPA_PLATFORM": "offscreen"})
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if r.returncode == 0:
+            return cand
+    return None
+
+
+def _map_specs(layer, layer_name, maps, gpkg, building_columns, defaults=None):
+    """The configured ``maps`` of one GeoPackage ``layer`` as builder specs
+    (``defaults``: the project-wide ``classes`` / ``method``)."""
+    defaults = defaults or {}
+    d_classes, d_method = int(defaults.get("classes", 9)), defaults.get("method", "jenks")
+    specs = []
+    for m in maps:
+        col, title = m.get("column"), m.get("title", m.get("column"))
+        if col and "{year}" in col:
+            found = _year_columns(layer.columns, col)
+            if not found:
+                continue
+            year = max(found)
+            col, title = found[year], str(title).replace("{year}", str(year))
+        if col not in layer.columns:
+            continue
+        # A building variable describes only the cells with buildings (it
+        # is NULL or a 0 fill elsewhere): its map draws those cells alone,
+        # through an expression NULL in the others, and its classes come
+        # from their values. The breaks are computed here: QGIS's own
+        # classification counts NULL as 0, and filtering the layers instead
+        # (setSubsetString) breaks the second table of a GeoPackage.
+        kind = (building_columns.get(col) if isinstance(building_columns, dict)
+                else "null" if col in building_columns else None)
+        zero_class = False
+        if kind == "null":
+            expression = f'CASE WHEN "n_buildings" > 0 THEN "{col}" END'
+            values = layer.loc[layer["n_buildings"] > 0, col]
+        else:
+            expression, values = f'"{col}"', layer[col].dropna()
+        values = pd.to_numeric(values, errors="coerce").dropna()
+        # A constant (or empty) variable makes a one-colour map: leave it out.
+        if values.round(6).nunique() < 2:
+            continue
+        classes = int(m.get("classes", d_classes))
+        method = m.get("method", d_method)
+        # Amounts that are 0 in most cells (no dwellings in the fields), or any
+        # variable 0 in at least half of them (interpolated-pixel shares): a
+        # class of its own for 0, the others over the cells that have some.
+        zeros = (values == 0)
+        if (kind == "zero" or zeros.mean() >= 0.5) and zeros.any() and (values > 0).sum() > 1:
+            zero_class, values, classes = True, values[values > 0], max(classes - 1, 2)
+        breaks = class_breaks(values, method, classes)
+        if len(breaks) < 2:
+            continue
+        specs.append({"name": title, "type": "vector", "source": gpkg,
+                      "layer": layer_name, "style": "graduated",
+                      "visible": False,
+                      "params": {"expression": expression, "breaks": breaks,
+                                 "ramp": m.get("ramp", "viridis"),
+                                 "classes": classes,
+                                 "method": method,
+                                 "zero_class": zero_class,
+                                 "unit": m.get("unit", ""), "percent": m.get("percent", False),
+                                 "decimals": m.get("decimals", 0),
+                                 "grouping": m.get("grouping", True),
+                                 "alpha": m.get("alpha", 200)}})
+    return specs
+
+
+def write_qgis_project(out_dir, name, layers, raster_path, crs, qcfg,
+                       satellite_label=None, qgis_python=None, building_columns=(),
+                       building_layer=None):
+    """Write ``{out_dir}/{name}.qgz`` with one group per tessellation (a
+    layer per configured map, the first one visible), the satellite rasters and
+    an OpenStreetMap basemap. ``building_columns`` maps each building output to
+    its ``empty`` rule: ``null`` ones are drawn on the cells with buildings
+    only, ``zero`` ones everywhere with a class of their own for 0 (a set is
+    read as all ``null``). ``building_layer`` = ``(gpkg layer name,
+    GeoDataFrame, maps)`` adds a group of maps of the footprints. Returns the path, or ``None`` (with a log line) when
+    no PyQGIS interpreter is found."""
+    python = find_qgis_python(qgis_python)
+    if python is None:
+        utils.log_detail("aggregation: no Python with PyQGIS found (set HC_QGIS_PYTHON); "
+                         "the GeoPackage opens in QGIS directly, without the styled project")
+        return None
+    qgz = os.path.join(out_dir, f"{name}.qgz")
+    gpkg = os.path.join(out_dir, f"{name}.gpkg")
+    maps = qcfg.get("maps") or []
+    groups = []
+    if raster_path:
+        sat_layers = []
+        import rasterio
+        with rasterio.open(raster_path) as src:
+            names = [d for d in src.descriptions]
+            for band_name, title, ramp in (
+                    ("lst", "Land surface temperature (°C)", "inferno"),
+                    ("ndvi", "NDVI", "rdylgn"),
+                    ("lst_model_heatwave", "LST model: heatwave days (°C, overpass)", "inferno"),
+                    ("lst_model_season", "LST model: season mean (°C, overpass)", "inferno"),
+                    ("lst_model_hottest", "LST model: hottest day (°C, overpass)", "inferno"),
+                    ("lst_model_rmse", "LST model: residual error (°C)", "reds"),
+                    ("lst_afternoon_heatwave", "LST afternoon: heatwave days (°C, MODIS fusion)", "inferno"),
+                    ("lst_evening_heatwave", "LST evening: heatwave days (°C, MODIS fusion)", "inferno"),
+                    ("lst_night_heatwave", "LST night: heatwave days (°C, MODIS fusion)", "inferno"),
+                    ("lst_night_season", "LST night: season mean (°C, MODIS fusion)", "inferno")):
+                if band_name not in names:
+                    continue
+                b = names.index(band_name) + 1
+                a = src.read(b)
+                v = a[np.isfinite(a)]
+                if not v.size:
+                    continue
+                # The project's classes over a sample of the pixels.
+                if v.size > 200_000:
+                    v = np.random.default_rng(0).choice(v, 200_000, replace=False)
+                breaks = class_breaks(v, qcfg.get("method", "jenks"), int(qcfg.get("classes", 9)))
+                if len(breaks) < 2:
+                    continue
+                lo, hi = float(breaks[0]), float(breaks[-1])
+                sat_layers.append({"name": title, "type": "raster", "source": raster_path,
+                                   "style": "pseudocolor", "visible": False,
+                                   "params": {"band": b, "lo": lo, "hi": hi, "ramp": ramp,
+                                              "breaks": breaks,
+                                              "decimals": 2 if band_name == "ndvi" else 1}})
+        groups.append({"name": "Satellite" + (f" ({satellite_label})" if satellite_label else "")
+                               + " - interpolated pixels", "expanded": False,
+                       "exclusive": True, "layers": sat_layers})
+    first_group = True
+    for layer_name, layer in layers.items():
+        specs = _map_specs(layer, layer_name, maps, gpkg, building_columns, qcfg)
+        if specs:
+            specs[0]["visible"] = True
+        groups.append({"name": layer_name, "expanded": first_group, "visible": first_group,
+                       "exclusive": True, "layers": specs})
+        first_group = False
+    if building_layer is not None:
+        bname, blayer, bmaps = building_layer
+        specs = _map_specs(blayer, bname, bmaps, gpkg, {}, qcfg)
+        if specs:
+            specs[0]["visible"] = True
+            groups.insert(0, {"name": f"Buildings ({len(blayer)})", "expanded": False,
+                              "visible": False, "exclusive": True, "layers": specs})
+    groups.append({"name": "Basemap", "expanded": False, "layers": [
+        {"name": "OpenStreetMap", "type": "xyz", "visible": True,
+         "source": "type=xyz&zmin=0&zmax=19&url=https://tile.openstreetmap.org/{z}/{x}/{y}.png"}]})
+    bounds = pd.concat([gpd.GeoSeries(lyr.geometry.values, crs=crs) for lyr in layers.values()]).total_bounds
+    manifest = {"project": qgz, "crs": str(gpd.GeoSeries([], crs=crs).crs.to_string()),
+                "title": qcfg.get("title", name), "extent": [float(v) for v in bounds],
+                "groups": groups}
+    man_path = os.path.join(out_dir, f".{name}_qgis_manifest.json")
+    with open(man_path, "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh, indent=1)
+    r = subprocess.run([python, _BUILDER, man_path], capture_output=True, text=True,
+                       env={**os.environ, "QT_QPA_PLATFORM": "offscreen"}, timeout=600)
+    for line in (r.stderr or "").splitlines():
+        if "warning" in line.lower() or "error" in line.lower():
+            utils.log_detail(f"qgis: {line.strip()}")
+    if r.returncode != 0 or not os.path.exists(qgz):
+        utils.log_detail(f"aggregation: QGIS project not written (exit {r.returncode})")
+        return None
+    os.remove(man_path)
+    utils.log_detail(f"QGIS project: {qgz}")
+    return qgz

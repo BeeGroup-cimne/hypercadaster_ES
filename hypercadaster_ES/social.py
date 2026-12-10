@@ -1000,6 +1000,8 @@ def join_essential_characteristics(gdf, wd, prefix=EC_PREFIX,
               if proportions[v] is not None and not proportions[v].empty]
     release(proportions)
     if not frames:
+        # social_ES (>= 1.0.6) already says which municipalities INE does not
+        # publish the survey for.
         log("essential characteristics: empty result; skipping")
         return gdf
     ec = pd.concat(frames, axis=1)

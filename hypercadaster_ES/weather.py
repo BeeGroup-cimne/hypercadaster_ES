@@ -331,7 +331,9 @@ def _load_ARD(lat_range, lon_range, ym_range, mode="averaged", chunks="geo"):
         lonm = (ds.longitude >= lon_lo - eps) & (ds.longitude <= lon_hi + eps)
         ds = ds.sel(latitude=ds.latitude[latm], longitude=ds.longitude[lonm])
         ds = ds.sel(time=slice(t0, t1))
-        merged = ds if merged is None else xr.merge([merged, ds])
+        # The stores can end at different times: keep the union (the null rows
+        # are dropped by cleaning_pipe below).
+        merged = ds if merged is None else xr.merge([merged, ds], join="outer")
 
     pdf = merged.to_dataframe().reset_index()
     # Rename the ARCO time coordinate so cleaning_pipe maps it exactly like the
@@ -1137,19 +1139,141 @@ def station_timeseries(df, station_lat, station_lon):
     )
 
 
-def weather_statistics(df_station, hdd_base=18.0, cdd_base=21.0, by_month=False):
+# --------------------------------------------------------------------------- #
+# Heat stress (heat index day/night counts, as in CR_BCN_meteo)
+# --------------------------------------------------------------------------- #
+#: Heat-index (°C) above which a day's daylight maximum counts towards a heatwave.
+HEATWAVE_THRESHOLD = 33.0
+#: Daylight heat-index bands (°C) of the US NWS: (name, lower, upper).
+HEAT_INDEX_CATEGORIES = (
+    ("safe", -np.inf, 27.0),
+    ("caution", 27.0, 33.0),
+    ("extreme_caution", 33.0, 41.0),
+    ("hazardous", 41.0, 52.0),
+    ("extreme_hazardous", 52.0, 92.0),
+    ("beyond_human_limit", 92.0, np.inf),
+)
+#: Night-time minimum heat index (°C) above which a night is tropical / torrid / infernal.
+NIGHT_THRESHOLDS = (("tropical_nights", 20.0), ("torrid_nights", 25.0), ("infernal_nights", 30.0))
+_NIGHT_HOURS = set(range(0, 9)) | {21, 22, 23}   # local hours
+_DAY_HOURS = set(range(9, 21))
+_HEAT_INDEX_INTERPOLATOR = None
+
+
+def heat_index(tdb, rh):
+    """Heat index (°C) of air temperature ``tdb`` (°C) and relative humidity
+    ``rh`` (%), vectorised.
+
+    Lu & Romps (2022) extended heat index (``pythermalcomfort.models.heat_index_lu``),
+    tabulated once per process on a 1 °C x 1 % grid (-20..60 °C, 0..100 %) and
+    interpolated, as CR_BCN_meteo does; values outside the grid are extrapolated.
+    """
+    global _HEAT_INDEX_INTERPOLATOR
+    if _HEAT_INDEX_INTERPOLATOR is None:
+        from pythermalcomfort.models import heat_index_lu
+        from scipy.interpolate import RegularGridInterpolator
+        t_grid, rh_grid = np.arange(-20, 61, dtype=float), np.arange(0, 101, dtype=float)
+        T, R = np.meshgrid(t_grid, rh_grid, indexing="ij")
+        hi = np.asarray(heat_index_lu(tdb=T.ravel(), rh=R.ravel(), round_output=False).hi,
+                        dtype=float).reshape(T.shape)
+        _HEAT_INDEX_INTERPOLATOR = RegularGridInterpolator(
+            (t_grid, rh_grid), hi, bounds_error=False, fill_value=None)
+    tdb = np.asarray(tdb, dtype=float)
+    rh = np.clip(np.asarray(rh, dtype=float), 0.0, 100.0)
+    out = np.full(tdb.shape, np.nan)
+    ok = np.isfinite(tdb) & np.isfinite(rh)
+    if ok.any():
+        out[ok] = _HEAT_INDEX_INTERPOLATOR(np.column_stack([tdb[ok], rh[ok]]))
+    return out
+
+
+def heat_stress_daily(df_station, tz_local="Europe/Madrid",
+                      heatwave_threshold=HEATWAVE_THRESHOLD):
+    """Daily heat-index table of one cell's hourly series (local calendar days).
+
+    The hourly heat index (:func:`heat_index`) is split by local calendar day into
+    **night** hours (0-8 h and 21-23 h) and **daylight** hours (9-20 h). ``time``
+    is taken as UTC when it carries no time zone.
+
+    Returns
+    -------
+    polars.DataFrame
+        One row per local date: ``day_max`` / ``day_mean`` (daylight heat index),
+        ``night_min`` (night heat index), and ``heatwave`` (True on the days whose
+        daylight maximum and those of the two days before all exceed
+        ``heatwave_threshold``, i.e. the days closing a run of >= 3 hot days).
+    """
+    d = df_station.select("time", "airTemperature", "relativeHumidity").drop_nulls().sort("time")
+    t = d["time"]
+    if t.dtype.time_zone is None:
+        t = t.dt.replace_time_zone("UTC")
+    t = t.dt.convert_time_zone(tz_local)
+    hi = heat_index(d["airTemperature"].to_numpy(), d["relativeHumidity"].to_numpy())
+    h = pl.DataFrame({"date": t.dt.date(), "hour": t.dt.hour(), "hi": hi})
+    night = (h.filter(pl.col("hour").is_in(list(_NIGHT_HOURS)))
+              .group_by("date").agg(pl.col("hi").min().alias("night_min")))
+    day = (h.filter(pl.col("hour").is_in(list(_DAY_HOURS)))
+            .group_by("date").agg(pl.col("hi").max().alias("day_max"),
+                                  pl.col("hi").mean().alias("day_mean")))
+    days = day.join(night, on="date", how="full", coalesce=True).sort("date")
+    return days.with_columns(
+        (pl.col("day_max").rolling_min(window_size=3, min_samples=1)
+         > heatwave_threshold).fill_null(False).alias("heatwave"))
+
+
+def heat_stress_statistics(df_station, tz_local="Europe/Madrid",
+                           heatwave_threshold=HEATWAVE_THRESHOLD):
+    """Heat-stress day and night counts of one cell's hourly series, following
+    CR_BCN_meteo's ``calculator_heat_kpis`` (from :func:`heat_stress_daily`):
+
+    - ``heatwave_days``: days whose daylight maximum and those of the two days
+      before all exceed ``heatwave_threshold`` (33 °C), i.e. the days closing a
+      run of at least three hot days.
+    - ``tropical_nights`` / ``torrid_nights`` / ``infernal_nights``: days whose
+      night minimum exceeds 20 / 25 / 30 °C.
+    - ``hi_max_{band}_days`` / ``hi_mean_{band}_days``: days whose daylight
+      maximum / mean heat index falls in each band of
+      :data:`HEAT_INDEX_CATEGORIES` (NWS: safe < 27, caution 27-33, extreme caution
+      33-41, hazardous 41-52, extreme hazardous 52-92, beyond the human limit
+      >= 92 °C).
+
+    Returns a dict of integer counts.
+    """
+    days = heat_stress_daily(df_station, tz_local, heatwave_threshold)
+    out = {"heatwave_days": int(days["heatwave"].sum())}
+    for name, thr in NIGHT_THRESHOLDS:
+        out[name] = int((days["night_min"] > thr).sum())
+    for stat in ("max", "mean"):
+        col = days[f"day_{stat}"]
+        for band, lo, hi_ in HEAT_INDEX_CATEGORIES:
+            out[f"hi_{stat}_{band}_days"] = int(((col >= lo) & (col < hi_)).sum())
+    return out
+
+
+def weather_statistics(df_station, hdd_base=18.0, cdd_base=21.0, by_month=False,
+                       tz_local="Europe/Madrid"):
     """Aggregated annual (and optionally monthly) climate statistics for one
     cell: heating/cooling degree days plus temperature, humidity, wind, solar
-    and precipitation summaries.
+    and precipitation summaries, and the heat-stress day/night counts of
+    :func:`heat_stress_statistics` (local days in ``tz_local``).
 
     Degree days use the daily-mean-temperature method:
     ``HDD = Σ max(0, hdd_base − T_day)``, ``CDD = Σ max(0, T_day − cdd_base)``.
     Radiation is summed as kWh/m² (hourly W/m² ≈ Wh/m²); precipitation as mm."""
     d = df_station.sort("time")
+    # Local calendar days, as the heat-stress counts (``time`` is UTC when naive).
+    t = d["time"]
+    if t.dtype.time_zone is None:
+        t = t.dt.replace_time_zone("UTC")
+    local_date = t.dt.convert_time_zone(tz_local).dt.date().alias("date")
 
+    # A UTC year spills an hour or two into a local day of the next year: only
+    # the (nearly) whole local days count.
     daily = (
-        d.group_by(pl.col("time").dt.date().alias("date"))
-         .agg(pl.col("airTemperature").mean().alias("tmean"))
+        d.group_by(local_date)
+         .agg(pl.col("airTemperature").mean().alias("tmean"), pl.len().alias("_hours"))
+         .filter(pl.col("_hours") >= 20)
+         .drop("_hours")
          .sort("date")
     )
 
@@ -1190,6 +1314,7 @@ def weather_statistics(df_station, hdd_base=18.0, cdd_base=21.0, by_month=False)
         "ghi_total_kwh_m2": round(float(agg["ghi_total_kwh_m2"]), 1),
         "precip_total_mm": round(float(agg["precip_total_mm"]), 1),
     }
+    stats.update(heat_stress_statistics(d, tz_local=tz_local))
 
     if by_month:
         monthly = (
@@ -1328,7 +1453,7 @@ def get_municipality_weather(era5_dir, lat, lon, year, *, search_deg=0.6,
     slat, slon, dist = closest_station_with_data(df, lat, lon)
     dst = station_timeseries(df, slat, slon)
     stats = weather_statistics(dst, hdd_base=hdd_base, cdd_base=cdd_base,
-                               by_month=by_month)
+                               by_month=by_month, tz_local=tz_local)
     stats["station_latitude"] = round(slat, 3)
     stats["station_longitude"] = round(slon, 3)
     stats["distance_km"] = round(dist, 2)
@@ -1375,6 +1500,14 @@ WEATHER_INDICATORS = {
     "t_max": "air_temperature_max",            # max 2 m air temperature (C)
     "rh_mean": "relative_humidity_mean",       # mean relative humidity (%)
     "wind_mean": "wind_speed_mean",            # mean wind speed (m/s)
+    # Heat stress from the hourly heat index (heat_stress_statistics), days per year
+    "heatwave_days": "heatwave_days",          # days closing a run of >= 3 days with max HI > 33 C
+    "tropical_nights": "tropical_nights",      # night min HI > 20 C
+    "torrid_nights": "torrid_nights",          # night min HI > 25 C
+    "infernal_nights": "infernal_nights",      # night min HI > 30 C
+    **{f"hi_{s}_{band}_days": f"hi_{s}_{band}_days"   # days per NWS band of the
+       for s in ("max", "mean")                       # daylight max / mean HI
+       for band, _, _ in HEAT_INDEX_CATEGORIES},
 }
 
 
@@ -1393,23 +1526,200 @@ def _resolve_weather_years(years):
     return list(range(last - n + 1, last + 1))
 
 
+#: Change of the air temperature with height (K per km): the standard
+#: atmosphere's, used to bring a grid point's series to a building's elevation.
+LAPSE_RATE_K_PER_KM = -6.5
+#: Change of the dew point with height (K per km; moisture thins more slowly).
+DEW_POINT_LAPSE_RATE_K_PER_KM = -2.0
+
+
+def grid_point_elevations(dem_dir, lats, lons, half_deg=0.05, min_coverage=0.5):
+    """Mean terrain height (m) of the 0.1° cell around each ERA5-Land grid point,
+    from the DEM tiles in ``dem_dir`` (``tiles/*.tif``, else ``DEM.tif``; EPSG:4326).
+
+    ERA5-Land's own orography is such a cell mean, and the buildings' ``elevation``
+    comes from the same DEM, so their difference is what the temperature has to
+    be corrected for. A cell less than ``min_coverage`` covered by the tiles gets
+    NaN (no correction for that point).
+    """
+    import glob
+    paths = sorted(glob.glob(os.path.join(dem_dir, "tiles", "*.tif")))
+    if not paths and os.path.exists(os.path.join(dem_dir, "DEM.tif")):
+        paths = [os.path.join(dem_dir, "DEM.tif")]
+    out = np.full(len(lats), np.nan)
+    if not paths:
+        return out
+    import rasterio
+    from rasterio.windows import from_bounds
+    sources = []
+    for p in paths:
+        ds = rasterio.open(p)
+        if ds.crs is None or ds.crs.to_epsg() != 4326:
+            ds.close()
+            continue
+        sources.append(ds)
+    try:
+        for i, (la, lo) in enumerate(zip(np.asarray(lats, float), np.asarray(lons, float))):
+            x0, y0, x1, y1 = lo - half_deg, la - half_deg, lo + half_deg, la + half_deg
+            total, count, expected = 0.0, 0, None
+            for ds in sources:
+                b = ds.bounds
+                ix0, iy0, ix1, iy1 = max(x0, b.left), max(y0, b.bottom), min(x1, b.right), min(y1, b.top)
+                if expected is None:
+                    expected = (2 * half_deg / abs(ds.res[0])) * (2 * half_deg / abs(ds.res[1]))
+                if ix0 >= ix1 or iy0 >= iy1:
+                    continue
+                a = ds.read(1, window=from_bounds(ix0, iy0, ix1, iy1, ds.transform), masked=True)
+                v = np.asarray(a.filled(np.nan), dtype=float)
+                v = v[np.isfinite(v)]
+                total, count = total + v.sum(), count + v.size
+            if expected and count >= min_coverage * expected:
+                out[i] = total / count
+    finally:
+        for ds in sources:
+            ds.close()
+    return out
+
+
+def estimate_lapse_rate(df, dem_dir, tz_local="Europe/Madrid", min_points=8, min_spread_m=100.0,
+                        clip=(-10.0, 10.0)):
+    """The air temperature's change with height (K/km) in a loaded ERA5-Land
+    grid, by month and local hour.
+
+    Every hour, the temperature of the grid points is regressed on their
+    terrain height (:func:`grid_point_elevations`) together with latitude and
+    longitude (so a coast-to-inland gradient is not read as height); the slope
+    is the hour's lapse rate. The median per (month, local hour) smooths it
+    while keeping its daily cycle: steep in the afternoon, weak or inverted
+    (positive) on clear nights when cold air settles in the valleys.
+
+    Returns ``(table, info)``: ``table`` a polars frame ``time`` (as ``df``) ->
+    ``lapse_rate`` (K/km, clipped to ``clip``) and ``info`` a summary dict, or
+    ``(None, reason)`` when fewer than ``min_points`` points have a height or
+    their heights span less than ``min_spread_m``.
+    """
+    pts = (df.filter(pl.col("airTemperature").is_not_null())
+             .select(pl.col("latitude").round(1).alias("lat"), pl.col("longitude").round(1).alias("lon"))
+             .unique().sort(["lat", "lon"]))
+    if pts.height < min_points:
+        return None, f"{pts.height} grid points"
+    z = grid_point_elevations(dem_dir, pts["lat"].to_numpy(), pts["lon"].to_numpy())
+    ok = np.isfinite(z)
+    if ok.sum() < min_points or np.ptp(z[ok]) < min_spread_m:
+        return None, f"{int(ok.sum())} grid points with a height, spanning {np.ptp(z[ok]) if ok.any() else 0:.0f} m"
+    pts = pts.with_columns(pl.Series("z", z)).filter(pl.col("z").is_not_nan())
+    wide = (df.select(pl.col("time"), pl.col("latitude").round(1).alias("lat"),
+                      pl.col("longitude").round(1).alias("lon"), "airTemperature")
+              .join(pts, on=["lat", "lon"], how="inner")
+              .with_columns((pl.col("lat").cast(pl.Utf8) + "_" + pl.col("lon").cast(pl.Utf8)).alias("k"))
+              .pivot(on="k", index="time", values="airTemperature").sort("time"))
+    keys = [c for c in wide.columns if c != "time"]
+    T = wide.select(keys).to_numpy().astype(float)
+    good = np.isfinite(T).all(axis=0)
+    zmap = {f"{a}_{b}": zz for a, b, zz in zip(pts["lat"].to_list(), pts["lon"].to_list(), pts["z"].to_list())}
+    latlon = np.array([[float(k.split("_")[0]), float(k.split("_")[1])] for k in keys])
+    zz = np.array([zmap[k] for k in keys])
+    X = np.column_stack([np.ones(len(keys)), zz / 1000.0, latlon[:, 0] - latlon[:, 0].mean(),
+                         latlon[:, 1] - latlon[:, 1].mean()])[good]
+    rows = np.isfinite(T[:, good]).all(axis=1)
+    beta = np.full(len(T), np.nan)
+    beta[rows] = np.linalg.lstsq(X, T[rows][:, good].T, rcond=None)[0][1]
+    t = wide["time"]
+    if t.dtype.time_zone is None:
+        t = t.dt.replace_time_zone("UTC")
+    lt = t.dt.convert_time_zone(tz_local)
+    hourly = pl.DataFrame({"time": wide["time"], "month": lt.dt.month(), "hour": lt.dt.hour(),
+                           "slope": beta})
+    clim = (hourly.drop_nulls("slope").filter(pl.col("slope").is_not_nan())
+                  .group_by(["month", "hour"]).agg(pl.col("slope").median().alias("lapse_rate")))
+    table = (hourly.join(clim, on=["month", "hour"], how="left")
+                   .with_columns(pl.col("lapse_rate").fill_null(LAPSE_RATE_K_PER_KM)
+                                 .clip(clip[0], clip[1]))
+                   .select("time", "lapse_rate"))
+    night = clim.filter(pl.col("hour").is_in([0, 1, 2, 3, 4, 5, 6]))["lapse_rate"]
+    noon = clim.filter(pl.col("hour").is_in([12, 13, 14, 15, 16, 17]))["lapse_rate"]
+    info = {"points": int(good.sum()), "z_min": float(zz[good].min()), "z_max": float(zz[good].max()),
+            "night": float(night.median()) if night.len() else float("nan"),
+            "afternoon": float(noon.median()) if noon.len() else float("nan"),
+            "mean": float(np.nanmean(beta))}
+    return table, info
+
+
+def shift_to_elevation(df_station, dz_m, lapse_rate=LAPSE_RATE_K_PER_KM,
+                       dew_point_lapse_rate=DEW_POINT_LAPSE_RATE_K_PER_KM):
+    """A grid point's hourly series as at ``dz_m`` metres above it: air
+    temperature shifted by ``lapse_rate`` (K/km; a number, or a frame
+    ``time`` -> ``lapse_rate`` as :func:`estimate_lapse_rate` gives, matched
+    hour by hour) and dew point by ``dew_point_lapse_rate`` (K/km), relative
+    humidity rescaled by the change of saturation (Magnus, as the pipeline
+    derives it). Other variables as they are."""
+    if not dz_m or not np.isfinite(dz_m):
+        return df_station
+    dtd = dew_point_lapse_rate * dz_m / 1000.0
+    if isinstance(lapse_rate, pl.DataFrame):
+        df_station = df_station.join(lapse_rate.rename({"lapse_rate": "_lapse"}), on="time",
+                                     how="left").with_columns(
+            pl.col("_lapse").fill_null(LAPSE_RATE_K_PER_KM))
+        dt = pl.col("_lapse") * (dz_m / 1000.0)
+    else:
+        dt = pl.lit(float(lapse_rate) * dz_m / 1000.0)
+
+    def _es(t):
+        return np.exp(17.67 * t / (t + 243.5))
+    t0 = pl.col("airTemperature")
+    cols = [(t0 + dt).alias("airTemperature")]
+    if "dewAirTemperature" in df_station.columns:
+        td0 = pl.col("dewAirTemperature")
+        cols.append((td0 + dtd).alias("dewAirTemperature"))
+        if "relativeHumidity" in df_station.columns:
+            ratio = (_es(td0 + dtd) / _es(td0)) / (_es(t0 + dt) / _es(t0))
+            cols.append((pl.col("relativeHumidity") * ratio).clip(0.0, 100.0).alias("relativeHumidity"))
+    out = df_station.with_columns(cols)
+    return out.drop("_lapse") if "_lapse" in out.columns else out
+
+
 def join_weather(gdf, era5_dir, years=5, indicators=None, hdd_base=18.0,
                  cdd_base=21.0, search_deg=0.6, tz_local="Europe/Madrid",
                  update=False, mode="averaged", bbox=None,
-                 use_point_location=False, verbose=True):
+                 use_point_location=False, interpolation="bilinear", dem_dir=None,
+                 elevation_column="elevation", lapse_rate="grid",
+                 elevation_step_m=50.0, verbose=True):
     """Join annually-aggregated ERA5-Land climate indicators onto every building.
 
     For each requested calendar year the ERA5-Land grid covering the buildings'
-    bounding box is loaded (see :func:`load_ERA5Land`), every building is snapped
-    to the ERA5-Land 0.1° cell nearest its centroid that carries data (sea/empty
-    cells fall back to the closest inland cell), and the per-cell annual
-    statistics from :func:`weather_statistics` (HDD/CDD, precipitation, GHI,
-    temperature, humidity, wind) are attached as ``we__{indicator}_{year}``
-    columns (snake_case indicator stems).
+    bounding box is loaded (see :func:`load_ERA5Land`), the annual statistics of
+    :func:`weather_statistics` (HDD/CDD, precipitation, GHI, temperature,
+    humidity, wind, heat stress) are computed at the grid points (0.1° apart),
+    and each building gets them as ``we__{indicator}_{year}`` columns
+    (snake_case indicator stems):
 
-    Resolution is done on the small set of UNIQUE snapped cells rather than
-    per building, so the cost is independent of the number of buildings and this
-    scales to city-sized frames.
+    - ``interpolation="bilinear"`` (default): interpolated between the four
+      grid points around its centroid, weighted by its position between them,
+      so the values change smoothly across a municipality instead of jumping
+      at the cell edges (counts such as heatwave days become fractional). A
+      corner without data (sea) drops out and the others are re-weighted; with
+      none, the closest point with data is used.
+    - ``interpolation="nearest"``: the values of the grid point nearest its
+      centroid that carries data (sea/empty cells fall back to the closest
+      inland one).
+
+    **Elevation.** With the buildings' ``elevation`` (``elevation_column``, from
+    the DEM layer) and the DEM tiles in ``dem_dir``, each grid point is first
+    brought to the building's height before the interpolation: its hourly
+    series is shifted by the lapse rate (``lapse_rate``: by default estimated
+    hour by hour from the loaded ERA5-Land grid itself, by month and local hour,
+    :func:`estimate_lapse_rate`, so nights with cold air in the valleys get
+    their weak or inverted lapse rate; -6.5 K/km where the grid is too flat or
+    small) per km of difference between the building and the point's terrain (the mean of its 0.1° cell, as ERA5-Land's
+    own orography; :func:`grid_point_elevations`), dew point and humidity
+    accordingly (:func:`shift_to_elevation`), and the indicators recomputed from
+    it — not shifted afterwards, as counts above a threshold do not move
+    linearly. To keep this cheap, each point's indicators are computed every
+    ``elevation_step_m`` over the height differences its buildings need, and
+    interpolated linearly in between. Without elevations or DEM, no correction.
+
+    The statistics are computed once per grid point, so the cost does not
+    depend on the number of buildings and this scales to city-sized frames.
 
     Parameters
     ----------
@@ -1443,6 +1753,23 @@ def join_weather(gdf, era5_dir, years=5, indicators=None, hdd_base=18.0,
         extent from the buildings. Buildings are still snapped to the nearest
         cell **within** this box. Forces grid mode (``use_point_location`` is
         ignored when a box is given).
+    interpolation : {"bilinear", "nearest"}, default "bilinear"
+        How a building's values follow from the grid points (above). With a
+        single point (``use_point_location`` served by the CDS time-series
+        endpoint) every building gets that point's values, corrected to its
+        elevation.
+    dem_dir : str, optional
+        DEM directory (``utils.DEM_raster_dir_(wd)``); ``None``: no elevation
+        correction.
+    elevation_column : str, default "elevation"
+        The buildings' ground elevation (m).
+    lapse_rate : "grid" | float, default "grid"
+        Air-temperature change with height (K/km): ``"grid"`` estimates it from
+        the ERA5-Land grid, by month and local hour (fallback
+        :data:`LAPSE_RATE_K_PER_KM`); a number uses it for every hour. The dew
+        point changes by :data:`DEW_POINT_LAPSE_RATE_K_PER_KM`.
+    elevation_step_m : float, default 50
+        Height step of the per-point indicator tables (50 m = 0.33 K).
     use_point_location : bool, default False
         When ``True`` (recommended for a **single municipality**) download only
         the single ERA5-Land point nearest the municipality centroid via the
@@ -1523,6 +1850,12 @@ def join_weather(gdf, era5_dir, years=5, indicators=None, hdd_base=18.0,
         point_mode = use_point_location
 
     gdf = gdf.copy()
+    # The buildings' ground elevation (m), for the lapse-rate correction.
+    b_elev = None
+    if dem_dir and elevation_column in gdf.columns:
+        b_elev = pd.to_numeric(gdf[elevation_column], errors="coerce").to_numpy(dtype=float)
+        if not np.isfinite(b_elev).any():
+            b_elev = None
 
     for year in year_list:
         ym_range = [dt.datetime(int(year), 1, 1), dt.datetime(int(year), 12, 31)]
@@ -1569,14 +1902,7 @@ def join_weather(gdf, era5_dir, years=5, indicators=None, hdd_base=18.0,
             continue
         clat = cells["clat"].to_numpy()
         clon = cells["clon"].to_numpy()
-        cell_set = {(round(float(a), 1), round(float(b), 1))
-                    for a, b in zip(clat, clon)}
 
-        # Resolve the UNIQUE snapped building keys to a data cell (cheap even for
-        # millions of buildings): a key that is itself a data cell maps to itself;
-        # otherwise it snaps to the nearest data cell (haversine).
-        keys = pd.DataFrame({"rlat": rlat, "rlon": rlon})
-        uniq = keys[finite].drop_duplicates().reset_index(drop=True)
         stat_cache = {}
 
         def _stats_for(slat, slon):
@@ -1584,35 +1910,124 @@ def join_weather(gdf, era5_dir, years=5, indicators=None, hdd_base=18.0,
             if k not in stat_cache:
                 dst = station_timeseries(df, slat, slon)
                 stat_cache[k] = weather_statistics(
-                    dst, hdd_base=hdd_base, cdd_base=cdd_base)
+                    dst, hdd_base=hdd_base, cdd_base=cdd_base, tz_local=tz_local)
             return stat_cache[k]
 
-        recs = []
-        for a, b in zip(uniq["rlat"].to_numpy(), uniq["rlon"].to_numpy()):
-            a = round(float(a), 1)
-            b = round(float(b), 1)
-            if (a, b) in cell_set:
-                slat, slon = a, b
-            else:
-                d = _haversine_km(a, b, clat, clon)
-                i = int(np.argmin(d))
-                slat, slon = round(float(clat[i]), 1), round(float(clon[i]), 1)
-            st = _stats_for(slat, slon)
-            rec = {"rlat": a, "rlon": b}
-            for stat_key, stem in keep:
-                rec[f"{WEATHER_PREFIX}{stem}_{year}"] = st.get(stat_key)
-            recs.append(rec)
-        stats_df = pd.DataFrame(recs)
+        # Grid points as non-negative integer codes of their tenths of a degree,
+        # so the lookups below are vectorised and free of float round-off.
+        def _icode(ila, ilo):
+            return (np.asarray(ila, dtype=np.int64) + 1000) * 10000 \
+                + (np.asarray(ilo, dtype=np.int64) + 2000)
 
-        # Broadcast the per-cell values back to every building via a left join on
-        # the snapped key (non-finite buildings get NaN).
-        keys["_ord"] = np.arange(len(gdf))
-        merged = keys.merge(stats_df, on=["rlat", "rlon"], how="left") \
-                     .sort_values("_ord")
+        def _code(la, lo):
+            return _icode(np.rint(np.asarray(la) * 10), np.rint(np.asarray(lo) * 10))
+
+        def _decode(c):
+            return round((c // 10000 - 1000) / 10, 1), round((c % 10000 - 2000) / 10, 1)
+
+        data_codes = np.unique(_code(clat, clon))
+
+        def _nearest_data_code(la, lo):
+            i = int(np.argmin(_haversine_km(la, lo, clat, clon)))
+            return int(_code(clat[i], clon[i]))
+
+        # Per building: up to four grid points and their weights.
+        n = len(gdf)
+        if interpolation == "bilinear":
+            ilat0 = np.floor(np.round(np.nan_to_num(blat) * 10, 6)).astype(np.int64)
+            ilon0 = np.floor(np.round(np.nan_to_num(blon) * 10, 6)).astype(np.int64)
+            fy = np.clip(np.nan_to_num(blat) * 10 - ilat0, 0, 1)
+            fx = np.clip(np.nan_to_num(blon) * 10 - ilon0, 0, 1)
+            codes = np.column_stack([_icode(ilat0, ilon0), _icode(ilat0, ilon0 + 1),
+                                     _icode(ilat0 + 1, ilon0), _icode(ilat0 + 1, ilon0 + 1)])
+            weights = np.column_stack([(1 - fy) * (1 - fx), (1 - fy) * fx, fy * (1 - fx), fy * fx])
+            weights = np.where(np.isin(codes, data_codes), weights, 0.0)
+        elif interpolation == "nearest":
+            codes = np.repeat(_code(rlat, rlon)[:, None], 4, axis=1)
+            weights = np.zeros((n, 4))
+            weights[:, 0] = np.isin(codes[:, 0], data_codes)
+        else:
+            raise ValueError(f"interpolation must be 'bilinear' or 'nearest', not {interpolation!r}")
+        weights[~finite] = 0.0
+        # No point with data around (offshore, or a lone point): the closest one.
+        alone = np.flatnonzero(finite & (weights.sum(axis=1) <= 1e-12))
+        if len(alone):
+            keys = pd.DataFrame({"a": rlat[alone], "b": rlon[alone]}).drop_duplicates()
+            snap = {(a, b): _nearest_data_code(a, b) for a, b in zip(keys["a"], keys["b"])}
+            codes[alone, 0] = [snap[(a, b)] for a, b in zip(rlat[alone], rlon[alone])]
+            weights[alone] = [1.0, 0.0, 0.0, 0.0]
+        tot = weights.sum(axis=1, keepdims=True)
+        weights = np.divide(weights, tot, out=np.zeros_like(weights), where=tot > 0)
+
+        # Statistics of every grid point in use, then the weighted sums.
+        used = weights > 0
+        nodes = np.unique(codes[used])
+        idx = np.searchsorted(nodes, codes)
+        idx[~used] = 0
+        # Each point brought to each building's height (when known).
+        dz, lapse_used, lapse_note = None, LAPSE_RATE_K_PER_KM, ""
+        if dem_dir and b_elev is not None and len(nodes):
+            nlat, nlon = zip(*[_decode(c) for c in nodes.tolist()])
+            z_node = grid_point_elevations(dem_dir, nlat, nlon)
+            dz = b_elev[:, None] - z_node[idx]
+            dz[~used | ~np.isfinite(dz)] = 0.0
+            if not np.any(dz != 0):
+                dz = None
+        if dz is not None:
+            if isinstance(lapse_rate, str) and lapse_rate == "grid":
+                table, info = estimate_lapse_rate(df, dem_dir, tz_local=tz_local)
+                if table is not None:
+                    lapse_used = table
+                    lapse_note = (f"; lapse rate from {info['points']} ERA5-Land grid points "
+                                  f"({info['z_min']:.0f}-{info['z_max']:.0f} m): night "
+                                  f"{info['night']:+.1f}, afternoon {info['afternoon']:+.1f} K/km")
+                else:
+                    lapse_note = f"; lapse rate {LAPSE_RATE_K_PER_KM} K/km (grid: {info})"
+            else:
+                lapse_used = float(lapse_rate)
+                lapse_note = f"; lapse rate {lapse_used:+.1f} K/km"
+        if dz is None:
+            node_stats = [_stats_for(*_decode(c)) for c in nodes.tolist()]
+            per_node = {stat_key: np.array([np.nan if st.get(stat_key) is None
+                                            else float(st.get(stat_key)) for st in node_stats]
+                                           or [np.nan])[idx]
+                        for stat_key, _ in keep}
+        else:
+            per_node = {stat_key: np.full(codes.shape, np.nan) for stat_key, _ in keep}
+            for j, c in enumerate(nodes.tolist()):
+                at = (idx == j) & used
+                if not at.any():
+                    continue
+                d = dz[at]
+                lo = np.floor(d.min() / elevation_step_m) * elevation_step_m
+                hi = np.ceil(d.max() / elevation_step_m) * elevation_step_m
+                levels = np.arange(lo, hi + elevation_step_m / 2, elevation_step_m)
+                if not len(levels):
+                    levels = np.array([0.0])
+                base = station_timeseries(df, *_decode(c))
+                tables = [weather_statistics(shift_to_elevation(base, lev, lapse_used),
+                                             hdd_base=hdd_base, cdd_base=cdd_base, tz_local=tz_local)
+                          for lev in levels]
+                for stat_key, _ in keep:
+                    ys = np.array([np.nan if t.get(stat_key) is None else float(t.get(stat_key))
+                                   for t in tables])
+                    if len(levels) == 1 or not np.isfinite(ys).all():
+                        per_node[stat_key][at] = ys[0] if len(levels) == 1 else np.nan
+                    else:
+                        per_node[stat_key][at] = np.interp(d, levels, ys)
         for stat_key, stem in keep:
-            col = f"{WEATHER_PREFIX}{stem}_{year}"
-            gdf[col] = merged[col].to_numpy()
-        log(f"{year}: added {len(keep)} indicators "
-            f"({len(uniq)} unique cells resolved)")
+            vals = per_node[stat_key]
+            w = np.where(used & np.isfinite(vals), weights, 0.0)
+            wsum = w.sum(axis=1)
+            out = np.full(n, np.nan)
+            ok = wsum > 0
+            out[ok] = (np.nan_to_num(vals[ok]) * w[ok]).sum(axis=1) / wsum[ok]
+            gdf[f"{WEATHER_PREFIX}{stem}_{year}"] = out
+        uniq = nodes
+        log(f"{year}: added {len(keep)} indicators ({len(uniq)} grid points, {interpolation}"
+            + (f", corrected to the buildings' elevation: height differences "
+               f"{np.nanmin(dz[used]):.0f} to {np.nanmax(dz[used]):.0f} m{lapse_note}"
+               if dz is not None else "")
+            + ")")
 
     return gdf

@@ -157,6 +157,56 @@ gdf = hc.merge(
 > `HC_ERA5_ARD=0` environment variable. Install `zarr` and `aiohttp` for the
 > ARCO path.
 
+### Satellite layer (NDVI + land surface temperature) and aggregations
+
+```python
+# pip install 'hypercadaster_ES[remote_sensing,aggregation]'
+gdf = hc.merge(
+    wd, cadaster_codes=["25900"],
+    remote_sensing_layer=True,           # rs__ndvi_{year}, rs__lst_{year}, ...
+    remote_sensing_year=2025,            # default: latest published summer
+    remote_sensing_months=(6, 8),        # June-August median
+    remote_sensing_buffers=(50, 100),    # neighbourhood radii (m)
+    remote_sensing_lst_model=True,       # rs__lst_model_{season,heatwave,hottest}_{year} (overpass)
+    remote_sensing_lst_fusion=True,      # rs__lst_{afternoon,evening,night}_{...}_{year} (MODIS)
+)
+
+# The cached raster aggregates on its own, parks and streets included:
+from hypercadaster_ES import remote_sensing as rs
+raster = rs.surface_indicators_path(hc.utils.remote_sensing_dir_(wd), "25900", 2025)
+grid = rs.aggregate_to_grid(raster, cell_size_m=100)        # EPSG:25831 squares
+hexes = rs.aggregate_to_h3(raster, resolution=10)           # EPSG:4326 hexagons
+streets = hc.utils.get_streets_open_street_maps(hc.utils.open_street_dir_(wd), cadaster_code="25900")
+nodes, edges = rs.aggregate_to_network(raster, streets, buffer_m=20)   # city2graph
+G = rs.aggregate_to_network(raster, streets, as_nx=True)              # networkx
+
+# Building-level aggregations of the same columns (rs__* averaged by default):
+gdf["building_centroid"] = gdf.geometry.centroid
+cells = hc.mergers.aggregate_to_grid(gdf, cell_size_m=100)
+nodes, edges = hc.mergers.aggregate_to_network(gdf, streets, max_distance_m=50)
+```
+
+> NDVI and LST come from Microsoft Planetary Computer (no account needed) through
+> [greenshadow](https://github.com/BeeGroup-cimne/greenshadow), which needs GDAL.
+> Without greenshadow the layer is skipped with a warning.
+
+### Aggregated grids + QGIS project (config-driven)
+
+`examples/buildings_without_inference_and_satellite_data_aggregated.py` merges a
+municipality without inference (with the satellite layer), aggregates it onto a
+100 m grid and H3 resolution 10 per `hypercadaster_ES/aggregation_config.yaml`
+and writes a GeoPackage and a ready-to-open QGIS project:
+
+```python
+from hypercadaster_ES import aggregation, remote_sensing
+raster = remote_sensing.surface_indicators_path(hc.utils.remote_sensing_dir_(wd), "25095", 2025)
+out = aggregation.aggregate_and_export(
+    gdf, out_dir=f"{wd}/aggregations/25095", name="25095",
+    config="my_aggregation_config.yaml",   # None = packaged default
+    rasters=[raster])
+out["gpkg"], out["qgis"], out["skipped"]
+```
+
 ### CAT Files Integration
 
 CAT files provide the most detailed building information available from Spanish cadastral sources.

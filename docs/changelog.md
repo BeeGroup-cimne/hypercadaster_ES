@@ -2,7 +2,336 @@
 
 All notable changes to hypercadaster_ES will be documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.5.0] - 2026-12-10
+
+### 🛰️ Per-pixel land-surface-temperature model at the Landsat overpass
+
+The summer LST of the satellite layer is a median of the few clear June–August
+Landsat dates, so its level depends on which days happened to be clear. New
+module `hc.lst_model` pairs every clear Landsat observation of several years
+(all seasons, ~40 dates a year; `greenshadow.satellite.get_lst(composition="stack")`)
+with the ERA5-Land weather at its acquisition minute and fits each pixel's
+`LST − T_air` on the air temperature, GHI, wind and humidity, with the slopes
+shrunk towards the area-wide fit. Dates whose whole scene departs from the model
+(thin cloud, haze the QA mask misses) are dropped first. With the hourly ERA5-Land
+series it predicts the overpass-time (~12:40 local summer time) LST of any day:
+
+- `merge(remote_sensing_lst_model=True, remote_sensing_lst_model_years=5)` adds
+  `rs__lst_model_{season,heatwave,hottest}[_{b}m]_{year}`: the mean over the
+  season, over its heatwave days, and the hottest day;
+- the products raster (`*_lstmodel.tif`, same 10 m grid as NDVI/LST) feeds the
+  aggregation (`aggregate_and_export(extra_rasters=...)`) and the QGIS project
+  (new maps in `aggregation_config.yaml`);
+- leave-one-date-out validation (`lst_model.cross_validate`) against the median
+  composite and an air-temperature-offset baseline is stored in the raster tags.
+  Cubells (25095), 2022–2026, 226 dates: summer RMSE 4.1 °C vs 5.7 °C for the
+  composite approach and 5.9 °C for the offset. Lleida (25900, ~32 × 25 km),
+  286 dates (20 dropped): 3.6 °C vs 4.9 °C for the composite.
+- the fit and the date screening run block by block on a float32 stack: Lleida's
+  model step peaks at ~5 GB.
+
+The model only sees the overpass time of day; afternoons and nights need MODIS
+(`hc.lst_fusion`, below). Requires greenshadow >= 1.3.0.
+`weather.heat_stress_daily` exposes the daily heat-index table behind the
+heat-stress counts.
+
+### ⛰️ Weather indicators corrected to each building's elevation
+
+The bilinear interpolation of the ERA5-Land indicators now accounts for
+height, the main driver of temperature over a few kilometres: each of the four
+grid points around a building is first brought to the building's ground
+elevation — hourly air temperature shifted by the lapse rate and dew point by
+−2 K/km times the difference with the point's terrain (the mean DEM height of
+its 0.1° cell, `weather.grid_point_elevations`), humidity rescaled
+(`weather.shift_to_elevation`) — and the indicators are recomputed from that
+series, then interpolated by the building's position.
+
+The lapse rate is **estimated from the loaded ERA5-Land grid itself**
+(`weather.estimate_lapse_rate`): every hour the grid points' temperatures are
+regressed on their terrain height together with latitude and longitude (so a
+coast-to-inland gradient is not read as height), and the hourly slopes are
+summarised by month and local hour, so nights keep their weaker lapse rate
+(cold air settling in valleys) and afternoons their steeper one. −6.5 K/km
+where the grid is too small or flat (`join_weather(lapse_rate=...)` fixes it).
+Around Cubells, from 190 grid points (58–2 260 m): −3.4 K/km at night,
+−4.4 K/km in the afternoon. ERA5-Land's 9 km cells do not resolve true valley
+inversions, so the night lapse rate comes out weaker, not positive. Each point's indicators are tabulated every 50 m over the
+height differences its buildings need and interpolated in between, so it stays
+cheap (Cubells 4 s). `merge(weather_elevation_correction=True)` (default; needs
+`elevations_layer`), `join_weather(dem_dir=, lapse_rate=, elevation_step_m=)`.
+Cubells (buildings 276–512 m, −228 to +220 m from their grid points): heatwave
+days 22.5–30.9 → 18.8–34.2 and tropical nights 43–64 → 40–65, now following
+elevation (correlation −0.95 / −0.98).
+
+### 🎨 QGIS legends: 9 classes, natural breaks
+
+Every map of the project — grid, H3, buildings and the satellite rasters —
+now has 9 classes by natural breaks (Jenks), set once in
+`aggregation_config.yaml` (`qgis: classes: 9, method: jenks`; a map can still
+set its own). The rasters are drawn in the same discrete classes instead of a
+continuous 2–98 % ramp. A variable that is 0 in at least half the cells gets 0
+as a grey class of its own, within the 9; an outlier that natural breaks puts
+in a one-value class no longer costs the legend a class. Fewer than 9 only when
+the variable has fewer distinct values (e.g. floors in a village).
+
+### 🧮 Satellite cell statistics without the pixel table
+
+`aggregate_to_grid` / `aggregate_to_h3` (and so the aggregation's satellite
+statistics) put every valid pixel of every band in one pandas table and let
+`groupby.quantile` sort copies of it; H3 also looked each pixel up in Python
+(a 26 M-string list on the Barcelona box). Each pixel now gets a cell number
+from its row and column (grid) or from the hexagons rasterised once onto the
+pixel grid (H3), and each band is reduced on its own with a sort and
+`np.add.reduceat` (`remote_sensing._cell_statistics`); the aggregation keeps the
+bands in float32, as on disk. Same columns and values (tests against the table
+path; on the Barcelona box 4 of 94 276 hexagons differ by one boundary pixel).
+Barcelona box aggregation: ~4 GB on top of the merged frame (19.6 GB) instead
+of ~19 GB, 6 min.
+
+### ⚡ CAT aggregation without inference: Barcelona in 81 s instead of hours
+
+`br_attributes_from_CAT` (the no-inference `merge(use_CAT_files=True)` path)
+had two steps that grew with the city's size: the per-building
+`aggregate_CAT_file_building_spaces` loop (`groupby.apply` per building, floor
+and use) and `_br_aggregate_from_agg_CAT`'s `utils.agg_op` calls, whose
+`groupby.apply` concatenation grew faster than linearly (~4 min per 5 000
+Barcelona buildings). Barcelona (1.48 M space rows, 69 418 buildings) ran over
+an hour without finishing; it now takes **81 s** (6 GB peak):
+
+- `aggregate_CAT_building_spaces_all` builds the per-building tables of every
+  building in one grouped, vectorised pass (floor names classified once per
+  distinct name);
+- `_br_aggregate_from_agg_CAT` builds its nested `{building: {use: {floor:
+  value}}}` maps in one sorted pass (`_one_row_group_map`), every group being a
+  single row (also on the inference path).
+
+Same output as before (tests against the per-building loop and `agg_op`, and on
+Cubells, 3 000 Lleida and 1 500 Barcelona buildings), except that a mean landing
+exactly on a .xx5 tie may round to the other neighbour (e.g. 200 933.32 vs
+.33): grouped and per-building sums add in a different order.
+
+### 🗺️ Satellite products follow the municipality; buildings in the QGIS project; bounding boxes
+
+- **Whole municipality, clipped to it.** The satellite raster (NDVI, LST, LST
+  model, MODIS fusion) now covers the municipality's outline (cadastral
+  zoning), not only its buildings' extent plus 300 m — Lleida's southern tip and
+  north-west corner were missing. Cached rasters, Landsat stacks and MODIS years
+  that do not cover the area are rebuilt (`remote_sensing.raster_covers`), and
+  the model / fusion products on an older grid too (`lst_model.same_grid`). With
+  `aggregate_and_export(area=...)` the pixels outside are dropped
+  (`satellite: clip_to_area`), so cells, statistics and rasters follow the
+  municipal border (Lleida: 21 737 grid cells instead of 75 884).
+- **Buildings split by footprint.** A building counts in every grid / H3 cell
+  its footprint overlaps, by the share of its footprint there, instead of whole
+  in its centroid's cell (`aggregation.building_cell_overlaps`): dwellings,
+  residents and floor area are split by that share, and means, medians and use
+  shares are weighted by the footprint area in the cell (a mean's `weight`,
+  e.g. dwellings, times that share). `buildings: assign: centroid` keeps the
+  previous behaviour.
+- **Buildings group.** The GeoPackage gets a `buildings` layer (footprints
+  inside the area, with the columns of the new `building_layer` config section:
+  use, age, floors, dwellings, residents, tract socioeconomics, climate, roof
+  LST / NDVI, LST model and MODIS-fusion values) and the QGIS project a
+  "Buildings" group of maps (`building_layer.maps`).
+- **Bounding boxes: the satellite layer once, at the end.**
+  `join_remote_sensing(by_municipality=False)` or `bbox=[...]` (and
+  `merge(remote_sensing_bbox=...)`) builds one raster, one LST model and one
+  fusion for all the municipalities instead of one each, so the products are
+  continuous across borders. `examples/buildings_batched_processing.py` and
+  `buildings_without_inference_from_boundary_box.py` run it once on the gathered
+  frame after every `merge`. Every municipality touching the box is taken
+  whole: `utils.municipalities_bbox(wd, ine_codes)` widens the box to their
+  outline (census tracts, before any download) for `weather_bbox` and the
+  satellite layer, and the raster always covers that outline.
+  New example `buildings_without_inference_and_satellite_data_aggregated_from_boundary_box.py`:
+  batched merges (resumable), one satellite join, aggregation and QGIS.
+  Barcelona metropolitan box `[1.9, 41.2, 2.6, 41.6]`: 93 municipalities,
+  widened to `[1.7516, 41.2136, 2.6448, 41.6815]`, 469 273 buildings, 4.83 M
+  estimated residents; merges ~1 h (cached per batch), satellite + LST model +
+  MODIS fusion + aggregation over the widened box 62 min, 46 GB peak (the
+  satellite join, with the 19.6 GB merged frame in memory).
+- **MODIS gathering in greenshadow.** The per-year MODIS cache moved to
+  greenshadow 1.4.0 (`satellite.get_modis_lst_years`), which
+  `lst_fusion.modis_stack` calls; the yearly files hypercadaster wrote with
+  1.3.0 are reused.
+- **Weather.** Degree days are summed over local calendar days (they used UTC
+  days), as the heat-stress counts; the output schema explains how every
+  weather indicator is computed and why the counts can look high or change
+  steeply between ERA5-Land grid points.
+
+### 🌦️ ERA5-Land indicators interpolated bilinearly to each building
+
+`join_weather` (and so `merge(weather_layer=True)`) now interpolates each
+building's indicators between the four ERA5-Land grid points around it, by its
+position between them, instead of copying the nearest point's: values change
+smoothly across a municipality rather than jumping at the 0.1° cell edges
+(Lleida heatwave days 2025: 3 values 34 / 43 / 44 → 37.7–44.4 over 19 points;
+Cubells 20 / 27 / 32 → 22.5–30.9). Sea points drop out and the rest are
+re-weighted. `interpolation="nearest"` keeps the previous behaviour.
+
+### 🌙 Afternoon, evening and night land surface temperature (MODIS fusion)
+
+New module `hc.lst_fusion` and `merge(remote_sensing_lst_fusion=True)`, which add
+`rs__lst_{afternoon,evening,night}_{season,heatwave,hottest}[_{b}m]_{year}`: the
+LST at the Aqua day pass (~15:40 local summer time), the Terra night pass
+(~23:10) and the Aqua night pass (~04:50, near the daily minimum), for the
+season's mean day, its heatwave days and the day with the warmest air at that
+hour. Two steps:
+
+- **Time, at 1 km**: per MODIS cell and pass, the `hc.lst_model` model is fitted
+  on ~1 000 Terra/Aqua observations per pass (5 years,
+  `greenshadow.satellite.get_modis_lst`, cached per year) against ERA5-Land at
+  each observation's minute. Leave-one-date-out summer RMSE, Lleida: afternoon
+  2.9 °C (composite of the other summer passes 3.6), evening 1.3 (2.6), night
+  1.3 (2.8); Cubells: 3.4 (4.5), 1.2 (2.8), 1.5 (3.1).
+- **Space, 1 km to 10 m**: each product is regressed across the 1 km cells
+  inside the municipality on the overpass LST, NDVI and the cadastral built
+  fraction (both averaged within 200 m), predictors chosen by leave-one-cell-out
+  error, and the residual per cell is added back, so the 1 km values are kept.
+  By day the pattern follows the overpass LST; at night the built fraction
+  (Lleida: R² 0.81 afternoon, 0.70 evening, 0.52 night across 177 cells; the
+  densest 100 m cells, ≥ 40 % footprint, run 2.8 °C warmer at night than
+  cells without buildings). 10 m NDVI was tried first and made the result worse
+  than the plain 1 km field in a day-time degrade test; 200 m NDVI makes it
+  better (Lleida 1.7 vs 2.0 °C, Cubells 1.0 vs 1.3 °C).
+
+The products are masked to the municipality (cadastral zoning) and not
+gap-filled by the aggregation (raster tag `gap_fill=false`); new QGIS maps in
+`aggregation_config.yaml`. In `hc.lst_model`, a covariate that does not vary
+over the training observations (GHI on a night pass) now drops out of the model
+instead of blowing up its standardisation.
+
+### 🌡️ Heat-stress counts in the weather layer (as in CR_BCN_meteo)
+
+`weather_statistics` (and so `merge(weather_layer=True)` and the aggregation
+config) adds 16 annual heat-stress indicators from the hourly heat index (Lu &
+Romps extended heat index via `pythermalcomfort`, MIT, now a dependency),
+following CR_BCN_meteo's `calculator_heat_kpis`: `we__heatwave_days_{year}`,
+`we__tropical_nights_{year}` / `torrid` / `infernal` (night minimum > 20 / 25 /
+30 °C) and the days per NWS heat-index band of the daylight maximum and mean
+(`we__hi_max_hazardous_days_{year}`, ...). Night is 21-08 h and daylight
+09-20 h local time (`tz_local`). New helpers: `weather.heat_index`,
+`weather.heat_stress_statistics`, `weather.HEAT_INDEX_CATEGORIES`. ERA5-Land is
+~9 km, so the values vary between municipalities, not within one.
+
+### 🗺️ QGIS project: one map at a time
+
+Each group of the aggregation project is mutually exclusive: checking a map
+unchecks the others. Before, the satellite maps (which cover every cell)
+started checked and hid the building maps (year of construction, dwellings...)
+checked below them.
+
+### 🐛 Dwelling and unit counts without inference counted CAT rows, not spaces
+
+Without `building_parts_inference`, `n_dwellings` and `n_building_units` were
+the number of CAT construction records per building, and a dwelling often has
+several (living area, terrace, ...): Cubells (25095) had 615 "dwellings" for its
+324 residential spaces. Both now come from `br__building_spaces` whenever it is
+there (CAT files), as they already did with inference; the raw CAT count is the
+fallback. `n_dwellings` now agrees with `ctagg__dwellings`, so
+`n_dwellings × ctagg__people_per_dwelling` adds up to the tract population (354.1
+vs INE's 354 for Cubells).
+
+### 🗺️ QGIS project: every map keeps its classes
+
+The aggregation project filtered each map layer with a subset string; on the
+second table of a GeoPackage that makes QGIS/OGR fail ("unable to open database
+file") and the map was saved without classes (the H3 LST map drew nothing). The
+class breaks (quantile, equal, Jenks, pretty) are now computed in Python from the
+cells the variable describes (`aggregation.class_breaks`; quantiles that collapse
+fall back to equal intervals) and building maps draw through an expression that
+is NULL in cells without buildings, with no layer filters.
+
+### 📦 Dependencies: social_ES 1.0.6, greenshadow 1.4.0+
+
+- `social_ES>=1.0.6`: the population and education/employment censuses are read
+  from the `{wd}/INE` cache without contacting www.ine.es. With 1.0.5 an INE
+  outage (HTTP 503 on the INEbase index pages) dropped the population, education
+  and essential-characteristics layers even when their data was cached.
+- The `remote_sensing` extra needs `greenshadow[satellite]>=1.4.0`: the working
+  satellite module (1.2.3: importable, Level-2 surface temperature, per-pixel
+  cloud masks, NDVI and LST on one grid), Planetary Computer URLs signed at read
+  time so municipality-sized loads outlive the ~1 h SAS token, the Landsat
+  LST stack the LST model is fitted on (1.3.0), and the cached MODIS years of
+  the day/night fusion (1.4.0); hypercadaster says so when an older one is
+  installed.
+- Essential characteristics is published by INE for ~150 larger municipalities
+  only; social_ES 1.0.6 now names the ones without data (e.g. Cubells), which
+  get no `ec__*` columns.
+
+### 🧩 Config-driven aggregation to a 100 m grid and H3, with a ready-to-open QGIS project
+
+New module `hc.aggregation` and example
+`examples/buildings_without_inference_and_satellite_data_aggregated.py`:
+a merged building frame (no inference needed) and the satellite NDVI / LST
+raster are aggregated onto the grids of **`aggregation_config.yaml`** (packaged
+default: 100 m grid + H3 resolution 10) and exported as a GeoPackage and a
+styled QGIS project (`.qgz`, one map per configured variable over
+OpenStreetMap, relative paths).
+
+- The YAML lists each building column and its aggregation (`sum`, `mean`,
+  weighted mean, `median`, `min`, `max`, `std`, `count`, `nunique`, `mode`,
+  `sum_per_ha`, `share` of values), with `{year}` / wildcard patterns and
+  `derived` expressions. Entries whose column is absent or all empty are
+  **skipped and not stored**; the GeoPackage's `aggregation_columns` table
+  lists what was aggregated and what was skipped, and why.
+- The default selection: dwellings, units, estimated residents, built and
+  footprint area (totals and per ha), floor area per use, use shares, floors,
+  construction year, declined/ruined share, urban-zone share, elevation, the
+  tract socioeconomic indicators (dwelling-weighted means, never sums) and the
+  roofs' LST / NDVI.
+- NDVI / LST per cell come from the raster's pixels, after
+  `remote_sensing.fill_gaps` interpolates (inverse distance, GDAL FillNodata)
+  the pixels without a clear observation; `{band}_interpolated_share` reports
+  the filled share. Cells without buildings get satellite values and, per
+  entry (`empty`): **0** for amounts (dwellings, residents, foreign residents,
+  residential floor area, totals and per ha; default for `sum`, `sum_per_ha`,
+  `count`) inside the municipality and NULL beyond it
+  (`aggregate_and_export(area=utils.municipality_area(...))`, the cadastral
+  zoning); **NULL** for means (income, floors, construction year, education,
+  foreign share; the default otherwise), drawn on the built cells only; or a
+  **linear interpolation** between the built cells (Delaunay, nearest beyond
+  them) for the climate. Amount maps get a grey class of their own for 0;
+  `cells: with_buildings` keeps only built cells.
+- Immigration: `foreign_residents_est` / `_per_ha` (estimated residents × the
+  tract's foreign-nationality share; `derived` expressions accept `{year}`),
+  `pct_foreign_{year}` and `pct_foreign_born_{year}`, with maps for them, for
+  the lower-secondary-or-less education share and for residential floor area
+  per ha.
+- Cell ids are absolute (`"{floor(x/size)}_{floor(y/size)}"`, H3 index), so
+  building and satellite statistics of a cell join across runs.
+- `remote_sensing.mosaic_surface_indicators` reads several municipalities'
+  rasters as one.
+
+### 🛰️ Satellite NDVI and land surface temperature, aggregated to grid, H3 and street network
+
+A new **`remote_sensing_layer`** in `merge()` adds the season's (default
+June–August) vegetation and surface temperature to every building, from one
+co-registered 10 m raster per municipality built with
+[greenshadow](https://github.com/BeeGroup-cimne/greenshadow)'s satellite module:
+NDVI from Sentinel-2 L2A and LST (°C) from the Landsat 8/9 Collection 2 Level-2
+surface-temperature product, each the per-pixel median of the cloud-free
+observations. The raster is cached under `{wd}/remote_sensing`.
+
+- Columns: `rs__ndvi_{year}` / `rs__lst_{year}` over the footprint, and per radius
+  `b` of `remote_sensing_buffers` (default 100 m) `rs__ndvi_{b}m_{year}`,
+  `rs__lst_{b}m_{year}`, `rs__green_share_{b}m_{year}` (pixels with NDVI ≥ 0.3).
+- `merge()` parameters: `remote_sensing_layer`, `remote_sensing_year`,
+  `remote_sensing_months`, `remote_sensing_buffers`.
+- New module `hc.remote_sensing`: `aggregate_to_grid`, `aggregate_to_h3` and
+  `aggregate_to_network` summarise the raster's pixels (mean, std, p10, p90,
+  green share) onto square cells with absolute ids, H3 hexagons and the street
+  network — edge corridors and intersections of a
+  [city2graph](https://city2graph.net) graph, optionally as networkx — so parks,
+  squares and streets without buildings count too.
+- `hc.mergers.street_graph` nodes street centrelines into that graph, and
+  `hc.mergers.aggregate_to_network` aggregates building columns per nearest
+  street edge, next to `aggregate_to_grid` / `aggregate_to_h3` (which now average
+  `rs__*` columns by default).
+- New extras: `remote_sensing` (`greenshadow[satellite]>=1.4.0`, which needs GDAL)
+  and `aggregation` (`h3`, `city2graph`; BSD-3). Without greenshadow the layer is
+  skipped with a warning; without `h3` the aggregation skips its H3 layer (and
+  says so in the `aggregation_columns` table).
 
 ## [1.4.12] - 2026-12-09
 

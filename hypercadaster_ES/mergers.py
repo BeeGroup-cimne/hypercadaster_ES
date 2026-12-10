@@ -1690,14 +1690,17 @@ def join_cadaster_building(gdf, cadaster_dir, census_tracts_dir, DEM_raster_dir,
                 final_df = summary.join(area_pivot, on="building_reference", how="left").to_pandas()
                 building_gdf_ = pd.merge(building_gdf_, final_df, on="building_reference", how="left")
 
-            # Unit/dwelling counts from the inference's br__building_spaces, which
-            # tallies spaces only on floors that exist in the real BuildingPart
-            # geometry. CAT can list spaces on a floor the geometry lacks (so the
-            # last floor gets synthesized); those must NOT inflate the counts.
-            # br__building_spaces is {use_type: n_spaces}; n_building_units is its
-            # sum and n_dwellings its 'Residential' entry. Falls back to the raw
-            # CAT-summary value when br__building_spaces isn't available.
-            if building_parts_inference and 'br__building_spaces' in building_gdf_.columns:
+            # Unit/dwelling counts from br__building_spaces ({use_type: n_spaces};
+            # n_building_units is its sum and n_dwellings its 'Residential'
+            # entry), with or without inference. The summary above counts CAT
+            # ROWS, one per construction record, and a dwelling often has
+            # several (living area, terrace, ...): without inference it put
+            # 615 "dwellings" on Cubells' 324 residential spaces. With inference
+            # br__building_spaces also tallies spaces only on floors that exist
+            # in the real BuildingPart geometry (CAT can list spaces on a floor
+            # the geometry lacks, so the last floor gets synthesized). Falls back
+            # to the raw CAT-summary value when br__building_spaces isn't there.
+            if 'br__building_spaces' in building_gdf_.columns:
                 def _units_from_spaces(d):
                     return sum(d.values()) if isinstance(d, dict) and d else None
 
@@ -2582,6 +2585,13 @@ DEFAULT_BUILDING_AGGS = PrettyDict(DEFAULT_BUILDING_AGGS)
 this mapping and the caller's ``aggregations`` argument are dropped."""
 
 
+# Default aggregation of column families identified by their namespace prefix.
+_PREFIX_AGGS = {
+    "rs__": "mean",  # satellite NDVI / LST / green share (remote_sensing layer)
+}
+DEFAULT_PREFIX_AGGS = tuple(_PREFIX_AGGS)
+
+
 def _coerce_centroid_gdf(gdf, geometry_col):
     """Return a GeoDataFrame using `geometry_col` (or its centroid) as geometry."""
     if geometry_col in gdf.columns:
@@ -2608,6 +2618,9 @@ def _resolve_aggregations(columns, aggregations):
             agg_map[col] = user[col]
         elif col in DEFAULT_BUILDING_AGGS:
             agg_map[col] = DEFAULT_BUILDING_AGGS[col]
+        elif str(col).startswith(DEFAULT_PREFIX_AGGS):
+            # Year-suffixed families (rs__ndvi_2025, ...) can't be listed by name.
+            agg_map[col] = next(op for pre, op in _PREFIX_AGGS.items() if str(col).startswith(pre))
     dropped = [c for c in columns if c not in agg_map]
     missing = [c for c in user if c not in columns]
     return agg_map, dropped, missing
@@ -2739,6 +2752,116 @@ def aggregate_to_h3(gdf, resolution=10, aggregations=None,
     agg["geometry"] = agg["__h3"].map(_hex_geom)
     agg = agg.rename(columns={"__h3": cell_id_col})
     return gpd.GeoDataFrame(agg, geometry="geometry", crs="EPSG:4326")
+
+
+def street_graph(streets):
+    """Node street centrelines into a graph with city2graph.
+
+    The lines are split at every crossing (``union_all``) and re-merged through
+    degree-2 points (``line_merge``), so each edge runs from one intersection or
+    dead end to the next; city2graph's ``segments_to_graph`` then builds the
+    node/edge tables. Crossings without a junction (bridges, tunnels) are noded
+    too, as the centrelines carry no levels.
+
+    Parameters
+    ----------
+    streets : geopandas.GeoDataFrame
+        Street centrelines (LineString/MultiLineString), e.g.
+        :func:`hypercadaster_ES.utils.get_streets_open_street_maps`.
+
+    Returns
+    -------
+    (geopandas.GeoDataFrame, geopandas.GeoDataFrame)
+        ``nodes`` indexed by ``node_id``; ``edges`` indexed by
+        ``(from_node_id, to_node_id, edge_key)`` with ``edge_id`` and
+        ``length_m``. Pass them to ``city2graph.gdf_to_nx(nodes, edges,
+        multigraph=True)`` for a networkx graph.
+    """
+    try:
+        import city2graph as c2g
+    except ImportError as exc:
+        raise ImportError("street_graph requires city2graph: "
+                          "pip install 'hypercadaster_ES[aggregation]'") from exc
+    import shapely
+    lines = streets.geometry[streets.geometry.notna()]
+    lines = lines[lines.geom_type.isin(["LineString", "MultiLineString"])]
+    noded = shapely.line_merge(shapely.union_all(lines.values))
+    parts = [g for g in shapely.get_parts(noded) if not g.is_empty and g.length > 0]
+    segments = gpd.GeoDataFrame(geometry=parts, crs=streets.crs)
+    nodes, edges = c2g.segments_to_graph(segments, multigraph=True, directed=False)
+    edges = edges.assign(edge_id=np.arange(len(edges)), length_m=edges.geometry.length)
+    return nodes, edges
+
+
+def aggregate_to_network(gdf, streets, aggregations=None, max_distance_m=50,
+                         geometry_col="building_centroid", as_nx=False):
+    """Aggregate a building-level GeoDataFrame onto a street network.
+
+    Each building is assigned to its nearest street edge (within
+    ``max_distance_m`` of its centroid; equidistant ties go to one edge) of the
+    graph built by :func:`street_graph`, and the assigned buildings are
+    aggregated per edge like :func:`aggregate_to_grid` does per cell.
+
+    Parameters
+    ----------
+    gdf : geopandas.GeoDataFrame
+        Building frame in a metric CRS.
+    streets : geopandas.GeoDataFrame
+        Street centrelines; reprojected to the buildings' CRS.
+    aggregations : dict[str, str|callable], optional
+        Override or extend `DEFAULT_BUILDING_AGGS` (``rs__*`` columns default to
+        the mean).
+    max_distance_m : float, default 50
+        Buildings farther than this from every street stay unassigned.
+    geometry_col : str, default "building_centroid"
+        Column to use as the building point.
+    as_nx : bool, default False
+        Return a networkx MultiGraph (city2graph ``gdf_to_nx``) instead.
+
+    Returns
+    -------
+    (geopandas.GeoDataFrame, geopandas.GeoDataFrame) | networkx.MultiGraph
+        ``(nodes, edges)``; edges carry ``n_buildings`` (0 where none) and the
+        aggregated columns.
+    """
+    pts = _coerce_centroid_gdf(gdf, geometry_col)
+    if pts.crs is None or not pts.crs.is_projected:
+        raise ValueError(
+            "aggregate_to_network requires a projected (metric) CRS. "
+            "Reproject the input GeoDataFrame first (e.g. to EPSG:25831)."
+        )
+    nodes, edges = street_graph(streets.to_crs(pts.crs))
+
+    candidate_cols = [c for c in gdf.columns
+                      if c not in ("geometry", geometry_col, "building_geometry",
+                                   "parcel_geometry", "parcel_centroid",
+                                   "postal_addresses_location", "building_centroid")]
+    agg_map, dropped, missing = _resolve_aggregations(candidate_cols, aggregations)
+    if missing:
+        utils.log_detail(f"aggregate_to_network: ignoring {len(missing)} aggregations for columns not in gdf: {missing}")
+
+    # Positional ids on both sides; sjoin_nearest repeats a building on
+    # equidistant edges, so keep its first match only.
+    left = pts[list(agg_map.keys())].copy()
+    left["geometry"] = pts.geometry.values
+    left = gpd.GeoDataFrame(left.reset_index(drop=True), geometry="geometry", crs=pts.crs)
+    right = gpd.GeoDataFrame({"__edge": edges["edge_id"].to_numpy()},
+                             geometry=edges.geometry.values, crs=pts.crs)
+    joined = gpd.sjoin_nearest(left, right, how="inner", max_distance=max_distance_m)
+    joined = joined[~joined.index.duplicated(keep="first")]
+
+    grouped = joined.groupby("__edge")
+    agg = grouped.size().rename("n_buildings").to_frame()
+    if agg_map:
+        agg = agg.join(grouped.agg(agg_map))
+    stats = agg.reindex(edges["edge_id"].to_numpy())
+    stats["n_buildings"] = stats["n_buildings"].fillna(0).astype(int)
+    stats.index = edges.index
+    edges = edges.join(stats)
+    if as_nx:
+        import city2graph as c2g
+        return c2g.gdf_to_nx(nodes, edges, multigraph=True)
+    return nodes, edges
 
 
 # --------------------------------------------------------------------------- #

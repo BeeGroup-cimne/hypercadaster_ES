@@ -541,9 +541,15 @@ no-op or to the columns that can be computed.
 
 ## 🌦️ Weather Indicators (weather_layer=True)
 
-Annually-aggregated ERA5-Land climate indicators, joined (before the POI join) by
-snapping each building to the nearest 0.1° ERA5-Land cell that carries data
-(coastal buildings fall back to the closest inland cell). Column names follow
+Annually-aggregated ERA5-Land climate indicators, joined (before the POI join):
+the indicators are computed at the ERA5-Land grid points (0.1° apart) and each
+building gets them interpolated bilinearly between the four points around its
+centroid, by its position between them (`join_weather(interpolation="bilinear")`,
+the default; counts such as heatwave days become fractional), after bringing
+each point to the building's ground elevation (below). Sea points without
+data drop out and the others are re-weighted; a building with none around takes
+the closest point with data. `interpolation="nearest"` snaps each building to
+the nearest point instead. Column names follow
 `we__{indicator}_{year}` (`we__` namespace prefix, snake_case indicator, year as
 a **suffix**); one column per requested year (`weather_years`, default the 5 most
 recent complete calendar years).
@@ -557,10 +563,143 @@ recent complete calendar years).
 | `we__air_temperature_mean_{year}` / `we__air_temperature_min_{year}` / `we__air_temperature_max_{year}` | °C | Mean / min / max 2 m air temperature |
 | `we__relative_humidity_mean_{year}` | % | Mean relative humidity |
 | `we__wind_speed_mean_{year}` | m/s | Mean 10 m wind speed |
+| `we__heatwave_days_{year}` | days | Days closing a run of ≥ 3 days whose daylight heat-index maximum exceeds 33 °C |
+| `we__tropical_nights_{year}` / `we__torrid_nights_{year}` / `we__infernal_nights_{year}` | days | Days whose night-time (21–08 h local) minimum heat index exceeds 20 / 25 / 30 °C |
+| `we__hi_max_{band}_days_{year}` / `we__hi_mean_{band}_days_{year}` | days | Days whose daylight (09–20 h) max / mean heat index is in each NWS band: `safe` < 27, `caution` 27–33, `extreme_caution` 33–41, `hazardous` 41–52, `extreme_hazardous` 52–92, `beyond_human_limit` ≥ 92 °C |
 
-`weather_indicators` selects a subset of these stems (default: all nine). Buildings
+The heat-stress counts follow CR_BCN_meteo's `calculator_heat_kpis`: the hourly
+heat index is the Lu & Romps (2022) extended heat index of air temperature and
+relative humidity (`pythermalcomfort`), interpolated from a 1 °C × 1 % table
+(`hc.weather.heat_index`); see `hc.weather.heat_stress_statistics`.
+
+`weather_indicators` selects a subset of these stems (default: all 25). Buildings
 with no resolvable cell (e.g. invalid geometry) get `NaN`. Source: Copernicus
 Climate Data Store ERA5-Land (see [Data Sources](data-sources-coverage.md)).
+
+### How the weather indicators are computed, and how to read them
+
+1. **Data.** ERA5-Land (ECMWF reanalysis), hourly, on a 0.1° grid (~8 × 11 km
+   at 41° N), from the ARCO analysis-ready store (CDS fallback): 2 m air and dew
+   point temperature (→ relative humidity), 10 m wind, downward solar radiation
+   (GHI), precipitation. One calendar year at a time (`weather_years`).
+2. **Per grid point, per year** (`hc.weather.weather_statistics`), on local
+   calendar days (`Europe/Madrid`):
+   - degree days from the **daily mean** air temperature:
+     `HDD = Σ max(0, 18 − T_day)`, `CDD = Σ max(0, T_day − 21)`;
+   - the hourly **heat index** (Lu & Romps 2022, `pythermalcomfort`) of air
+     temperature and humidity; it equals the air temperature in dry heat and
+     runs slightly above it on humid nights (20 °C at 90 % → 21.0 °C);
+   - per day: the **daylight** (09–20 h) maximum and mean heat index, and the
+     **night** minimum over 00–08 h and 21–23 h of the same date;
+   - `heatwave_days`: days whose daylight maximum **and those of the two days
+     before** exceed 33 °C; `tropical / torrid / infernal_nights`: days whose
+     night minimum exceeds 20 / 25 / 30 °C; `hi_*_{band}_days`: days per NWS
+     band. These follow CR_BCN_meteo, **not** AEMET's definitions (AEMET's
+     tropical night is a daily minimum *air* temperature ≥ 20 °C).
+3. **Per building**: each of the four grid points around it is first brought
+   to the building's ground elevation (`elevation`, from the DEM): its hourly
+   air temperature shifted by the lapse rate times the height difference with
+   the point's terrain (the mean DEM height of its 0.1° cell, as ERA5-Land's
+   own orography). The lapse rate is estimated from the ERA5-Land grid around
+   the area, hour by hour (temperature on terrain height, latitude and
+   longitude), and summarised by month and local hour, so nights get their
+   weaker lapse rate and afternoons their steeper one (around Cubells −3.4 and
+   −4.4 K/km; −6.5 K/km where the grid is too flat). The dew point moves by
+   −2 K/km and the humidity accordingly, and the
+   indicators **recomputed** from that series (they are counts above
+   thresholds, which do not move linearly). Then they are interpolated
+   bilinearly by the building's position between the points, so counts become
+   fractional. (`merge(weather_elevation_correction=False)` /
+   `join_weather(dem_dir=None)`: no elevation correction.)
+4. **Per grid / H3 cell** (aggregation): the mean of its buildings; cells
+   without buildings are interpolated linearly between the built cells.
+
+**Why the values can look high, or change a lot over a few kilometres:**
+
+- *They are a 9 km reanalysis, not a station.* Each grid point is the average
+  of ~90 km² of terrain, and ERA5-Land is known to run warm at night in inland
+  basins with frequent inversions. Lleida's central point (2025): July mean
+  night minimum 20.8 °C, 70 nights with air Tmin ≥ 20 °C, 76 by the heat-index
+  definition — several times what a station in the plain usually records.
+- *Counts above a threshold amplify small differences.* Around Cubells the two
+  northern grid points (Segarra plateau) are ~1.5 °C cooler in summer than the
+  two southern ones (mean daily max 31.1–31.2 vs 32.6–32.9 °C): 20 vs 27–32
+  heatwave days and 33–35 vs 62–65 tropical nights. With the elevation
+  correction the buildings follow their own height instead (Cubells, 276–512 m:
+  18–34 heatwave days, correlation with elevation −0.96).
+- *One year is one year.* `weather_years=1` is the latest complete year (2025,
+  a very hot summer); several years give `we__*_{year}` per year to compare.
+- Use them to compare places and years with each other, not as absolute local
+  observations; the degree days and means are more robust than the counts.
+
+## 🛰️ Satellite Surface Indicators (remote_sensing_layer=True)
+
+The season's (default June–August) median **NDVI** from Sentinel-2 L2A (10 m) and
+**land surface temperature** from the Landsat 8/9 Collection 2 Level-2 product
+(°C), fetched through `greenshadow` onto one co-registered 10 m raster per
+municipality (`{wd}/remote_sensing/{cadaster_code}_{year}_m06-08.tif`, bands
+`ndvi`, `lst`). Clouds are masked per pixel before the median. Year as a
+**suffix**; `{b}` is each radius of `remote_sensing_buffers` (default 100 m).
+
+| Column pattern | Unit | Description |
+|----------------|------|-------------|
+| `rs__ndvi_{year}` | – | Mean NDVI of the pixels inside the footprint (the roof) |
+| `rs__lst_{year}` | °C | Mean LST over the footprint (TIRS samples at 100 m: a block-scale value) |
+| `rs__ndvi_{b}m_{year}` | – | Mean NDVI within `b` m of the building centroid |
+| `rs__lst_{b}m_{year}` | °C | Mean LST within `b` m of the building centroid |
+| `rs__green_share_{b}m_{year}` | 0–1 | Share of pixels with NDVI ≥ 0.3 within `b` m |
+
+With `remote_sensing_lst_model=True` (`hc.lst_model`; greenshadow >= 1.3.0):
+
+| Column pattern | Unit | Description |
+|----------------|------|-------------|
+| `rs__lst_model_season_{year}` | °C | Modelled LST at the Landsat overpass (~10:40 UTC, ~12:40 local summer time), mean over every day of the season, clear or not |
+| `rs__lst_model_heatwave_{year}` | °C | Same, mean over the season's heatwave days (`weather.heat_stress_daily`); NaN when there are none |
+| `rs__lst_model_hottest_{year}` | °C | Same, on the day with the warmest air at the overpass |
+| `rs__lst_model_{season,heatwave,hottest}_{b}m_{year}` | °C | Within `b` m of the building |
+
+Each pixel's `LST − T_air` is regressed on the ERA5-Land air temperature, GHI,
+wind and humidity at the acquisition minute of every clear Landsat date of the
+training years (`remote_sensing_lst_model_years`, default 5; all seasons, ~40
+dates a year), slopes shrunk towards the area-wide fit, after dropping the dates
+whose whole scene departs from the model (thin cloud, haze). The products raster
+(`*_lstmodel.tif`) also holds `lst_model_rmse` and `lst_model_n_obs`; its tags hold
+the leave-one-date-out validation. The model only knows the overpass time of day:
+afternoons and nights come from the MODIS fusion below.
+
+With `remote_sensing_lst_fusion=True` (`hc.lst_fusion`; implies the LST model; greenshadow >= 1.4.0):
+
+| Column pattern | Unit | Description |
+|----------------|------|-------------|
+| `rs__lst_afternoon_{season,heatwave,hottest}_{year}` | °C | Modelled LST at the Aqua day pass (~13:30–14:00 local solar time, ~15:40 local summer time): mean over the season, over its heatwave days, on the day with the warmest air at that hour |
+| `rs__lst_evening_{season,heatwave,hottest}_{year}` | °C | Same at the Terra night pass (~21:10 solar, ~23:10 local summer time) |
+| `rs__lst_night_{season,heatwave,hottest}_{year}` | °C | Same at the Aqua night pass (~02:50 solar, ~04:50 local summer time, near the daily minimum; the night ending on that date) |
+| `rs__lst_{afternoon,evening,night}_{season,heatwave,hottest}_{b}m_{year}` | °C | Within `b` m of the building |
+
+Two steps. In time, at 1 km: per MODIS cell and pass, the LST model above is
+fitted on the Terra/Aqua observations of the training years (~1 000 per pass
+over 5 years) against the ERA5-Land weather at each observation's minute (the
+orbits drift, so each observation keeps its own view time). In space, 1 km to
+10 m: each product is regressed, across the 1 km cells inside the
+municipality, on fine predictors averaged to 1 km — the overpass LST of the
+LST model, NDVI and the cadastral built fraction (both averaged within 200 m)
+— with the predictor subset chosen by leave-one-cell-out error, and the
+regression's residual per cell is added back (bilinear), so the 1 km values are
+kept. By day the pattern follows the overpass LST; at night the built fraction
+(the urban heat island). The fusion raster (`*_lstfusion.tif`) is masked to the
+municipality (its cadastral zoning: beyond it the built fraction misses the
+neighbours' buildings) and is not gap-filled by the aggregation; its tags hold,
+per time of day, the pass time, the 1 km leave-one-date-out validation, each
+product's sharpening regression, and a day-time degrade test (the overpass LST
+averaged to 1 km and sharpened back with NDVI and the built fraction). No 10 m
+truth exists at night: the night maps rest on the 1 km regression holding at
+finer scale.
+
+A footprint smaller than a pixel takes the pixel under its centroid. The same
+raster aggregates to square cells, H3 hexagons and street-network edges/nodes
+with `hc.remote_sensing.aggregate_to_grid / aggregate_to_h3 /
+aggregate_to_network` (columns `n_pixels`, `{ndvi,lst}_{mean,std,p10,p90}`,
+`green_share`), which also cover parks and streets without buildings.
 
 ## 📍 Points of Interest (pois_layer=True)
 
@@ -643,6 +782,7 @@ For groups with subgroups (e.g. `amenity` → `food`, `education`, …) the colu
 | POI Proximity                                              | pois_layer=True      | pois_layer=True      | pois_layer=True      | pois_layer=True      |
 | Socioeconomic indicators                                   | social_ES_layer=True | social_ES_layer=True | social_ES_layer=True | social_ES_layer=True |
 | Weather indicators                                         | weather_layer=True   | weather_layer=True   | weather_layer=True   | weather_layer=True   |
+| Satellite NDVI / LST `rs__*`                               | remote_sensing_layer=True | remote_sensing_layer=True | remote_sensing_layer=True | remote_sensing_layer=True |
 | Essential Characteristics of Households and People `ec__*` | -                    | social_ES_layer=True | -                    | social_ES_layer=True |
 | Commercial Premises                                        | Barcelona Only       | Barcelona Only       | Barcelona Only       | Barcelona Only       |
 

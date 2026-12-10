@@ -60,6 +60,11 @@ pp.pprint(names, compact=True)
 
 # Convert INE codes to cadastral codes
 cadaster_codes = hc.utils.ine_to_cadaster_codes(ine_codes)
+
+# The municipalities touching the box extend beyond it: widen the box to their
+# whole outline for the weather grid and the satellite layer.
+full_bbox = hc.utils.municipalities_bbox(wd, ine_codes)
+print(f"Box widened to the municipalities' outline: {full_bbox}")
 print(f"\nCorresponding cadastral codes: {cadaster_codes}")
 
 # Download all required data for discovered municipalities
@@ -84,7 +89,12 @@ use_CAT_files = True               # Use detailed CAT format files
 CAT_files_rel_dir = "CAT_files"    # Directory containing CAT files
 weather_layer = True               # Add annual ERA5-Land climate indicators
 weather_years = 5                  # ...for the 5 most recent complete years
-weather_bbox = bbox                # Download the weather grid over the same bounding box
+weather_bbox = full_bbox           # Weather grid over the municipalities' whole outline
+# Satellite NDVI / LST: joined once at the end over the whole box (one raster,
+# continuous across municipal borders), not per municipality inside merge().
+remote_sensing_layer = True        # needs: pip install 'hypercadaster_ES[remote_sensing]'
+remote_sensing_lst_model = False   # overpass LST model (ERA5-Land driven); memory grows with the box
+remote_sensing_lst_fusion = False  # afternoon / evening / night LST from MODIS (implies the model)
 
 # Perform analysis for all municipalities in bounding box
 print("Processing data without building inference for faster execution...")
@@ -107,6 +117,13 @@ gdf = hc.merge(
     weather_years=weather_years,
     weather_bbox=weather_bbox
 )
+
+# Satellite layer over the whole bounding box, after the merge of every municipality
+if remote_sensing_layer:
+    gdf = hc.remote_sensing.join_remote_sensing(
+        gdf, hc.utils.remote_sensing_dir_(wd), bbox=full_bbox,
+        lst_model=remote_sensing_lst_model, lst_fusion=remote_sensing_lst_fusion,
+        era5_dir=hc.utils.weather_era5_dir_(wd), cadaster_dir=hc.utils.cadaster_dir_(wd))
 
 # Filter only the buildings and the first address
 gdf = gdf[~gdf.building_status.isna()]

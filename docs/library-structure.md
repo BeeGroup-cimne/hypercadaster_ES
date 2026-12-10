@@ -14,11 +14,15 @@ pip install pdoc
 hypercadaster_ES/
 ├── functions.py         # Primary entry points: download(), merge()
 ├── downloaders.py       # Data acquisition (Catastro, CartoCiudad addresses, INE, DEM, Barcelona open data)
-├── mergers.py           # Joins all sources into one GeoDataFrame; grid/H3 aggregation
+├── mergers.py           # Joins all sources into one GeoDataFrame; grid/H3/network aggregation
 ├── building_inference.py# Geometric/space inference (br__* columns, shadows, footprints)
 ├── energy.py            # Per-space 3-D thermal model → EnergyPlus IDF
 ├── social.py            # INE socioeconomic indicators via social_ES (income, population, ...)
 ├── weather.py           # ERA5-Land → weather_layer indicators, climate stats + EPW files
+├── aggregation.py       # Config-driven grid/H3 aggregation (aggregation_config.yaml) → GeoPackage + QGIS project
+├── lst_model.py         # Per-pixel LST model at the Landsat overpass, ERA5-Land driven (season / heatwave / hottest-day maps)
+├── lst_fusion.py        # Afternoon / evening / night LST: MODIS day/night passes modelled at 1 km, sharpened to 10 m
+├── remote_sensing.py    # Satellite NDVI + LST raster (greenshadow) → rs__* columns; grid/H3/network
 ├── utils.py             # Geometry, codes, plotting and DB read helpers
 ├── interoperability.py  # Dataset builders for external tools (e.g. IREC)
 └── _db.py               # DuckDB persistence layer (internal)
@@ -63,9 +67,13 @@ spatial-aggregation helpers:
 - **`aggregate_to_grid(gdf, cell_size_m=100, ...)`** — buildings → regular
   square grid cells.
 - **`aggregate_to_h3(gdf, resolution=10, ...)`** — buildings → H3 hexagons.
+- **`aggregate_to_network(gdf, streets, max_distance_m=50, ...)`** — buildings →
+  their nearest street edge of the graph built by **`street_graph(streets)`**
+  (centrelines noded at every crossing, then city2graph `segments_to_graph`);
+  returns `(nodes, edges)` or, with `as_nx=True`, a networkx graph.
 
-Both take a metric-CRS building GeoDataFrame and a column→aggregation mapping
-(defaults in `DEFAULT_BUILDING_AGGS`).
+All take a metric-CRS building GeoDataFrame and a column→aggregation mapping
+(defaults in `DEFAULT_BUILDING_AGGS`; `rs__*` columns default to the mean).
 
 ## 🏗️ building_inference.py — geometric inference
 
@@ -237,6 +245,70 @@ statistics and cached per-year EPW files:
   stores first (`_load_ARD`, no CDS queue; `HC_ERA5_ARD=0` to disable) and the classic
   `cdsapi` retrieve (GRIB/CSV) as fallback; the grid extent adapts to the requested
   province.
+
+## 🧩 aggregation.py — config-driven grids, GeoPackage and QGIS project
+
+`aggregate_and_export(gdf, out_dir, name, config=None, rasters=...)` aggregates a
+merged building frame onto the grids of `aggregation_config.yaml` (packaged
+default: a 100 m grid and H3 resolution 10) and writes `{name}.gpkg` (one layer
+per grid + an `aggregation_columns` provenance table), the gap-filled satellite
+raster and `{name}.qgz`, a styled QGIS project built by `_qgis_builder.py`
+under QGIS's own Python (`HC_QGIS_PYTHON` or `python3` with PyQGIS).
+
+- The config lists the building columns and their aggregation (`sum`, `mean`,
+  weighted mean, `sum_per_ha`, `share` of values, ...), `{year}` / wildcard
+  column patterns and `derived` pandas expressions. **Entries whose column is
+  missing or empty are skipped and not stored.**
+- NDVI / LST per cell come from the raster's pixels after
+  `remote_sensing.fill_gaps` interpolates the ones without a clear observation,
+  so cells without buildings get values (`{band}_interpolated_share` says how
+  much was filled).
+- Cell ids are absolute (`"{floor(x/size)}_{floor(y/size)}"`, H3 index).
+
+## 🛰️ remote_sensing.py — satellite NDVI and land surface temperature
+
+One two-band raster (`ndvi`, `lst` in °C) per municipality, on a 10 m grid in
+the frame's CRS, from `greenshadow.satellite` (optional extra
+`hypercadaster_ES[remote_sensing]`; Sentinel-2 L2A NDVI and Landsat 8/9 C2 L2
+surface temperature, per-pixel cloud masks, season median):
+
+- **`download_surface_indicators(aoi, path, year, months=(6, 8), ...)`** /
+  **`municipality_surface_indicators(rs_dir, name, bounds, ...)`** — build or
+  reuse the cached GeoTIFF; **`read_surface_indicators(path)`** reads it back.
+- **`join_remote_sensing(gdf, rs_dir, year, buffers=(100,), ...)`** — the
+  `merge(remote_sensing_layer=True)` orchestrator: `rs__ndvi/lst_{year}` over the
+  footprint and `rs__{ndvi,lst,green_share}_{b}m_{year}` around it.
+- **`aggregate_to_grid(raster, cell_size_m)`**, **`aggregate_to_h3(raster,
+  resolution)`**, **`aggregate_to_network(raster, streets, buffer_m=20)`** — the
+  PIXELS summarised per square cell (absolute ids), H3 hexagon, and street edge
+  corridor / intersection (city2graph graph), so areas without buildings count.
+
+> 📖 **[Land Surface Temperature Models](lst-model.md)** explains how the
+> composite, the overpass model and the MODIS fusion are computed and
+> validated, and their limits. The two sections below are the module/API map.
+
+## 🌡️ lst_model.py — LST at the Landsat overpass on any day
+
+Per-pixel ridge regression of `LST − T_air` on the ERA5-Land air temperature,
+GHI, wind and humidity at each clear Landsat acquisition of several years
+(greenshadow >= 1.3.0, `get_lst(composition="stack")`):
+
+- **`lst_model_for_area(rs_dir, name, bounds, crs, era5_dir, year, ...)`** — end
+  to end: cached Landsat stack, weather, date screening, fit, cross-validation,
+  season products → `{name}_{year}_m06-08_lstmodel.tif`.
+- **`fit_pixel_model`**, **`predict`**, **`screen_dates`**, **`cross_validate`**,
+  **`season_products`** — the steps, usable on any `(t, y, x)` stack.
+
+## 🌙 lst_fusion.py — afternoon, evening and night LST (MODIS)
+
+The `lst_model` model per 1 km MODIS cell and pass (Aqua day, Terra night, Aqua
+night; greenshadow >= 1.4.0, `get_modis_lst_years`), sharpened to 10 m on the
+overpass LST, NDVI and the built fraction:
+
+- **`lst_fusion_for_area(rs_dir, name, bounds, crs, era5_dir, year, like=, model_raster=, geoms=, area=)`**
+  — end to end → `{name}_{year}_m06-08_lstfusion.tif`.
+- **`modis_stack`**, **`pass_models`**, **`Sharpener`** (`apply`,
+  `degrade_test`), **`built_fraction`** — the steps.
 
 ## 🗄️ _db.py — DuckDB persistence (internal)
 

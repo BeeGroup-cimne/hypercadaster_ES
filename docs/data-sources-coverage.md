@@ -285,6 +285,29 @@ indicators) and the EnergyPlus weather files (EPW) exported by the energy module
   horizontal irradiation, temperature/humidity/wind summaries
 - **License**: Copernicus / ECMWF (free, attribution required)
 
+### Satellite imagery (Sentinel-2, Landsat 8/9)
+
+Used for the `remote_sensing_layer` (NDVI and land surface temperature), read
+through [greenshadow](https://github.com/BeeGroup-cimne/greenshadow) from the
+Microsoft Planetary Computer STAC catalogue (anonymous access).
+
+- **NDVI**: Sentinel-2 L2A (ESA Copernicus), bands B04/B08 at 10 m; clouds and
+  shadows masked with the Scene Classification layer; season median.
+- **LST**: Landsat 8/9 Collection 2 Level-2 surface temperature (USGS, band 10,
+  `ST_B10`); clouds, cirrus and shadows masked with QA_PIXEL; season median.
+  TIRS samples at 100 m (delivered on 30 m, resampled to the common 10 m grid),
+  so it is a block-scale temperature. Sentinel-2 has no thermal band and
+  Sentinel-3 SLSTR is 1 km, hence Landsat.
+- **Revisit**: Sentinel-2 ~5 days, Landsat 8+9 8 days (before clouds).
+- **MODIS LST** (`remote_sensing_lst_fusion`): MOD11A1 / MYD11A1 collection 6.1
+  daily LST at 1 km (NASA), Terra and Aqua, day and night passes, QC-filtered
+  (LST error ≤ 2 K). Planetary Computer's archive has gaps (tile h18v04, NE
+  Spain: no item from July to at least October 2025); each year is cached under
+  `{wd}/remote_sensing/{code}_modis_lst_{year}.tif` and the gaps only thin the
+  training set. ~3 min per year and municipality.
+- **License**: Copernicus Sentinel data (free, attribution); Landsat and MODIS
+  (public domain, USGS / NASA).
+
 ## 🗺️ Geographic Coverage & Scale
 
 ### National Coverage Areas
