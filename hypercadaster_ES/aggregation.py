@@ -97,37 +97,53 @@ def _is_listlike(series):
 _YEAR_TOKEN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\{year\}[A-Za-z0-9_]*")
 
 
-def _expand_year(expr, columns):
-    """``expr`` with its ``{year}`` columns set to the latest year all of them
-    have (``None`` when there is none)."""
+def _common_years(expr, columns):
+    """The years all the ``{year}`` columns of ``expr`` have (``None`` when it
+    has none)."""
     tokens = set(_YEAR_TOKEN.findall(str(expr)))
     if not tokens:
-        return str(expr)
+        return None
     common = None
     for t in tokens:
         ys = set(_year_columns(columns, t))
         common = ys if common is None else common & ys
-    if not common:
+    return sorted(common)
+
+
+def _expand_year(expr, columns):
+    """``expr`` with its ``{year}`` columns set to the latest year all of them
+    have (``None`` when there is none)."""
+    years = _common_years(expr, columns)
+    if years is None:
+        return str(expr)
+    if not years:
         return None
-    return str(expr).replace("{year}", str(max(common)))
+    return str(expr).replace("{year}", str(max(years)))
 
 
 def add_derived_columns(frame, derived):
     """Evaluate the ``derived`` ``{name: pandas expression}`` entries on
-    ``frame`` (``{year}`` in a column name: the latest year its columns share).
-    Returns ``(frame, skipped)``, ``skipped`` mapping each name that could not
-    be computed (e.g. a referenced column is absent) to the reason."""
+    ``frame``. ``{year}`` in the expression's columns: the latest year they
+    share, or, with ``{year}`` in the name too, every year they share (one
+    column per year). Returns ``(frame, skipped)``, ``skipped`` mapping each
+    name that could not be computed (e.g. a referenced column is absent) to the
+    reason."""
     skipped = {}
     for name, expr in (derived or {}).items():
-        expanded = _expand_year(expr, frame.columns)
-        if expanded is None:
+        years = _common_years(expr, frame.columns)
+        if years is not None and not years:
             skipped[name] = f"derived '{expr}': no year with all its columns"
             continue
-        expr = expanded
-        try:
-            frame[name] = pd.to_numeric(frame.eval(str(expr), engine="python"), errors="coerce")
-        except Exception as exc:  # noqa: BLE001 - a missing input skips the entry
-            skipped[name] = f"derived '{expr}': {type(exc).__name__}: {exc}"
+        if years is None or "{year}" not in str(name):
+            todo = [(str(name).replace("{year}", ""), _expand_year(expr, frame.columns))]
+        else:
+            todo = [(str(name).replace("{year}", str(y)), str(expr).replace("{year}", str(y)))
+                    for y in years]
+        for col, ex in todo:
+            try:
+                frame[col] = pd.to_numeric(frame.eval(ex, engine="python"), errors="coerce")
+            except Exception as exc:  # noqa: BLE001 - a missing input skips the entry
+                skipped[col] = f"derived '{ex}': {type(exc).__name__}: {exc}"
     return frame, skipped
 
 
@@ -156,11 +172,7 @@ def resolve_building_specs(frame, entries, years="latest"):
             if not found:
                 skipped.append((pattern, "no column in the frame"))
                 continue
-            entry_years = entry.get("years", years)
-            chosen = (sorted(found) if entry_years == "all"
-                      else [max(found)] if entry_years == "latest"
-                      else [y for y in sorted(found) if y in set(map(int, entry_years))])
-            matches = [found[y] for y in chosen]
+            matches = [found[y] for y in _pick_years(found, entry.get("years", years))]
         elif any(ch in pattern for ch in "*?"):
             matches = [c for c in cols if fnmatch.fnmatchcase(str(c), pattern)]
         else:
@@ -192,13 +204,27 @@ def resolve_building_specs(frame, entries, years="latest"):
                               "empty": empty})
                 continue
             suffix = "wmean" if (agg == "mean" and weight) else agg
-            name = entry.get("name") if len(matches) == 1 else None
+            name = entry.get("name")
+            if len(matches) > 1 and "{year}" not in str(name):
+                name = None                       # one output per column
             if name and "{year}" in name:
                 y = _YEAR.search(str(col))
                 name = name.replace("{year}", y.group(0) if y else "")
             specs.append({"name": name or f"{col}_{suffix}", "column": col, "agg": agg,
                           "weight": weight, "empty": empty})
     return specs, skipped
+
+
+def _pick_years(found, years):
+    """The years of ``found`` (``{year: column}``) that ``years`` selects:
+    ``latest``, ``all`` or a list of years."""
+    if not found:
+        return []
+    if years == "all":
+        return sorted(found)
+    if years in (None, "latest"):
+        return [max(found)]
+    return [y for y in sorted(found) if y in set(map(int, years))]
 
 
 def _slug(v):
@@ -520,7 +546,8 @@ def parse_aggregations(aggregations):
 
 def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
                          satellite_label=None, qgis_python=None, verbose=True,
-                         extra_rasters=None, area=None, aggregations=None):
+                         extra_rasters=None, area=None, aggregations=None, stations=None,
+                         satellite_cells=None, project_raster=None):
     """Aggregate ``gdf`` (and the satellite rasters) per the config onto the
     configured grids, write ``{out_dir}/{name}.gpkg`` and, when PyQGIS is
     available, ``{out_dir}/{name}.qgz``.
@@ -562,6 +589,18 @@ def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
         "grid_500m", "h3_50m"]`` (:func:`parse_aggregations`); default the
         config's ``aggregations``, else :data:`DEFAULT_AGGREGATIONS`
         (buildings, a 100 m grid and ~100 m H3 hexagons).
+    stations : geopandas.GeoDataFrame, optional
+        The weather stations the climate was aligned to
+        (:func:`hypercadaster_ES.validation.station_layer`); default the ones
+        ``merge`` kept in ``gdf.attrs["weather_stations"]``. Written as the
+        config's ``weather_stations`` point layer (:func:`weather_station_layer`).
+    satellite_cells : dict, optional
+        ``{layer name: DataFrame}`` of satellite cell statistics indexed by the
+        cell id, used instead of computing them from ``rasters`` (e.g. combined
+        from several exports, :func:`export_tiles`).
+    project_raster : str, optional
+        Raster shown in the QGIS project when none is computed here (e.g. a
+        VRT of several exports' rasters).
     qgis_python : str, optional
         Python interpreter with PyQGIS (default: ``$HC_QGIS_PYTHON`` or
         ``python3``).
@@ -631,8 +670,10 @@ def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
             raster = _clip_raster(raster, area_geom, crs)
         raster_out = os.path.join(out_dir, f"{name}_satellite.tif")
         _write_raster(raster, raster_out)
-    elif scfg.get("enabled", True):
+    elif scfg.get("enabled", True) and not satellite_cells:
         skipped.append(("satellite", "no surface-indicators raster"))
+    if raster_out is None and project_raster and os.path.exists(project_raster):
+        raster_out = project_raster
 
     layers = {}
     cells_mode = cfg.get("cells", "all")
@@ -679,8 +720,12 @@ def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
         else:
             overlaps = building_cell_overlaps(geoms.values[ok], kind, arg, crs)
         table = aggregate_buildings(frame, overlaps, specs)
+        sat = None
         if raster is not None:
             sat = _satellite_stats(raster, kind, arg, scfg.get("statistics"), crs)
+        elif satellite_cells and satellite_cells.get(layer_name) is not None:
+            sat = satellite_cells[layer_name]
+        if sat is not None:
             how = "outer" if cells_mode == "all" else "left"
             table = table.join(sat, how=how)
         table["n_buildings"] = table["n_buildings"].fillna(0).astype(int)
@@ -748,7 +793,8 @@ def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
     building_layer = None
     if with_buildings and lcfg.get("enabled", True) and lcfg.get("columns"):
         bname = lcfg.get("name", "buildings")
-        cols = _building_layer_columns(frame, lcfg["columns"])
+        cols = _building_layer_columns(frame, lcfg["columns"],
+                                       lcfg.get("years", bcfg.get("years", "latest")))
         blayer = gpd.GeoDataFrame(frame[cols].copy(), geometry=geoms.values[ok], crs=crs)
         for c in cols:  # GeoPackage fields must be scalars
             if _is_listlike(blayer[c]):
@@ -760,25 +806,78 @@ def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
         building_layer = (bname, blayer, lcfg.get("maps") or [])
         utils.log_detail(f"{bname}: {len(blayer)} footprints, {len(cols)} columns")
 
+    # The weather stations the climate was aligned to, with the same climate
+    # outputs as the cells and what they measured.
+    wcfg = cfg.get("weather_stations") or {}
+    station_layer = None
+    if stations is None:
+        from hypercadaster_ES import validation
+        stations = validation.station_layer_from_attrs(gdf.attrs.get("weather_stations"))
+    if wcfg.get("enabled", True) and stations is not None and len(stations):
+        sname = wcfg.get("name", "weather_stations")
+        slayer = weather_station_layer(stations.to_crs(crs), specs)
+        slayer.to_file(gpkg, layer=sname, driver="GPKG")
+        station_layer = (sname, slayer, wcfg.get("maps") or [])
+        utils.log_detail(f"{sname}: {len(slayer)} stations, {slayer.shape[1] - 1} columns")
+
     qgz = None
     qcfg = cfg.get("qgis") or {}
     if qcfg.get("enabled", True) and (layers or building_layer is not None):
         qgz = write_qgis_project(out_dir, name, layers, raster_out, crs, qcfg,
                                  satellite_label=satellite_label, qgis_python=qgis_python,
                                  building_columns={s["name"]: s["empty"] for s in specs},
-                                 building_layer=building_layer)
+                                 building_layer=building_layer, station_layer=station_layer)
     return {"gpkg": gpkg, "qgis": qgz, "layers": layers, "skipped": skipped, "raster": raster_out}
 
 
-def _building_layer_columns(frame, patterns):
+def weather_station_layer(stations, specs):
+    """The ``weather_stations`` layer from
+    :func:`hypercadaster_ES.validation.station_layer`: ``station``,
+    ``source``, ``name``, ``altitude_m``; the climate outputs of ``specs``
+    (the resolved ``buildings`` entries) under their cell names; per year of
+    those outputs (else the latest), ``model_*`` / ``obs_*`` / ``err_*``
+    (model − observed) of the indicators a station reports, ``obs_n_days_*``
+    and ``station_offset_max_*`` / ``station_offset_min_*``."""
+    from hypercadaster_ES import validation, weather
+    st = stations
+    out = st[[c for c in ("station", "source", "name", "altitude_m") if c in st.columns]].copy()
+    years = set()
+    for spec in specs:
+        col = spec["column"]
+        if str(col).startswith(weather.WEATHER_PREFIX) and col in st.columns:
+            out[spec["name"]] = st[col].to_numpy()
+            m = re.search(r"_(\d{4})$", str(col))
+            if m:
+                years.add(int(m.group(1)))
+    if not years:
+        found = [int(m.group(1)) for c in st.columns
+                 if (m := re.match(r"station_offset_max_(\d{4})$", str(c)))]
+        years = {max(found)} if found else set()
+    for y in sorted(years):
+        for k, stem in validation.STATION_STEMS.items():
+            mc, oc = f"{weather.WEATHER_PREFIX}{stem}_{y}", f"obs_{k}_{y}"
+            if mc not in st.columns:
+                continue
+            out[f"model_{k}_{y}"] = pd.to_numeric(st[mc], errors="coerce").to_numpy()
+            if oc in st.columns:
+                out[oc] = pd.to_numeric(st[oc], errors="coerce").to_numpy()
+                out[f"err_{k}_{y}"] = out[f"model_{k}_{y}"] - out[oc]
+        for c in (f"obs_n_days_{y}", f"station_offset_max_{y}", f"station_offset_min_{y}"):
+            if c in st.columns:
+                out[c] = pd.to_numeric(st[c], errors="coerce").to_numpy()
+    return gpd.GeoDataFrame(out, geometry=st.geometry.values, crs=st.crs)
+
+
+def _building_layer_columns(frame, patterns, years="latest"):
     """The frame's columns matching ``patterns`` (plain names, ``{year}`` = the
-    latest year, ``*`` / ``?`` wildcards), in order, without duplicates."""
+    years ``years`` selects: ``latest``, ``all`` or a list, ``*`` / ``?``
+    wildcards), in order, without duplicates."""
     out = []
     for pat in patterns:
         pat = str(pat)
         if "{year}" in pat:
             found = _year_columns(frame.columns, pat)
-            matches = [found[max(found)]] if found else []
+            matches = [found[y] for y in _pick_years(found, years)]
         elif any(ch in pat for ch in "*?"):
             matches = [c for c in frame.columns if fnmatch.fnmatchcase(str(c), pat)]
         else:
@@ -923,17 +1022,38 @@ def _map_specs(layer, layer_name, maps, gpkg, building_columns, defaults=None):
     (``defaults``: the project-wide ``classes`` / ``method``)."""
     defaults = defaults or {}
     d_classes, d_method = int(defaults.get("classes", 9)), defaults.get("method", "jenks")
+    temporal = defaults.get("temporal", True)
     specs = []
     for m in maps:
         col, title = m.get("column"), m.get("title", m.get("column"))
+        years = None
         if col and "{year}" in col:
-            found = _year_columns(layer.columns, col)
+            found = {y: c for y, c in _year_columns(layer.columns, col).items()
+                     if pd.to_numeric(layer[c], errors="coerce").notna().any()}
             if not found:
                 continue
-            year = max(found)
-            col, title = found[year], str(title).replace("{year}", str(year))
-        if col not in layer.columns:
+            if temporal and len(found) > 1:
+                # One map for all the years, drawn for the year of the
+                # temporal controller (the latest one while it is off).
+                years = sorted(found)
+                cols = [found[y] for y in years]
+                title = str(title).replace("{year}", f"[{years[0]}–{years[-1]}]")
+            else:
+                year = max(found)
+                cols, title = [found[year]], str(title).replace("{year}", str(year))
+        elif col in layer.columns:
+            cols = [col]
+        else:
             continue
+        col = cols[-1]
+        if years:
+            # The latest year up to the controller's: a variable published
+            # every other year keeps its last value in between.
+            value = ("CASE WHEN @map_start_time IS NULL THEN " + f'"{col}"'
+                     + "".join(f' WHEN year(@map_start_time) >= {y} THEN "{c}"'
+                               for y, c in zip(years[::-1], cols[::-1])) + " END")
+        else:
+            value = f'"{col}"'
         # A building variable describes only the cells with buildings (it
         # is NULL or a 0 fill elsewhere): its map draws those cells alone,
         # through an expression NULL in the others, and its classes come
@@ -944,11 +1064,13 @@ def _map_specs(layer, layer_name, maps, gpkg, building_columns, defaults=None):
                 else "null" if col in building_columns else None)
         zero_class = False
         if kind == "null":
-            expression = f'CASE WHEN "n_buildings" > 0 THEN "{col}" END'
-            values = layer.loc[layer["n_buildings"] > 0, col]
+            expression = f'CASE WHEN "n_buildings" > 0 THEN {value} END'
+            values = layer.loc[layer["n_buildings"] > 0, cols]
         else:
-            expression, values = f'"{col}"', layer[col].dropna()
-        values = pd.to_numeric(values, errors="coerce").dropna()
+            expression, values = value, layer[cols]
+        # The classes of a map of several years: over all of them, so that
+        # one colour means the same value in every year.
+        values = pd.to_numeric(pd.Series(values.to_numpy().ravel()), errors="coerce").dropna()
         # A constant (or empty) variable makes a one-colour map: leave it out.
         if values.round(6).nunique() < 2:
             continue
@@ -960,12 +1082,18 @@ def _map_specs(layer, layer_name, maps, gpkg, building_columns, defaults=None):
         zeros = (values == 0)
         if (kind == "zero" or zeros.mean() >= 0.5) and zeros.any() and (values > 0).sum() > 1:
             zero_class, values, classes = True, values[values > 0], max(classes - 1, 2)
-        breaks = class_breaks(values, method, classes)
+        if m.get("symmetric"):
+            # Differences: classes of equal width centred on 0.
+            lim = float(np.nanmax(np.abs(values)))
+            breaks = [float(b) for b in np.linspace(-lim, lim, classes + 1)] if lim > 0 else []
+        else:
+            breaks = class_breaks(values, method, classes)
         if len(breaks) < 2:
             continue
         specs.append({"name": title, "type": "vector", "source": gpkg,
                       "layer": layer_name, "style": "graduated",
-                      "visible": False,
+                      "visible": False, "group": m.get("group"),
+                      "years": years,
                       "params": {"expression": expression, "breaks": breaks,
                                  "ramp": m.get("ramp", "viridis"),
                                  "classes": classes,
@@ -1019,17 +1147,187 @@ def export_merged(gdf, wd, bbox=None, name=None, out_dir=None, config=None,
         area=shapely.union_all(areas) if areas else None, aggregations=aggregations)
 
 
+def _config_patterns(cfg):
+    """The merged columns the config reads (``buildings`` entries and their
+    weights, the ``derived`` expressions' inputs, the building layer), as
+    regular expressions (``{year}`` = 4 digits, ``*`` / ``?`` wildcards)."""
+    bcfg = cfg.get("buildings") or {}
+    names = []
+    for e in bcfg.get("columns") or []:
+        names += [e.get("column"), e.get("weight")]
+    for expr in (bcfg.get("derived") or {}).values():
+        names += re.findall(r"[A-Za-z_][A-Za-z0-9_]*(?:\{year\}[A-Za-z0-9_]*)?", str(expr))
+    names += list((cfg.get("building_layer") or {}).get("columns") or [])
+    names += ["building_reference", "cadaster_code"]
+    return [re.compile("^" + re.escape(str(n)).replace(r"\{year\}", r"\d{4}")
+                       .replace(r"\*", ".*").replace(r"\?", ".") + "$")
+            for n in dict.fromkeys(n for n in names if n)]
+
+
+def _combine_satellite_cells(parts):
+    """Satellite cell statistics of several exports (a list of DataFrames
+    indexed by the cell id) as one: a cell in several of them (on the border
+    of their areas, each with the pixels of its side) gets ``n_pixels``
+    summed, ``*_std`` pooled and the other statistics (means, shares,
+    percentiles: these approximate) averaged weighted by ``n_pixels``."""
+    parts = [p for p in parts if p is not None and len(p)]
+    if not parts:
+        return None
+    df = pd.concat(parts)
+    if not df.index.duplicated().any():
+        return df
+    once = df[~df.index.duplicated(keep=False)]
+    dup = df[df.index.duplicated(keep=False)]
+    w = dup["n_pixels"].fillna(0).astype(float) if "n_pixels" in dup else pd.Series(1.0, index=dup.index)
+    w = w.where(w > 0, 1e-9)
+    g = w.groupby(level=0).sum()
+    out = pd.DataFrame(index=g.index)
+    for c in dup.columns:
+        v = pd.to_numeric(dup[c], errors="coerce")
+        if c == "n_pixels":
+            out[c] = v.groupby(level=0).sum()
+            continue
+        ok = v.notna()
+        ww = w.where(ok, 0.0)
+        mean = (v.fillna(0) * ww).groupby(level=0).sum() / ww.groupby(level=0).sum().replace(0, np.nan)
+        if c.endswith("_std") and f"{c[:-4]}_mean" in dup.columns:
+            m = pd.to_numeric(dup[f"{c[:-4]}_mean"], errors="coerce")
+            mm = (m.fillna(0) * ww).groupby(level=0).sum() / ww.groupby(level=0).sum().replace(0, np.nan)
+            second = ((v ** 2 + (m - mm.reindex(m.index).to_numpy()) ** 2).fillna(0) * ww)
+            out[c] = np.sqrt(second.groupby(level=0).sum() / ww.groupby(level=0).sum().replace(0, np.nan))
+        else:
+            out[c] = mean
+    return pd.concat([once, out[dup.columns]])
+
+
+def export_tiles(wd, tiles, name, out_dir=None, config=None, aggregations=None,
+                 remote_sensing_year=None, remote_sensing_months=(6, 8)):
+    """One GeoPackage and QGIS project from areas merged and exported apart
+    (an area too large for one run, split with
+    :func:`hypercadaster_ES.utils.split_municipalities`, each part through
+    :func:`hypercadaster_ES.merge_bounding_box` and :func:`export_merged`).
+
+    ``tiles``: the parts' names (``{wd}/aggregations/{tile}/``, each with its
+    ``{tile}_merged.pkl`` merged frame, its GeoPackage and its satellite
+    raster). The buildings' columns the config reads are taken from every
+    part and aggregated again together, so the cells on the parts' borders
+    hold all their buildings; the satellite cell statistics are combined from
+    the parts' layers (:func:`_combine_satellite_cells`) and the project shows
+    a VRT of their rasters; the weather stations of every part are kept once
+    (the copy of the part whose municipalities hold the station, else the
+    first). Writes ``{out_dir}/{name}.gpkg`` / ``.qgz`` (default
+    ``{wd}/aggregations/{name}``); returns what :func:`aggregate_and_export`
+    returns.
+
+    Each part was modelled on its own: the satellite models, the urban heat
+    island fit and the station correction (with the stations within 10 km of
+    the part) can differ slightly from one side of a border to the other.
+    """
+    import pyogrio
+    from hypercadaster_ES import validation
+    cfg = load_config(config)
+    patterns = _config_patterns(cfg)
+    out_dir = out_dir or os.path.join(wd, "aggregations", name)
+    os.makedirs(out_dir, exist_ok=True)
+    frames, stations, sat, rasters, areas = [], [], {}, [], []
+    for tile in tiles:
+        d = os.path.join(wd, "aggregations", tile)
+        f = pd.read_pickle(os.path.join(d, f"{tile}_merged.pkl"), compression="gzip")
+        keep = [c for c in f.columns if c == f.geometry.name
+                or any(p.match(str(c)) for p in patterns)]
+        part = f[keep].copy()
+        st = validation.station_layer_from_attrs(f.attrs.get("weather_stations"))
+        part.attrs = {}
+        codes = (sorted(f["cadaster_code"].dropna().astype(str).unique())
+                 if "cadaster_code" in f.columns else [])
+        del f
+        a = [utils.municipality_area(utils.cadaster_dir_(wd), c, part.crs) for c in codes]
+        a = shapely.union_all([g for g in a if g is not None]) if any(g is not None for g in a) else None
+        if a is not None:
+            areas.append(a)
+        if st is not None and len(st):
+            st = st.to_crs(part.crs)
+            st["_inside"] = (shapely.contains_xy(a, st.geometry.x, st.geometry.y)
+                             if a is not None else False)
+            stations.append(st)
+        frames.append(part)
+        gpkg = os.path.join(d, f"{tile}.gpkg")
+        if os.path.exists(gpkg):
+            prov = pyogrio.read_dataframe(gpkg, layer="aggregation_columns")
+            built = set(prov.loc[prov["status"] == "aggregated", "output"])
+            for layer, _ in pyogrio.list_layers(gpkg):
+                if not (str(layer).startswith("grid_") or str(layer).startswith("h3_")):
+                    continue
+                cols = pyogrio.read_info(gpkg, layer=layer)["fields"].tolist()
+                key = "cell_id" if "cell_id" in cols else "h3_id"
+                sc = [c for c in cols if c not in built
+                      and c not in (key, "n_buildings", "cell_area_ha")]
+                if sc:
+                    t = pyogrio.read_dataframe(gpkg, layer=layer, columns=[key] + sc,
+                                               read_geometry=False)
+                    sat.setdefault(layer, []).append(t.set_index(key))
+        r = os.path.join(d, f"{tile}_satellite.tif")
+        if os.path.exists(r):
+            rasters.append(r)
+        utils.log_detail(f"tiles: {tile}: {len(part)} buildings, {len(codes)} municipalities")
+    gdf = pd.concat(frames, ignore_index=True)
+    del frames
+    if "building_reference" in gdf.columns:
+        gdf = gdf.drop_duplicates(subset="building_reference", keep="first").reset_index(drop=True)
+    gdf = gpd.GeoDataFrame(gdf, geometry=gdf.geometry.name, crs=gdf.crs)
+    satellite_cells = {k: _combine_satellite_cells(v) for k, v in sat.items()}
+    st = None
+    if stations:
+        st = pd.concat(stations, ignore_index=True).sort_values("_inside", ascending=False, kind="stable")
+        st = gpd.GeoDataFrame(st.drop_duplicates("station").drop(columns="_inside")
+                              .sort_values("station").reset_index(drop=True),
+                              geometry="geometry", crs=stations[0].crs)
+    vrt = None
+    if rasters:
+        vrt = os.path.join(out_dir, f"{name}_satellite.vrt")
+        rel = [os.path.relpath(r, out_dir) for r in rasters]
+        res = subprocess.run(["gdalbuildvrt", "-q", os.path.basename(vrt)] + rel,
+                             cwd=out_dir, capture_output=True, text=True)
+        if res.returncode != 0 or not os.path.exists(vrt):
+            utils.log_detail(f"tiles: no satellite VRT ({res.stderr.strip()[:200]})")
+            vrt = None
+        else:
+            # The bands' names, which the project's raster maps look for.
+            import rasterio
+            with rasterio.open(rasters[0]) as src:
+                desc = src.descriptions
+            with rasterio.open(vrt, "r+") as dst:
+                for i, dsc in enumerate(desc, start=1):
+                    if dsc:
+                        dst.set_band_description(i, dsc)
+    from hypercadaster_ES import remote_sensing as rs
+    year = rs.resolve_year(remote_sensing_year, remote_sensing_months)
+    m0, m1 = int(remote_sensing_months[0]), int(remote_sensing_months[1])
+    utils.log_step(f"Tiles: {len(tiles)} parts, {len(gdf)} buildings"
+                   + (f", {len(st)} weather stations" if st is not None else ""))
+    return aggregate_and_export(
+        gdf, out_dir=out_dir, name=name, config=cfg, rasters=None,
+        satellite_label=f"months {m0}-{m1} of {year}",
+        area=shapely.union_all(areas) if areas else None, aggregations=aggregations,
+        stations=st, satellite_cells=satellite_cells, project_raster=vrt)
+
+
 def write_qgis_project(out_dir, name, layers, raster_path, crs, qcfg,
                        satellite_label=None, qgis_python=None, building_columns=(),
-                       building_layer=None):
+                       building_layer=None, station_layer=None):
     """Write ``{out_dir}/{name}.qgz`` with one group per tessellation (a
-    layer per configured map, the first one visible), the satellite rasters and
-    an OpenStreetMap basemap. ``building_columns`` maps each building output to
+    layer per configured map, the first one visible, in subgroups by the maps'
+    ``group``), the satellite rasters and an OpenStreetMap basemap. A map of a
+    ``{year}`` column with several years is one layer drawn for the year of
+    QGIS's temporal controller (the project's time range spans the years, a
+    year per step; the latest year while the controller is off). ``building_columns`` maps each building output to
     its ``empty`` rule: ``null`` ones are drawn on the cells with buildings
     only, ``zero`` ones everywhere with a class of their own for 0 (a set is
     read as all ``null``). ``building_layer`` = ``(gpkg layer name,
-    GeoDataFrame, maps)`` adds a group of maps of the footprints. Returns the path, or ``None`` (with a log line) when
-    no PyQGIS interpreter is found."""
+    GeoDataFrame, maps)`` adds a group of maps of the footprints, and
+    ``station_layer`` (same tuple) a group of point maps of the weather
+    stations, labelled with their names, drawn on top. Returns the path, or
+    ``None`` (with a log line) when no PyQGIS interpreter is found."""
     python = find_qgis_python(qgis_python)
     if python is None:
         utils.log_detail("aggregation: no Python with PyQGIS found (set HC_QGIS_PYTHON); "
@@ -1058,7 +1356,10 @@ def write_qgis_project(out_dir, name, layers, raster_path, crs, qcfg,
                 if band_name not in names:
                     continue
                 b = names.index(band_name) + 1
-                a = src.read(b)
+                # A large raster (a VRT of several areas): classes from a
+                # decimated read (~4 M pixels).
+                k = max(1, int(np.ceil(np.sqrt(src.width * src.height / 4e6))))
+                a = src.read(b, out_shape=(max(1, src.height // k), max(1, src.width // k)))
                 v = a[np.isfinite(a)]
                 if not v.size:
                     continue
@@ -1092,6 +1393,15 @@ def write_qgis_project(out_dir, name, layers, raster_path, crs, qcfg,
             specs[0]["visible"] = True
             groups.insert(0, {"name": f"Buildings ({len(blayer)})", "expanded": False,
                               "visible": False, "exclusive": True, "layers": specs})
+    if station_layer is not None:
+        sname, slayer, smaps = station_layer
+        specs = _map_specs(slayer, sname, smaps, gpkg, {}, qcfg)
+        for spec in specs:
+            spec["params"]["label"] = "name"
+        if specs:
+            specs[0]["visible"] = True
+            groups.insert(0, {"name": f"Weather stations ({len(slayer)})", "expanded": False,
+                              "visible": True, "exclusive": True, "layers": specs})
     groups.append({"name": "Basemap", "expanded": False, "layers": [
         {"name": "OpenStreetMap", "type": "xyz", "visible": True,
          "source": "type=xyz&zmin=0&zmax=19&url=https://tile.openstreetmap.org/{z}/{x}/{y}.png"}]})
@@ -1099,6 +1409,11 @@ def write_qgis_project(out_dir, name, layers, raster_path, crs, qcfg,
     manifest = {"project": qgz, "crs": str(gpd.GeoSeries([], crs=crs).crs.to_string()),
                 "title": qcfg.get("title", name), "extent": [float(v) for v in bounds],
                 "groups": groups}
+    # Maps of several years: the temporal controller steps through them, a
+    # year at a time.
+    years = sorted({y for g in groups for spec in g["layers"] for y in (spec.get("years") or [])})
+    if years:
+        manifest["temporal"] = {"start": years[0], "end": years[-1]}
     man_path = os.path.join(out_dir, f".{name}_qgis_manifest.json")
     with open(man_path, "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, indent=1)

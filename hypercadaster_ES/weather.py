@@ -2041,13 +2041,8 @@ def _station_correction(df, obs, year, node_lat, node_lon, bxy, proj_crs, area, 
     local_range_m = sc.LOCAL_RANGE_M if local_range_m is None else float(local_range_m)
     # The stations of the area of analysis (and a margin), within the grid.
     margin_km = sc.AREA_MARGIN_KM if margin_km is None else float(margin_km)
-    a_lon_lo, a_lat_lo, a_lon_hi, a_lat_hi = (float(v) for v in area)
-    dlat = margin_km / 111.0
-    dlon = margin_km / (111.0 * max(np.cos(np.radians(0.5 * (a_lat_lo + a_lat_hi))), 0.1))
     st = obs.stations
-    inside = ((st.geometry.y >= a_lat_lo - dlat) & (st.geometry.y <= a_lat_hi + dlat)
-              & (st.geometry.x >= a_lon_lo - dlon) & (st.geometry.x <= a_lon_hi + dlon))
-    st = st[inside].reset_index(drop=True)
+    st = st[sc.area_stations(st, area, margin_km)].reset_index(drop=True)
     if st.empty:
         return None, f"no station within {margin_km:g} km of the area"
 
@@ -2476,6 +2471,7 @@ def join_weather(gdf, era5_dir, years=5, indicators=None, hdd_base=18.0,
     coast_cache, urban_excess, rs_prefix = {}, None, "rs__"
     station_excess = {}
 
+    used_stations = {}
     for year in year_list:
         ym_range = [dt.datetime(int(year), 1, 1), dt.datetime(int(year), 12, 31)]
 
@@ -2695,6 +2691,11 @@ def join_weather(gdf, era5_dir, years=5, indicators=None, hdd_base=18.0,
             except Exception as e:  # noqa: BLE001 - the station correction is an extra
                 scorr, s_note = None, f"failed ({type(e).__name__}: {e})"
             notes.append(s_note if scorr is not None else f"no station correction ({s_note})")
+            if scorr is not None:
+                used_stations[int(year)] = {
+                    "station": [str(v) for v in scorr["stations"]],
+                    "offset_max": [float(v) for v in scorr["local_x"]],
+                    "offset_min": [float(v) for v in scorr["local_n"]]}
         local = scorr is not None and bool(np.any(scorr["dx"] != 0) or np.any(scorr["dn"] != 0))
 
         # Per point: the indicators of its buildings' (height, coast, city,
@@ -2789,4 +2790,8 @@ def join_weather(gdf, era5_dir, years=5, indicators=None, hdd_base=18.0,
             + "".join(f"; {x}" for x in notes if x)
             + f"; {n_variants} series)")
 
+    if used_stations:
+        # The stations each year was aligned to and what each still differs by
+        # (``station_layer``; plain lists, so frames compare and concatenate).
+        gdf.attrs["weather_stations_used"] = used_stations
     return gdf

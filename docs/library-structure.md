@@ -54,11 +54,14 @@ The public API is what `import hypercadaster_ES as hc` exposes (see
   - `verbose` — `"simple"` (default) hides the `[stage | RSS]` markers and
     per-municipality progress logs; `"full"` shows them.
 
-- **`merge_bounding_box(wd, bbox, batch_size=10, alone=("08900",), **merge_kwargs)`** —
-  `download` + `merge` of every municipality touching a box (taken whole), in
-  batches cached under `{wd}/results/{name}/` (an interrupted run resumes), with
-  the satellite layer (one raster, LST model and fusion) and then the climate
-  layer joined once over the whole area.
+- **`merge_bounding_box(wd, bbox, batch_size=10, alone=("08900",), ine_codes=None, **merge_kwargs)`** —
+  `download` + `merge` of every municipality touching a box (taken whole; or
+  the `ine_codes` given), in batches cached under `{wd}/results/{name}/` (an
+  interrupted run resumes), with the satellite layer (one raster, LST model and
+  fusion) and then the climate layer joined once over the whole area. With the
+  station correction, the stations it used are modelled as buildings
+  (`validation.station_layer`) and kept in `gdf.attrs["weather_stations"]`
+  (`weather_station_layer=True`, also in `merge`).
 
   Addresses (from CartoCiudad) are always compacted to one row per parcel, with
   the per-address columns collapsed into aligned lists; street types are
@@ -309,6 +312,12 @@ ERA5-Land (0.1°, no towns) seen from a building (explained in
   takes both (`["xema", "aemet"]`), with a `source` column.
 - **`station_indicators(daily)`** — per station: mean daily max / min, annual
   extremes, tropical nights, frost and hot days.
+- **`station_layer(gdf, wd, stations, years, bbox=None, **join_kwargs)`** — the
+  stations a climate layer was aligned to, modelled as buildings with the same
+  `join_weather` arguments (at their own height, with the night LST excess of
+  the buildings within 300 m): the layer's indicators there, the observed ones
+  and the remaining offsets; `station_layer_to_attrs` / `_from_attrs` carry it
+  in `gdf.attrs`.
 - **`validate_weather(wd, year, stations, source=, lst_rasters=, lst_footprints=)`** —
   the same indicators from `join_weather` at the stations, ERA5-Land alone and
   with each correction added (`VARIANTS`); `source=["xema", "aemet"]` scores both
@@ -322,6 +331,14 @@ ERA5-Land (0.1°, no towns) seen from a building (explained in
 `export_merged(gdf, wd, bbox=None)` is the short form for a `merge` /
 `merge_bounding_box` output: it finds the cached satellite rasters and the
 municipalities' outline in `wd` and writes to `{wd}/aggregations/{name}`.
+`export_tiles(wd, tiles, name)` merges several such outputs (groups of
+municipalities run apart, `utils.split_municipalities`): the buildings
+aggregated again together, the satellite cell statistics combined
+(`_combine_satellite_cells`), the stations once, a VRT of the rasters.
+The weather stations of `gdf.attrs["weather_stations"]` become a
+`weather_stations` point layer (`weather_station_layer`: the cells' climate
+outputs at each station, `model_*` / `obs_*` / `err_*` of what it measures, its
+remaining offset) and a labelled group of point maps on top of the project.
 
 `aggregate_and_export(gdf, out_dir, name, config=None, rasters=...)` aggregates a
 merged building frame onto the grids of `aggregation_config.yaml` (packaged
@@ -335,7 +352,14 @@ under QGIS's own Python (`HC_QGIS_PYTHON` or `python3` with PyQGIS).
 - The config lists the building columns and their aggregation (`sum`, `mean`,
   weighted mean, `sum_per_ha`, `share` of values, ...), `{year}` / wildcard
   column patterns and `derived` pandas expressions. **Entries whose column is
-  missing or empty are skipped and not stored.**
+  missing or empty are skipped and not stored.** Every year of a `{year}`
+  column gets its own output (`years: all`, the default; `latest`).
+- The QGIS maps sit in subgroups by their `group` (heat stress, climate,
+  surface temperature, ...). A map of a `{year}` column with several years is
+  one temporal layer ("redraw layer only"; its expression picks the column of
+  `year(@map_start_time)`, the latest one while the temporal controller is
+  off), classed over all the years; the project's time range spans them, a
+  year per step (`_qgis_builder._set_time`).
 - NDVI / LST per cell come from the raster's pixels after
   `remote_sensing.fill_gaps` interpolates the ones without a clear observation,
   so cells without buildings get values (`{band}_interpolated_share` says how

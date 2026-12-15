@@ -751,6 +751,64 @@ def municipalities_bbox(wd, ine_codes, year=2022, margin_deg=0.005):
             round(float(x1) + margin_deg, 4), round(float(y1) + margin_deg, 4)]
 
 
+def cat_building_counts(cat_dir, cadaster_codes=None):
+    """Urban cadastral parcels per municipality (``{cadaster_code: n}``), counted
+    from the CAT files under ``cat_dir`` (``*_CAT/{code}U_*.CAT.gz``, record
+    type 11): about the number of buildings a merge gives (+2 % in the
+    Barcelona box), without parsing them."""
+    import glob
+    import gzip
+    wanted = None if cadaster_codes is None else {str(c) for c in cadaster_codes}
+    out = {}
+    for path in sorted(glob.glob(os.path.join(cat_dir, "*_CAT", "*U_*.CAT.gz"))):
+        code = os.path.basename(path)[:5]
+        if wanted is not None and code not in wanted:
+            continue
+        with gzip.open(path, "rb") as f:
+            out[code] = out.get(code, 0) + sum(1 for line in f if line[:2] == b"11")
+    return out
+
+
+def split_municipalities(wd, ine_codes, weights=None, max_weight=None,
+                         max_extent_deg=(1.0, 0.55), year=2022):
+    """Split municipalities into groups of neighbours small enough for one
+    :func:`hypercadaster_ES.merge_bounding_box` run.
+
+    A group is halved (k-d tree) across the longer side of its outline, at the
+    weighted median of its municipalities' centroids, until its outline (the
+    whole municipalities, WGS84) spans at most ``max_extent_deg`` (lon, lat)
+    and its total weight (e.g. :func:`cat_building_counts`) at most
+    ``max_weight``. Returns a list of ``(bbox, ine_codes)``, ``bbox`` the
+    group's outline (:func:`municipalities_bbox`).
+    """
+    from hypercadaster_ES.mergers import get_census_gdf
+    census = get_census_gdf(census_tracts_dir_(wd), year=year, crs="EPSG:4326")
+    census = census[census["ine_municipality_code"].astype(str).isin({str(c) for c in ine_codes})]
+    m = census.dissolve(by="ine_municipality_code")
+    b = m.geometry.bounds
+    c = m.geometry.to_crs(25830).representative_point().to_crs(4326)
+    codes = np.array([str(v) for v in m.index])
+    x, y = c.x.to_numpy(), c.y.to_numpy()
+    lo = b[["minx", "miny"]].to_numpy()
+    hi = b[["maxx", "maxy"]].to_numpy()
+    w = np.array([float((weights or {}).get(k, 1.0)) for k in codes]) if weights else np.ones(len(codes))
+    groups, todo = [], [np.arange(len(codes))]
+    while todo:
+        g = todo.pop()
+        span = hi[g].max(axis=0) - lo[g].min(axis=0)
+        heavy = max_weight is not None and w[g].sum() > max_weight
+        if len(g) > 1 and (heavy or span[0] > max_extent_deg[0] or span[1] > max_extent_deg[1]):
+            axis = 0 if span[0] / max_extent_deg[0] >= span[1] / max_extent_deg[1] else 1
+            order = g[np.argsort((x if axis == 0 else y)[g], kind="stable")]
+            cum = np.cumsum(w[order])
+            k = int(np.clip(np.searchsorted(cum, cum[-1] / 2.0) + 1, 1, len(order) - 1))
+            todo += [order[:k], order[k:]]
+        else:
+            groups.append(sorted(codes[g].tolist()))
+    groups.sort(key=lambda g: (-max(float((weights or {}).get(k, 1.0)) for k in g), g[0]))
+    return [(municipalities_bbox(wd, g, year=year), g) for g in groups]
+
+
 def get_administrative_divisions_naming(cadaster_codes):
     """Return municipality/province/autonomous-community naming for the codes.
 

@@ -2,6 +2,68 @@
 
 All notable changes to hypercadaster_ES will be documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0] - 2026-12-15
+
+### 🕰️ Several years in the aggregation output, in QGIS's temporal controller
+
+- `buildings: years: all` is the default: every year of a `{year}` column
+  (`weather_years`, `social_ES_years`) gets its own output column, in the cells,
+  the buildings layer (`building_layer: years`) and the weather stations.
+- A map of a `{year}` column with several years is one QGIS layer drawn for the
+  year of the temporal controller (a "redraw layer only" temporal layer whose
+  expression reads `@map_start_time`; the latest year while the controller is
+  off), its classes over all the years; the project's time range spans them, a
+  year per step. `qgis: temporal: false` keeps the latest year only.
+- `derived` columns with `{year}` in the name are computed per year
+  (`estimated_foreign_residents_{year}`).
+- The examples merge the last 3 years of climate and socioeconomic indicators.
+
+### 🗂️ Maps grouped by type
+
+- A map's `group` puts it in a subgroup of its tessellation in the QGIS project
+  (heat stress, climate, surface temperature, vegetation, building stock,
+  population and income; the stations: model vs observed, station correction),
+  one map of the whole group at a time.
+- Heatwave days and hazardous heat-index days are mapped on the buildings and
+  the weather stations too (the cells had them); the cells add extreme-caution
+  heat-index days and torrid nights.
+
+### 🏔️ DEM without Copernicus dataspace credentials
+
+- `download_DEM_raster` falls back to the same Copernicus GLO-30 DEM on the AWS
+  Registry of Open Data (no login) when the dataspace refuses the request (no
+  credentials, an exhausted quota: HTTP 401/403); the tiles agree within 1 m.
+
+### 📍 Weather stations in the aggregation output
+
+- The QGIS export has a `weather_stations` point layer (and a labelled
+  "Weather stations" group of maps on top of the project): every station the
+  climate was aligned to, with the climate outputs of the cells under the same
+  names (the layer's values where the station stands, modelled as a building at
+  its own height) and, for what a station measures (mean daily max / min,
+  annual extremes, tropical nights, frost and hot days), `model_*`, `obs_*` and
+  `err_*` (model − observed), plus its remaining offset
+  (`station_offset_max/min_{year}`). Config section `weather_stations` (maps of
+  the differences centred on 0, `symmetric: true`, diverging `rdbu` ramp).
+- `merge` / `merge_bounding_box` model the stations after the climate join
+  (`validation.station_layer`, `weather_station_layer=True`) and keep them in
+  `gdf.attrs["weather_stations"]`; `join_weather` records the stations each
+  year was aligned to (`attrs["weather_stations_used"]`).
+
+### 🗺️ Areas too large for one run
+
+- `merge_bounding_box(..., ine_codes=[...])` takes a given list of
+  municipalities instead of those touching the box.
+- `utils.split_municipalities`: groups of neighbouring municipalities no larger
+  than a building count (`utils.cat_building_counts`, from the CAT files) and
+  an outline.
+- `aggregation.export_tiles`: one GeoPackage and QGIS project from groups run
+  apart: the buildings aggregated again together, the satellite cell statistics
+  combined across the groups' borders, each station once, a VRT of the
+  satellite rasters.
+- New example `buildings_without_inference_and_satellite_data_aggregated_by_tiles.py`:
+  all of Catalonia in ~18 groups, resumable.
+
 ## [1.6.0] - 2026-12-15
 
 ### 🌊🏙️ Weather indicators that see the sea and the city

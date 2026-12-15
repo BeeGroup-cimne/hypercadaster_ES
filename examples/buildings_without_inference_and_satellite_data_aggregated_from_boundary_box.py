@@ -15,6 +15,14 @@ Default: the Barcelona metropolitan area, 93 municipalities.
   (one ERA5-Land grid; its urban heat island reads the fusion's night LST, and
   it is aligned to the weather stations in and within 10 km of the box).
 
+The project also shows the weather stations the climate was aligned to (layer
+``weather_stations``): the layer's values where each one stands, what it
+measured and the difference.
+
+The climate and the socioeconomic indicators cover the last 3 years: an output
+column per year, and one QGIS map per indicator that the temporal controller
+(View > Panels > Temporal Controller) steps through, a year at a time.
+
 Outputs in ``{wd}/aggregations/bbox_1p9_41p2_2p6_41p6/``: a GeoPackage and a
 QGIS project. Barcelona's box takes about an hour the first time and ~45 GB of
 memory; re-runs reuse the caches.
@@ -32,10 +40,10 @@ bbox = [1.9, 41.2, 2.6, 41.6]        # [min_lon, min_lat, max_lon, max_lat]
 gdf = hc.merge_bounding_box(
     wd, bbox,
     use_CAT_files=True, CAT_files_rel_dir="cadaster/CAT_files",  # dwellings, areas per use
-    social_ES_layer=True, social_ES_years=1,       # latest year of each INE indicator
+    social_ES_layer=True, social_ES_years=3,       # last 3 years of each INE indicator
     remote_sensing_layer=True,                     # summer NDVI + LST (latest summer)
     remote_sensing_lst_fusion=True,                # + LST models: overpass, afternoon, evening, night
-    weather_layer=True, weather_years=1,           # latest complete year of climate
+    weather_layer=True, weather_years=3,           # last 3 complete years of climate
 )
 
 # 3. Aggregate and export: GeoPackage + QGIS project, one layer per aggregation:

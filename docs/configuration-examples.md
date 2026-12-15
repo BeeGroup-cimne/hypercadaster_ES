@@ -241,10 +241,56 @@ whole area:
 ```python
 bbox = [1.9, 41.2, 2.6, 41.6]                     # Barcelona metropolitan area
 gdf = hc.merge_bounding_box(wd, bbox, use_CAT_files=True, CAT_files_rel_dir="cadaster/CAT_files",
-                            social_ES_layer=True, social_ES_years=1,
+                            social_ES_layer=True, social_ES_years=3,
                             remote_sensing_layer=True, remote_sensing_lst_fusion=True,
-                            weather_layer=True, weather_years=1)
+                            weather_layer=True, weather_years=3)
 hc.aggregation.export_merged(gdf, wd, bbox=bbox)
+```
+
+**Several years and QGIS's temporal controller.** Every year the merge
+produced (`weather_years`, `social_ES_years`) gets its own output column
+(`heatwave_days_2023`, `heatwave_days_2024`, ...; `buildings: years: all`, the
+default; `latest` keeps the last one only). In the QGIS project, one map per
+indicator ("Heatwave days [2023–2025]") is drawn for the year of the temporal
+controller (View > Panels > Temporal Controller: the project's time range spans
+the years, a year per step; while the controller is off, the latest year). Its
+classes are computed over all the years, so a colour means the same value in
+every year. An indicator published every other year keeps its last value in
+between; before its first year the map is empty. `qgis: temporal: false` makes
+plain maps of the latest year. The satellite layer is one summer.
+
+**Maps grouped by type.** Each map of the config has a `group`: the project
+shows them in subgroups per tessellation (heat stress, climate, surface
+temperature, vegetation, building stock, population and income; the stations
+add model vs observed and station correction), one map of a group at a time.
+The heat-stress maps include the heatwave days (the days closing a run of 3+
+days whose daylight maximum heat index is above 33 °C) and the hazardous
+heat-index days (daylight maximum 41–52 °C), on the cells, the buildings and
+the weather stations.
+
+**Weather stations in the output.** With the station correction (the default
+where there are stations), the export adds a `weather_stations` point layer and
+a "Weather stations" group on top of the QGIS project: every station the
+climate was aligned to, with the same climate outputs as the cells
+(`t_mean_{year}`, `tropical_nights_{year}`, ...: the layer's values where the
+station stands, modelled as a building there), and, for what a station measures
+(mean daily max / min, annual extremes, tropical nights, frost and hot days),
+`model_*`, `obs_*` and `err_*` (model − observed), plus the station's remaining
+offset (`station_offset_max/min_{year}`). `merge(weather_station_layer=False)`
+or `weather_stations: enabled: false` in the config leave it out.
+
+For an area **too large for one run** (all of Catalonia: ~950 municipalities,
+~1.6 M buildings), `..._aggregated_by_tiles.py` splits the municipalities into
+groups no larger than the Barcelona box (`utils.split_municipalities`, sizes
+from `utils.cat_building_counts`), runs each through `merge_bounding_box(...,
+ine_codes=group)` and `export_merged`, and merges them with
+`hc.aggregation.export_tiles`: the buildings aggregated again together (the
+cells on the groups' borders hold all their buildings), the satellite cell
+statistics combined, one copy of each station and a VRT of the satellite
+rasters, in one GeoPackage and QGIS project:
+
+```python
+hc.aggregation.export_tiles(wd, ["bbox_1p9_41p2_2p6_41p6", "bbox_..."], "catalonia")
 ```
 
 ### CAT Files Integration

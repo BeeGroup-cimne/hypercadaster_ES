@@ -14,7 +14,15 @@ Manifest (JSON)::
      "groups": [{"name": "grid_100m", "expanded": true, "visible": true,
                  "layers": [{"name": "LST", "type": "vector", "source": "/out/name.gpkg",
                              "layer": "grid_100m", "style": "graduated",
-                             "params": {...}, "visible": true}, ...]}]}
+                             "params": {...}, "visible": true,
+                             "group": "Heat stress", "years": [2023, 2024, 2025]},
+                            ...]}],
+     "temporal": {"start": 2023, "end": 2025}}
+
+A layer's ``group`` puts it in a subgroup of its group (in the order they
+first appear); ``years`` makes it a temporal layer redrawn at every step of
+the temporal controller (its expression reads ``@map_start_time``), and
+``temporal`` sets the project's time range, a year per step.
 
 Paths are stored relative to the project, so the output folder can be moved.
 """
@@ -26,13 +34,15 @@ import sys
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from qgis.core import (  # noqa: E402
-    QgsApplication, QgsClassificationEqualInterval, QgsClassificationJenks,
+    Qgis, QgsApplication, QgsDateTimeRange, QgsClassificationEqualInterval, QgsClassificationJenks,
     QgsClassificationPrettyBreaks, QgsClassificationQuantile, QgsColorRampShader,
     QgsCoordinateReferenceSystem, QgsFillSymbol, QgsGradientColorRamp, QgsGradientStop,
-    QgsGraduatedSymbolRenderer, QgsProject, QgsRasterLayer, QgsRasterShader,
-    QgsRectangle, QgsReferencedRectangle, QgsRendererRange, QgsSingleBandPseudoColorRenderer,
-    QgsVectorLayer,
+    QgsGraduatedSymbolRenderer, QgsMarkerSymbol, QgsPalLayerSettings, QgsProject,
+    QgsRasterLayer, QgsRasterShader, QgsRectangle, QgsReferencedRectangle, QgsRendererRange,
+    QgsSingleBandPseudoColorRenderer, QgsTextBufferSettings, QgsTextFormat, QgsVectorLayer,
+    QgsVectorLayerSimpleLabeling, QgsWkbTypes,
 )
+from qgis.PyQt.QtCore import QDate, QDateTime, Qt, QTime  # noqa: E402
 from qgis.PyQt.QtGui import QColor  # noqa: E402
 
 RAMPS = {
@@ -45,6 +55,7 @@ RAMPS = {
     "reds": ["#fff5f0", "#fcbba1", "#fb6a4a", "#cb181d", "#67000d"],
     "ylorrd": ["#ffffcc", "#fed976", "#fd8d3c", "#e31a1c", "#800026"],
     "spectral": ["#9e0142", "#f46d43", "#fee08b", "#e6f598", "#66c2a5", "#5e4fa2"],
+    "rdbu": ["#2166ac", "#67a9cf", "#d1e5f0", "#f7f7f7", "#fddbc7", "#ef8a62", "#b2182b"],
 }
 METHODS = {
     "quantile": QgsClassificationQuantile, "equal": QgsClassificationEqualInterval,
@@ -76,9 +87,15 @@ def style_graduated(layer, p):
     by the caller) the ranges are set as given; otherwise QGIS classifies. With
     ``zero_class``, a light-grey class for exactly 0 comes first (QGIS takes the
     first range holding a value, so 0 lands there and the rest in ``breaks``)."""
-    symbol = QgsFillSymbol.createSimple({"color": "#888888", "outline_color": "#ffffff",
-                                         "outline_width": "0.05", "outline_style": "no"})
-    symbol.setOpacity(p.get("alpha", 200) / 255.0)
+    if layer.geometryType() == QgsWkbTypes.PointGeometry:
+        symbol = QgsMarkerSymbol.createSimple({"name": "circle", "color": "#888888",
+                                               "size": str(p.get("size", 4)),
+                                               "outline_color": "#222222",
+                                               "outline_width": "0.3"})
+    else:
+        symbol = QgsFillSymbol.createSimple({"color": "#888888", "outline_color": "#ffffff",
+                                             "outline_width": "0.05", "outline_style": "no"})
+        symbol.setOpacity(p.get("alpha", 200) / 255.0)
     ramp = _ramp(p.get("ramp", "viridis"))
     breaks = p.get("breaks")
     if breaks:
@@ -105,6 +122,25 @@ def style_graduated(layer, p):
         for i, r in enumerate(renderer.ranges()):
             renderer.updateRangeLabel(i, _label(r.lowerValue(), r.upperValue(), p))
     layer.setRenderer(renderer)
+    if p.get("label"):
+        _labels(layer, p["label"])
+
+
+def _labels(layer, field):
+    """Small labels of ``field`` with a white halo, beside the points."""
+    fmt = QgsTextFormat()
+    fmt.setSize(8)
+    buf = QgsTextBufferSettings()
+    buf.setEnabled(True)
+    buf.setSize(0.8)
+    buf.setColor(QColor("#ffffff"))
+    fmt.setBuffer(buf)
+    settings = QgsPalLayerSettings()
+    settings.fieldName = field
+    settings.setFormat(fmt)
+    settings.dist = 1.5
+    layer.setLabeling(QgsVectorLayerSimpleLabeling(settings))
+    layer.setLabelsEnabled(True)
 
 
 def style_pseudocolor(layer, p):
@@ -164,7 +200,30 @@ def _make_layer(spec):
             style(layer, spec.get("params") or {})
         except Exception as exc:  # a style never stops the project
             print(f"warning: style {spec.get('style')} of {name!r}: {exc}", file=sys.stderr)
+    if spec.get("years") and kind == "vector":
+        props = layer.temporalProperties()
+        props.setIsActive(True)
+        props.setMode(Qgis.VectorTemporalMode.RedrawLayerOnly)
     return layer
+
+
+def _year_start(year):
+    # UTC: a local time would be stored (and stepped) as the previous
+    # year's last hours east of Greenwich.
+    return QDateTime(QDate(int(year), 1, 1), QTime(0, 0, 0), Qt.TimeSpec.UTC)
+
+
+def _set_time(project, temporal):
+    """The project's time range over ``temporal`` ``{start, end}`` years, a
+    year per step, and the temporal controller in animation mode."""
+    ts = project.timeSettings()
+    ts.setTemporalRange(QgsDateTimeRange(_year_start(temporal["start"]),
+                                         _year_start(int(temporal["end"]) + 1), True, False))
+    ts.setTimeStep(1)
+    ts.setTimeStepUnit(Qgis.TemporalUnit.Years)
+    ts.setFramesPerSecond(1)
+    project.writeEntry("TemporalControllerWidget", "/NavigationMode",
+                       int(Qgis.TemporalNavigationMode.Animated.value))
 
 
 def build(manifest):
@@ -183,16 +242,31 @@ def build(manifest):
         # One map at a time: checking a layer unchecks the others, so a map
         # never hides under another one of the same cells.
         group.setIsMutuallyExclusive(bool(gspec.get("exclusive", False)))
+        subgroups = {}
         for spec in gspec.get("layers", []):
             layer = _make_layer(spec)
             if layer is None:
                 counts["invalid"] += 1
                 continue
             project.addMapLayer(layer, False)
-            node = group.addLayer(layer)
+            parent = group
+            if spec.get("group"):
+                parent = subgroups.get(spec["group"])
+                if parent is None:
+                    # Exclusive too: one map of the whole group at a time.
+                    parent = subgroups[spec["group"]] = group.addGroup(spec["group"])
+                    parent.setExpanded(False)
+                    parent.setIsMutuallyExclusive(bool(gspec.get("exclusive", False)))
+                    parent.setItemVisibilityChecked(False)
+            node = parent.addLayer(layer)
             node.setItemVisibilityChecked(spec.get("visible", False))
             node.setExpanded(False)
+            if spec.get("visible") and parent is not group:
+                parent.setItemVisibilityChecked(True)
+                parent.setExpanded(True)
             counts["layers"] += 1
+    if manifest.get("temporal"):
+        _set_time(project, manifest["temporal"])
     if manifest.get("extent"):
         project.viewSettings().setDefaultViewExtent(
             QgsReferencedRectangle(QgsRectangle(*manifest["extent"]), crs))

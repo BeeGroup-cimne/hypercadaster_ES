@@ -61,6 +61,8 @@ tests/test_remote_sensing.py
 tests/test_shadow_rules.py
 tests/test_social.py
 tests/test_station_correction.py
+tests/test_station_layer.py
+tests/test_temporal_maps.py
 tests/test_theoretical_cat_spaces.py
 tests/test_topology.py
 tests/test_validation.py

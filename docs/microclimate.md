@@ -684,6 +684,7 @@ What the stations say about the model without them:
 | `weather_station_correction` / `stations` | `"auto"` | Station correction: XEMA in Catalonia, + AEMET with `AEMET_API_KEY` (both together where both apply); `False`: off |
 | `station_margin_km` | 10 km | Stations within this of the area of analysis |
 | `station_local_range_m` | 1 500 m | Fading of a station's local offset (0: none) |
+| `weather_station_layer` | on | The stations used, modelled as buildings, as a `weather_stations` layer of the aggregation export (layer's values, observed, model − observed, offsets) |
 | `elevation_step_m`, `coast_step`, `uhi_step_k`, `station_step_k` | 50 m, 0.1, 0.25 K, 0.25 K | Lattice steps |
 
 | Step | Function |

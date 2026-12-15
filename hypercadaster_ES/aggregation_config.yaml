@@ -47,7 +47,8 @@ cells: all
 #            footprint area in the cell)
 #   name   : output column (default "{column}_{agg}", "{column}_wmean" when
 #            weighted); `{year}` in it is replaced by the matched year
-#   years  : with `{year}` columns, latest (default) | all | [2021, 2023]
+#   years  : with `{year}` columns, all | latest | [2021, 2023] (default: the
+#            section's `years`); every year gets its own output column
 #   empty  : what a cell WITHOUT buildings gets:
 #            zero        - 0 inside the municipality (`area`), NULL outside
 #                          (amounts: dwellings, residents, m2; default for
@@ -58,21 +59,25 @@ cells: all
 #                          buildings, nearest beyond them (fields that exist
 #                          everywhere: the climate)
 buildings:
-  years: latest
+  # Of the `{year}` columns: all (one output per year the merge produced:
+  # weather_years, social_ES_years; the QGIS maps step through them with the
+  # temporal controller) | latest | [2023, 2025]
+  years: all
   # footprint (default): split by the footprint's overlap with the cells;
   # centroid: each building whole in the cell of its centroid (faster).
   assign: footprint
 
   # Computed per building before aggregating (pandas expressions over the
   # merged columns; skipped when an input is missing). `footprint_area_m2` is
-  # always available (footprint polygon area).
+  # always available (footprint polygon area). `{year}` in the name: one
+  # column per year its inputs share (else the latest year).
   derived:
     # Residents per building from the tract's people per cadastral dwelling.
     estimated_residents: "n_dwellings * ctagg__people_per_dwelling"
     # Above-ground built area that is residential (share 0-1).
     residential_area_share: "building_area_residential / building_area"
     # Residents of foreign nationality (census-tract share, %).
-    estimated_foreign_residents: "estimated_residents * so__pct_foreign_nationality_{year} / 100"
+    "estimated_foreign_residents_{year}": "estimated_residents * so__pct_foreign_nationality_{year} / 100"
 
   columns:
     # --- stock and density
@@ -81,8 +86,8 @@ buildings:
     - {column: n_building_units, agg: sum, name: building_units}
     - {column: estimated_residents, agg: sum, name: residents_est}
     - {column: estimated_residents, agg: sum_per_ha, name: residents_est_per_ha}
-    - {column: estimated_foreign_residents, agg: sum, name: foreign_residents_est}
-    - {column: estimated_foreign_residents, agg: sum_per_ha, name: foreign_residents_est_per_ha}
+    - {column: "estimated_foreign_residents_{year}", agg: sum, name: "foreign_residents_est_{year}"}
+    - {column: "estimated_foreign_residents_{year}", agg: sum_per_ha, name: "foreign_residents_est_per_ha_{year}"}
     - {column: building_area, agg: sum, name: built_area_m2}
     - {column: building_area, agg: sum_per_ha, name: built_area_m2_per_ha}   # /10000 = floor area ratio
     - {column: footprint_area_m2, agg: sum_per_ha, name: footprint_m2_per_ha} # /10000 = ground coverage
@@ -160,8 +165,9 @@ buildings:
 # ----------------------------------------------------------------- buildings layer
 # The footprints themselves (GeoPackage layer `name`, and a "Buildings" group
 # of maps in the QGIS project), with the columns below: merged columns, the
-# `derived` ones above, `{year}` = latest year, `*` / `?` wildcards; missing ones
-# are left out. With the municipalities' outline, only the buildings inside it.
+# `derived` ones above, `{year}` = the years of `years` (default: buildings'
+# `years`), `*` / `?` wildcards; missing ones are left out. With the
+# municipalities' outline, only the buildings inside it.
 building_layer:
   enabled: true
   name: buildings
@@ -179,7 +185,7 @@ building_layer:
     - building_area_residential
     - footprint_area_m2
     - estimated_residents
-    - estimated_foreign_residents
+    - "estimated_foreign_residents_{year}"
     - "so__net_income_per_household_{year}"
     - "so__pct_foreign_nationality_{year}"
     - "so__pct_edu_lte_lower_secondary_{year}"
@@ -201,24 +207,66 @@ building_layer:
     - "rs__lst_night_heatwave_{year}"
   # Same keys as qgis.maps below, on the building columns.
   maps:
-    - {column: year_of_construction, title: "Year of construction", ramp: spectral, grouping: false}
-    - {column: n_floors_above_ground, title: "Floors above ground", ramp: blues}
-    - {column: n_dwellings, title: "Dwellings", ramp: viridis}
-    - {column: estimated_residents, title: "Estimated residents", ramp: viridis, decimals: 1}
-    - {column: "so__net_income_per_household_{year}", title: "Net income per household {year} (€, census tract)", ramp: viridis}
-    - {column: "so__pct_foreign_nationality_{year}", title: "Foreign nationality {year} (%, census tract)", ramp: viridis, decimals: 1}
-    - {column: "so__pct_edu_lte_lower_secondary_{year}", title: "Lower-secondary studies or less {year} (%, census tract)", ramp: viridis, decimals: 1}
-    - {column: "rs__lst_{year}", title: "Roof LST, summer composite {year} (°C)", ramp: inferno, decimals: 1}
-    - {column: "rs__ndvi_{year}", title: "Roof NDVI {year}", ramp: rdylgn, decimals: 2}
-    - {column: "rs__green_share_100m_{year}", title: "Green share within 100 m {year}", ramp: greens, percent: true}
-    - {column: "rs__lst_model_heatwave_{year}", title: "LST model, heatwave days {year} (°C, overpass)", ramp: inferno, decimals: 1}
-    - {column: "rs__lst_afternoon_heatwave_{year}", title: "LST afternoon, heatwave days {year} (°C)", ramp: inferno, decimals: 1}
-    - {column: "rs__lst_night_heatwave_{year}", title: "LST night, heatwave days {year} (°C)", ramp: inferno, decimals: 1}
-    - {column: "we__heatwave_days_{year}", title: "Heatwave days {year} (ERA5-Land)", ramp: ylorrd, decimals: 1}
-    - {column: "we__tropical_nights_{year}", title: "Tropical nights {year} (ERA5-Land, heat index)", ramp: ylorrd, decimals: 1}
-    - {column: "we__cdd_{year}", title: "Cooling degree days {year}", ramp: ylorrd}
-    - {column: "we__urban_heat_island_night_{year}", title: "Urban heat island, night mean {year} (K)", ramp: reds, decimals: 2}
-    - {column: rs__lst_night_excess, title: "Night LST excess over the same place without buildings (K)", ramp: inferno, decimals: 1}
+    - {group: Building stock, column: year_of_construction, title: "Year of construction", ramp: spectral, grouping: false}
+    - {group: Building stock, column: n_floors_above_ground, title: "Floors above ground", ramp: blues}
+    - {group: Building stock, column: n_dwellings, title: "Dwellings", ramp: viridis}
+    - {group: Population and income, column: estimated_residents, title: "Estimated residents", ramp: viridis, decimals: 1}
+    - {group: Population and income, column: "so__net_income_per_household_{year}", title: "Net income per household {year} (€, census tract)", ramp: viridis}
+    - {group: Population and income, column: "so__pct_foreign_nationality_{year}", title: "Foreign nationality {year} (%, census tract)", ramp: viridis, decimals: 1}
+    - {group: Population and income, column: "so__pct_edu_lte_lower_secondary_{year}", title: "Lower-secondary studies or less {year} (%, census tract)", ramp: viridis, decimals: 1}
+    - {group: Heat stress, column: "we__heatwave_days_{year}", title: "Heatwave days {year} (ERA5-Land)", ramp: ylorrd, decimals: 1}
+    - {group: Heat stress, column: "we__hi_max_hazardous_days_{year}", title: "Hazardous heat-index days {year} (daylight max 41-52 °C)", ramp: reds, decimals: 1}
+    - {group: Heat stress, column: "we__tropical_nights_{year}", title: "Tropical nights {year} (ERA5-Land, heat index)", ramp: ylorrd, decimals: 1}
+    - {group: Climate, column: "we__air_temperature_mean_{year}", title: "Mean air temperature {year} (°C)", ramp: ylorrd, decimals: 2}
+    - {group: Climate, column: "we__cdd_{year}", title: "Cooling degree days {year}", ramp: ylorrd}
+    - {group: Climate, column: "we__hdd_{year}", title: "Heating degree days {year}", ramp: blues}
+    - {group: Climate, column: "we__urban_heat_island_night_{year}", title: "Urban heat island, night mean {year} (K)", ramp: reds, decimals: 2}
+    - {group: Surface temperature (satellite), column: "rs__lst_{year}", title: "Roof LST, summer composite {year} (°C)", ramp: inferno, decimals: 1}
+    - {group: Surface temperature (satellite), column: "rs__lst_model_heatwave_{year}", title: "LST model, heatwave days {year} (°C, overpass)", ramp: inferno, decimals: 1}
+    - {group: Surface temperature (satellite), column: "rs__lst_afternoon_heatwave_{year}", title: "LST afternoon, heatwave days {year} (°C)", ramp: inferno, decimals: 1}
+    - {group: Surface temperature (satellite), column: "rs__lst_night_heatwave_{year}", title: "LST night, heatwave days {year} (°C)", ramp: inferno, decimals: 1}
+    - {group: Surface temperature (satellite), column: rs__lst_night_excess, title: "Night LST excess over the same place without buildings (K)", ramp: inferno, decimals: 1}
+    - {group: Vegetation (satellite), column: "rs__ndvi_{year}", title: "Roof NDVI {year}", ramp: rdylgn, decimals: 2}
+    - {group: Vegetation (satellite), column: "rs__green_share_100m_{year}", title: "Green share within 100 m {year}", ramp: greens, percent: true}
+
+# ----------------------------------------------------------------- weather stations
+# The weather stations the climate was aligned to (merge's station correction,
+# weather_station_layer=True): a point layer (GeoPackage layer `name`, and a
+# "Weather stations" group of maps on top of the project) with, at each
+# station, the climate entries of `buildings` above under the same output names
+# as the cells (t_mean_{year}, tropical_nights_{year}...: what the layer gives
+# where the station stands, modelled as a building at its own height), and the
+# indicators a station measures, as `model_*` (the layer), `obs_*` (the
+# station, years with >= 350 days) and `err_*` (model - observed):
+#   tx_mean / tn_mean  mean daily max / min (°C)   txx / tnn  annual extremes (°C)
+#   tropical_nights_air (min >= 20 °C), frost_days (min < 0 °C),
+#   hot_days (max >= 30 °C)
+# plus station_offset_max / _min_{year} (K): what the station still differs by
+# after the daily correction, added to the buildings within ~1.5 km of it.
+weather_stations:
+  enabled: true
+  name: weather_stations
+  # Same keys as qgis.maps below; `symmetric: true` centres the classes on 0.
+  # The stations report daily maxima and minima only: the heat-index counts
+  # (heatwave, hazardous days, tropical nights by the heat index) are the
+  # model's at the station.
+  maps:
+    - {group: Heat stress, column: "heatwave_days_{year}", title: "Heatwave days {year} (model at the station)", ramp: ylorrd, decimals: 1}
+    - {group: Heat stress, column: "hi_max_hazardous_days_{year}", title: "Hazardous heat-index days {year} (model at the station)", ramp: reds, decimals: 1}
+    - {group: Heat stress, column: "tropical_nights_{year}", title: "Tropical nights {year} (model at the station, heat index)", ramp: ylorrd, decimals: 1}
+    - {group: Model vs observed, column: "obs_tropical_nights_air_{year}", title: "Tropical nights {year} (observed, min >= 20 °C)", ramp: ylorrd}
+    - {group: Model vs observed, column: "err_tropical_nights_air_{year}", title: "Tropical nights {year}: model - observed", ramp: rdbu, symmetric: true, decimals: 1}
+    - {group: Model vs observed, column: "obs_hot_days_{year}", title: "Hot days {year} (observed, max >= 30 °C)", ramp: ylorrd}
+    - {group: Model vs observed, column: "err_hot_days_{year}", title: "Hot days {year}: model - observed", ramp: rdbu, symmetric: true, decimals: 1}
+    - {group: Model vs observed, column: "obs_tx_mean_{year}", title: "Mean daily maximum {year} (observed, °C)", ramp: ylorrd, decimals: 1}
+    - {group: Model vs observed, column: "err_tx_mean_{year}", title: "Mean daily maximum {year}: model - observed (K)", ramp: rdbu, symmetric: true, decimals: 2}
+    - {group: Model vs observed, column: "obs_tn_mean_{year}", title: "Mean daily minimum {year} (observed, °C)", ramp: ylorrd, decimals: 1}
+    - {group: Model vs observed, column: "err_tn_mean_{year}", title: "Mean daily minimum {year}: model - observed (K)", ramp: rdbu, symmetric: true, decimals: 2}
+    - {group: Station correction, column: "station_offset_min_{year}", title: "Station offset, daily minimum {year} (K)", ramp: rdbu, symmetric: true, decimals: 2}
+    - {group: Station correction, column: "station_offset_max_{year}", title: "Station offset, daily maximum {year} (K)", ramp: rdbu, symmetric: true, decimals: 2}
+    - {group: Climate, column: "t_mean_{year}", title: "Mean air temperature {year} (model at the station, °C)", ramp: ylorrd, decimals: 2}
+    - {group: Climate, column: "hdd_{year}", title: "Heating degree days {year} (model at the station)", ramp: blues}
+    - {group: Climate, column: "cdd_{year}", title: "Cooling degree days {year} (model at the station)", ramp: ylorrd}
 
 # ----------------------------------------------------------------- satellite
 # Cell statistics from the NDVI / LST PIXELS (the raster cached by
@@ -241,10 +289,16 @@ satellite:
 
 # ----------------------------------------------------------------- QGIS
 # One group per tessellation in the project, one layer per map below (the
-# first is visible); maps whose column was not produced are left out.
-# ramp: inferno, magma, viridis, rdylgn, greens, blues, reds, ylorrd, spectral
+# first is visible), in subgroups by `group` (in the order they first appear;
+# one map of the whole group shows at a time); maps whose column was not
+# produced are left out.
+# ramp: inferno, magma, viridis, rdylgn, greens, blues, reds, ylorrd, spectral, rdbu (diverging)
 # method: jenks (default) | quantile | equal | pretty; classes: 9 (default); decimals: label decimals;
-# grouping: false drops the thousands separator (years); percent: true for 0-1 shares; `{year}` in column/title = latest year
+# grouping: false drops the thousands separator (years); percent: true for 0-1 shares
+# `{year}` in column/title: with one year, that year; with several (years: all
+# above), one map for all of them, drawn for the year of QGIS's temporal
+# controller (View > Panels > Temporal Controller; the latest year while it is
+# off), its classes over all the years.
 qgis:
   enabled: true
   # Legend of every map (vector and raster): classes and method, unless a map
@@ -252,42 +306,53 @@ qgis:
   # (dwellings in the fields) give 0 a grey class of its own, within these.
   classes: 9
   method: jenks
+  # false: a map per year's column is not made temporal (the latest year only).
+  temporal: true
   maps:
-    - {column: lst_mean, title: "Land surface temperature (°C)", ramp: inferno, decimals: 1}
-    - {column: ndvi_mean, title: "NDVI", ramp: rdylgn, decimals: 2}
-    - {column: green_share, title: "Green share (NDVI >= 0.3)", ramp: greens, percent: true}
-    - {column: lst_roofs_mean, title: "LST of the roofs (°C)", ramp: inferno, decimals: 1}
-    # LST model at the Landsat overpass (remote_sensing_lst_model=True)
-    - {column: lst_model_heatwave_mean, title: "LST model: heatwave days (°C)", ramp: inferno, decimals: 1}
-    - {column: lst_model_season_mean, title: "LST model: season mean (°C)", ramp: inferno, decimals: 1}
-    - {column: lst_model_hottest_mean, title: "LST model: hottest day (°C)", ramp: inferno, decimals: 1}
-    - {column: lst_model_rmse_mean, title: "LST model: residual error (°C)", ramp: reds, decimals: 1}
-    # Afternoon (~15:45), evening (~23:15) and night (~04:50, local summer
-    # time) LST from MODIS, sharpened to 10 m (remote_sensing_lst_fusion=True)
-    - {column: lst_afternoon_heatwave_mean, title: "LST afternoon: heatwave days (°C)", ramp: inferno, decimals: 1}
-    - {column: lst_afternoon_season_mean, title: "LST afternoon: season mean (°C)", ramp: inferno, decimals: 1}
-    - {column: lst_evening_heatwave_mean, title: "LST evening: heatwave days (°C)", ramp: inferno, decimals: 1}
-    - {column: lst_night_heatwave_mean, title: "LST night: heatwave days (°C)", ramp: inferno, decimals: 1}
-    - {column: lst_night_season_mean, title: "LST night: season mean (°C)", ramp: inferno, decimals: 1}
-    - {column: lst_night_hottest_mean, title: "LST night: warmest night (°C)", ramp: inferno, decimals: 1}
-    - {column: dwellings_per_ha, title: "Dwellings per ha", ramp: viridis}
-    - {column: residents_est_per_ha, title: "Estimated residents per ha", ramp: viridis}
-    - {column: foreign_residents_est_per_ha, title: "Estimated residents of foreign nationality per ha", ramp: viridis, decimals: 1}
-    - {column: "pct_foreign_{year}", title: "Foreign nationality {year} (%)", ramp: viridis, decimals: 1}
-    - {column: "pct_edu_lte_lower_secondary_{year}", title: "Adults with lower-secondary studies or less {year} (%)", ramp: viridis, decimals: 1}
-    - {column: area_residential_m2_per_ha, title: "Residential floor area (m²/ha)", ramp: ylorrd}
-    - {column: built_area_m2_per_ha, title: "Built floor area (m²/ha)", ramp: ylorrd}
-    - {column: footprint_m2_per_ha, title: "Built footprint (m²/ha)", ramp: ylorrd}
-    - {column: floors_wmean, title: "Floors above ground", ramp: blues, decimals: 1}
-    - {column: year_built_wmean, title: "Year of construction", ramp: spectral, grouping: false}
-    - {column: share_residential, title: "Residential buildings", ramp: blues, percent: true}
-    - {column: share_declined_or_ruin, title: "Declined or ruined buildings", ramp: reds, percent: true}
-    - {column: "net_income_per_household_{year}", title: "Net income per household {year} (€)", ramp: viridis}
-    - {column: lst_interpolated_share, title: "LST pixels interpolated", ramp: reds, percent: true}
-    - {column: "heatwave_days_{year}", title: "Heatwave days {year}", ramp: ylorrd, decimals: 1}
-    - {column: "tropical_nights_{year}", title: "Tropical nights {year}", ramp: ylorrd, decimals: 1}
-    - {column: "hi_max_hazardous_days_{year}", title: "Hazardous heat-index days {year}", ramp: reds, decimals: 1}
-    - {column: "cdd_{year}", title: "Cooling degree days {year}", ramp: ylorrd}
-    - {column: "hdd_{year}", title: "Heating degree days {year}", ramp: blues}
-    - {column: "t_mean_{year}", title: "Mean air temperature {year} (°C)", ramp: ylorrd, decimals: 2}
-    - {column: "urban_heat_island_night_{year}", title: "Urban heat island, night mean {year} (K)", ramp: reds, decimals: 2}
+    # Heat stress (weather_layer=True; hourly heat index, local daylight
+    # 09-20 h, night 21-08 h; days per year)
+    - {group: Heat stress, column: "heatwave_days_{year}", title: "Heatwave days {year} (3+ days with daylight max heat index > 33 °C)", ramp: ylorrd, decimals: 1}
+    - {group: Heat stress, column: "hi_max_hazardous_days_{year}", title: "Hazardous heat-index days {year} (daylight max 41-52 °C)", ramp: reds, decimals: 1}
+    - {group: Heat stress, column: "hi_max_extreme_caution_days_{year}", title: "Extreme-caution heat-index days {year} (daylight max 33-41 °C)", ramp: ylorrd, decimals: 1}
+    - {group: Heat stress, column: "tropical_nights_{year}", title: "Tropical nights {year} (night min heat index > 20 °C)", ramp: ylorrd, decimals: 1}
+    - {group: Heat stress, column: "torrid_nights_{year}", title: "Torrid nights {year} (night min heat index > 25 °C)", ramp: ylorrd, decimals: 1}
+    # Climate
+    - {group: Climate, column: "t_mean_{year}", title: "Mean air temperature {year} (°C)", ramp: ylorrd, decimals: 2}
+    - {group: Climate, column: "cdd_{year}", title: "Cooling degree days {year}", ramp: ylorrd}
+    - {group: Climate, column: "hdd_{year}", title: "Heating degree days {year}", ramp: blues}
+    - {group: Climate, column: "urban_heat_island_night_{year}", title: "Urban heat island, night mean {year} (K)", ramp: reds, decimals: 2}
+    # Surface temperature (remote_sensing_layer=True; the LST model at the
+    # Landsat overpass with remote_sensing_lst_model=True; afternoon ~15:45,
+    # evening ~23:15 and night ~04:50 local summer time from MODIS, sharpened
+    # to 10 m, with remote_sensing_lst_fusion=True)
+    - {group: Surface temperature (satellite), column: lst_mean, title: "Land surface temperature (°C)", ramp: inferno, decimals: 1}
+    - {group: Surface temperature (satellite), column: lst_roofs_mean, title: "LST of the roofs (°C)", ramp: inferno, decimals: 1}
+    - {group: Surface temperature (satellite), column: lst_model_heatwave_mean, title: "LST model: heatwave days (°C)", ramp: inferno, decimals: 1}
+    - {group: Surface temperature (satellite), column: lst_model_season_mean, title: "LST model: season mean (°C)", ramp: inferno, decimals: 1}
+    - {group: Surface temperature (satellite), column: lst_model_hottest_mean, title: "LST model: hottest day (°C)", ramp: inferno, decimals: 1}
+    - {group: Surface temperature (satellite), column: lst_model_rmse_mean, title: "LST model: residual error (°C)", ramp: reds, decimals: 1}
+    - {group: Surface temperature (satellite), column: lst_afternoon_heatwave_mean, title: "LST afternoon: heatwave days (°C)", ramp: inferno, decimals: 1}
+    - {group: Surface temperature (satellite), column: lst_afternoon_season_mean, title: "LST afternoon: season mean (°C)", ramp: inferno, decimals: 1}
+    - {group: Surface temperature (satellite), column: lst_evening_heatwave_mean, title: "LST evening: heatwave days (°C)", ramp: inferno, decimals: 1}
+    - {group: Surface temperature (satellite), column: lst_night_heatwave_mean, title: "LST night: heatwave days (°C)", ramp: inferno, decimals: 1}
+    - {group: Surface temperature (satellite), column: lst_night_season_mean, title: "LST night: season mean (°C)", ramp: inferno, decimals: 1}
+    - {group: Surface temperature (satellite), column: lst_night_hottest_mean, title: "LST night: warmest night (°C)", ramp: inferno, decimals: 1}
+    - {group: Surface temperature (satellite), column: lst_interpolated_share, title: "LST pixels interpolated", ramp: reds, percent: true}
+    # Vegetation
+    - {group: Vegetation (satellite), column: ndvi_mean, title: "NDVI", ramp: rdylgn, decimals: 2}
+    - {group: Vegetation (satellite), column: green_share, title: "Green share (NDVI >= 0.3)", ramp: greens, percent: true}
+    # Building stock
+    - {group: Building stock, column: dwellings_per_ha, title: "Dwellings per ha", ramp: viridis}
+    - {group: Building stock, column: area_residential_m2_per_ha, title: "Residential floor area (m²/ha)", ramp: ylorrd}
+    - {group: Building stock, column: built_area_m2_per_ha, title: "Built floor area (m²/ha)", ramp: ylorrd}
+    - {group: Building stock, column: footprint_m2_per_ha, title: "Built footprint (m²/ha)", ramp: ylorrd}
+    - {group: Building stock, column: floors_wmean, title: "Floors above ground", ramp: blues, decimals: 1}
+    - {group: Building stock, column: year_built_wmean, title: "Year of construction", ramp: spectral, grouping: false}
+    - {group: Building stock, column: share_residential, title: "Residential buildings", ramp: blues, percent: true}
+    - {group: Building stock, column: share_declined_or_ruin, title: "Declined or ruined buildings", ramp: reds, percent: true}
+    # Population and income (social_ES_layer=True)
+    - {group: Population and income, column: residents_est_per_ha, title: "Estimated residents per ha", ramp: viridis}
+    - {group: Population and income, column: "foreign_residents_est_per_ha_{year}", title: "Estimated residents of foreign nationality per ha {year}", ramp: viridis, decimals: 1}
+    - {group: Population and income, column: "pct_foreign_{year}", title: "Foreign nationality {year} (%)", ramp: viridis, decimals: 1}
+    - {group: Population and income, column: "pct_edu_lte_lower_secondary_{year}", title: "Adults with lower-secondary studies or less {year} (%)", ramp: viridis, decimals: 1}
+    - {group: Population and income, column: "net_income_per_household_{year}", title: "Net income per household {year} (€)", ramp: viridis}

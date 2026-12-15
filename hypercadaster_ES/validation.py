@@ -471,3 +471,103 @@ def validation_summary(table, outlier_mads=4.0):
             rows.append({"indicator": c, "variant": v, "n": int(k.sum()), "bias": e.mean(),
                          "crmse": np.sqrt(((e - e.mean()) ** 2).mean()), "r": r})
     return pd.DataFrame(rows)
+
+
+#: The indicators a station reports and their climate-layer stems
+#: (``we__{stem}_{year}``): :func:`station_indicators` key -> weather stem.
+STATION_STEMS = {"tx_mean": "air_temperature_daily_max_mean",
+                 "tn_mean": "air_temperature_daily_min_mean",
+                 "txx": "air_temperature_max", "tnn": "air_temperature_min",
+                 "tropical_nights_air": "tropical_nights_air", "frost_days": "frost_days",
+                 "hot_days": "hot_days"}
+
+
+def station_layer(gdf, wd, stations, years, bbox=None, indicators=None,
+                  neighbourhood_m=300.0, **join_kwargs):
+    """The weather stations a climate layer was aligned to, with the layer's
+    indicators at each of them and what each station measured.
+
+    Each station of ``stations`` (:func:`station_correction.load_observations`)
+    within the area of analysis (``bbox``, WGS84, else the extent of ``gdf``,
+    widened as the correction does) is modelled as a building there:
+    :func:`hypercadaster_ES.weather.join_weather` with the same arguments as the
+    buildings' join (``years``, ``indicators``, ``join_kwargs``: ``dem_dir``,
+    ``census_dir``, ``lst_rasters``, ``hdd_base``...), at the station's own
+    height, with the night LST excess of the buildings of ``gdf`` within
+    ``neighbourhood_m`` and the same station correction, so its values are what
+    the layer gives where the station stands. Only the stations the correction
+    used (in any of the years) are kept.
+
+    Returns a GeoDataFrame of points (``gdf``'s CRS) with ``station``,
+    ``source``, ``name``, ``altitude_m``, the ``we__{indicator}_{year}`` columns
+    (the requested indicators plus those a station reports,
+    :data:`STATION_STEMS`), ``station_offset_max_{year}`` /
+    ``station_offset_min_{year}`` (K: what the station still differs by after
+    the daily correction, applied to the buildings around it) and, per year
+    with at least 350 days, the observed ``obs_{indicator}_{year}``
+    (:func:`station_indicators`); ``None`` without stations used.
+    """
+    import geopandas as gpd
+    from hypercadaster_ES import station_correction as sc
+    from hypercadaster_ES import weather
+    if stations is None or not len(stations) or gdf is None or not len(gdf):
+        return None
+    crs = gdf.crs if (gdf.crs is not None and gdf.crs.is_projected) else "EPSG:25831"
+    if bbox is None:
+        c = gpd.GeoSeries(gdf.geometry.centroid, crs=gdf.crs).to_crs(4326)
+        bbox = [float(c.x.min()), float(c.y.min()), float(c.x.max()), float(c.y.max())]
+    st = stations.stations
+    st = st[sc.area_stations(st, bbox, join_kwargs.get("station_margin_km"))].reset_index(drop=True)
+    if st.empty:
+        return None
+    pts = st.to_crs(crs)
+    points = pts.geometry.copy()
+    pts["elevation"] = pd.to_numeric(pts["altitud"], errors="coerce")
+    pts = pts.set_geometry(pts.buffer(neighbourhood_m))
+    stems = list(weather.WEATHER_INDICATORS.values()) if indicators is None else list(indicators)
+    stems = list(dict.fromkeys(stems + list(STATION_STEMS.values())))
+    kw = {k: v for k, v in join_kwargs.items() if k not in ("use_point_location", "verbose")}
+    r = weather.join_weather(pts, utils.weather_era5_dir_(wd), years=years, bbox=list(bbox),
+                             indicators=stems, lst_footprints=gdf.geometry, stations=stations,
+                             verbose=False, **kw)
+    used = r.attrs.get("weather_stations_used") or {}
+    if not used:
+        return None
+    out = pd.DataFrame({"station": st["station"].to_numpy(), "source": st["source"].to_numpy(),
+                        "name": st["nombre"].to_numpy(),
+                        "altitude_m": pd.to_numeric(st["altitud"], errors="coerce").to_numpy()})
+    we = [c for c in r.columns if str(c).startswith(weather.WEATHER_PREFIX)]
+    out[we] = r[we].to_numpy()
+    for year, u in sorted(used.items()):
+        off = pd.DataFrame(u).set_index("station")
+        out[f"station_offset_max_{year}"] = out["station"].map(off["offset_max"])
+        out[f"station_offset_min_{year}"] = out["station"].map(off["offset_min"])
+        d = stations.daily
+        d = d[pd.to_datetime(d["fecha"]).dt.year == int(year)]
+        ind = station_indicators(d.rename(columns={"station": "indicativo"})).set_index("indicativo")
+        for k in ["n_days"] + list(STATION_STEMS):
+            out[f"obs_{k}_{year}"] = out["station"].map(ind[k]) if k in ind else np.nan
+    keep = out["station"].isin({s for u in used.values() for s in u["station"]}).to_numpy()
+    return gpd.GeoDataFrame(out[keep].reset_index(drop=True),
+                            geometry=points[keep].reset_index(drop=True), crs=crs)
+
+
+def station_layer_to_attrs(layer):
+    """:func:`station_layer` as plain lists (``GeoDataFrame.attrs`` must
+    compare and deep-copy cheaply)."""
+    if layer is None or not len(layer):
+        return None
+    cols = [c for c in layer.columns if c != layer.geometry.name]
+    return {"crs": layer.crs.to_string(), "wkb": layer.geometry.to_wkb(hex=True).tolist(),
+            "columns": {c: [None if (isinstance(v, float) and np.isnan(v)) else
+                            (v.item() if hasattr(v, "item") else v) for v in layer[c].tolist()]
+                        for c in cols}}
+
+
+def station_layer_from_attrs(obj):
+    """The GeoDataFrame of :func:`station_layer_to_attrs` (``None`` passes)."""
+    import geopandas as gpd
+    if not obj:
+        return None
+    return gpd.GeoDataFrame(pd.DataFrame(obj["columns"]),
+                            geometry=gpd.GeoSeries.from_wkb(obj["wkb"]), crs=obj["crs"])

@@ -43,10 +43,10 @@ gdf = hc.merge(
     wd, cadaster_codes=codes,
     neighborhood_layer=False, open_data_layers=False,
     use_CAT_files=True, CAT_files_rel_dir="cadaster/CAT_files",  # dwellings, areas per use
-    social_ES_layer=True, social_ES_years=1,       # latest year of each INE indicator
+    social_ES_layer=True, social_ES_years=3,       # last 3 years of each INE indicator
     remote_sensing_layer=True,                     # summer NDVI + LST (latest summer)
     remote_sensing_lst_fusion=True,                # + LST models: overpass, afternoon, evening, night
-    weather_layer=True, weather_years=1,           # latest complete year of climate
+    weather_layer=True, weather_years=3,           # last 3 complete years of climate
 )
 
 # 3. Aggregate and export: GeoPackage + QGIS project, one layer per aggregation:

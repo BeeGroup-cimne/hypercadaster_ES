@@ -124,7 +124,7 @@ def test_aggregate_and_export(frame, raster, tmp_path, monkeypatch):
     b = gpd.read_file(out["gpkg"], layer="buildings")
     assert len(b) == len(frame) and b.geom_type.eq("Polygon").all()
     assert {"building_reference", "n_dwellings", "so__net_income_per_household_2023"} <= set(b.columns)
-    assert "so__net_income_per_household_2021" not in b.columns     # latest year only
+    assert "so__net_income_per_household_2021" in b.columns         # every year (years: all)
     grid = gpd.read_file(out["gpkg"], layer="grid_100m")
     # Every raster cell is kept (cells: all), the buildings fall in two of them.
     assert len(grid) == 4 and grid["n_buildings"].sum() == len(frame)
@@ -234,7 +234,7 @@ def test_empty_cell_rules(frame, raster, tmp_path, monkeypatch):
     # Means of nothing stay NULL.
     assert np.isnan(g.loc[inside_empty, "year_built_median"])
     # Foreign residents: residents x the tract's share (13 dwellings x 2 x 25 %).
-    assert g.loc["4300_45800", "foreign_residents_est"] == pytest.approx(6.5)
+    assert g.loc["4300_45800", "foreign_residents_est_2025"] == pytest.approx(6.5)
     # The climate everywhere (two known cells: the nearest one).
     assert g.loc[inside_empty, "heatwave_days_2025"] == 40
     assert g.loc[outside_empty, "heatwave_days_2025"] == 50

@@ -927,11 +927,52 @@ def _is_readable_raster(path):
         return False
 
 
+#: Copernicus DEM GLO-30 on the AWS Registry of Open Data (1° COGs, no login).
+AWS_DEM_URL = ("https://copernicus-dem-30m.s3.amazonaws.com/"
+               "Copernicus_DSM_COG_10_{ns}{lat:02d}_00_{ew}{lon:03d}_00_DEM/"
+               "Copernicus_DSM_COG_10_{ns}{lat:02d}_00_{ew}{lon:03d}_00_DEM.tif")
+
+
+def _dem_tile_from_aws(t_bbox, path, res=0.0003):
+    """One DEM tile (``t_bbox`` on the grid of :func:`download_DEM_raster`) from
+    the Copernicus GLO-30 COGs on AWS, resampled bilinearly to ``res`` degrees
+    and written to ``path``; 0 over the sea (where there is no COG)."""
+    from rasterio.transform import from_origin
+    from rasterio.warp import reproject, Resampling
+    w = int(round((t_bbox[2] - t_bbox[0]) / res))
+    h = int(round((t_bbox[3] - t_bbox[1]) / res))
+    transform = from_origin(t_bbox[0], t_bbox[3], res, res)
+    out = np.full((h, w), np.nan, dtype="float32")
+    env = dict(GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR", GDAL_HTTP_MAX_RETRY="4",
+               GDAL_HTTP_RETRY_DELAY="2", CPL_VSIL_CURL_ALLOWED_EXTENSIONS=".tif")
+    with rasterio.Env(**env):
+        for lat in range(math.floor(t_bbox[1]), math.ceil(t_bbox[3])):
+            for lon in range(math.floor(t_bbox[0]), math.ceil(t_bbox[2])):
+                url = AWS_DEM_URL.format(ns="N" if lat >= 0 else "S", lat=abs(lat),
+                                         ew="E" if lon >= 0 else "W", lon=abs(lon))
+                if requests.head(url, timeout=60).status_code != 200:
+                    continue                                    # sea: no tile
+                part = np.full((h, w), np.nan, dtype="float32")
+                with rasterio.open(f"/vsicurl/{url}") as src:
+                    reproject(rasterio.band(src, 1), part, dst_transform=transform,
+                              dst_crs="EPSG:4326", dst_nodata=np.nan,
+                              resampling=Resampling.bilinear)
+                out = np.where(np.isnan(out), part, out)
+    out = np.nan_to_num(out, nan=0.0)
+    with rasterio.open(path, "w", driver="GTiff", width=w, height=h, count=1,
+                       dtype="float32", crs="EPSG:4326", transform=transform,
+                       compress="deflate") as dst:
+        dst.write(out, 1)
+
+
 def download_DEM_raster(raster_dir, bbox, instance="COPERNICUS_30", max_pixels=2500):
     """Download the Copernicus DEM for ``bbox`` as a mosaic of grid tiles.
 
     Tiles are fetched from the Copernicus dataspace process API (requires
-    ``~/.dataspaces`` credentials), cached under ``{raster_dir}/tiles`` and
+    ``~/.dataspaces`` credentials) or, when it refuses the request (no
+    credentials, an exhausted quota: HTTP 401/403) and the instance is
+    ``COPERNICUS_30``, from the same GLO-30 DEM on the AWS Registry of Open Data
+    (:func:`_dem_tile_from_aws`). They are cached under ``{raster_dir}/tiles`` and
     merged into ``{raster_dir}/DEM.tif``. Each tile is streamed to a temporary
     ``.part`` file, verified to be a readable GeoTIFF and atomically renamed on
     success, and transient failures (dropped connections, HTTP 429/5xx, corrupt
@@ -961,9 +1002,12 @@ def download_DEM_raster(raster_dir, bbox, instance="COPERNICUS_30", max_pixels=2
 
     utils.log_step(f"Requesting DEM for area: {bbox} with instance {instance}")
 
-    creds = read_dataspace_credentials("hypercadaster_ES")
-    access_token = get_dataspace_token(creds["client_id"], creds["client_secret"])
-    headers = {"Authorization": f"Bearer {access_token}"}
+    headers, use_aws = None, False
+
+    def _to_aws(why):
+        utils.log_detail(f"DEM: Copernicus dataspace unavailable ({why}); "
+                         f"using the GLO-30 tiles on AWS Open Data")
+        return True
 
     # --- Global grid resolution ---
     grid_res = max_pixels * 0.0003
@@ -1015,6 +1059,20 @@ def download_DEM_raster(raster_dir, bbox, instance="COPERNICUS_30", max_pixels=2
             except OSError:
                 pass
 
+        if not os.path.exists(tile_path) and not use_aws and headers is None:
+            try:
+                creds = read_dataspace_credentials("hypercadaster_ES")
+                access_token = get_dataspace_token(creds["client_id"], creds["client_secret"])
+                headers = {"Authorization": f"Bearer {access_token}"}
+            except (OSError, KeyError, RuntimeError) as e:
+                if instance != "COPERNICUS_30":
+                    raise
+                use_aws = _to_aws(type(e).__name__)
+
+        if not os.path.exists(tile_path) and use_aws:
+            _dem_tile_from_aws(t_bbox, tile_path + ".part")
+            os.replace(tile_path + ".part", tile_path)
+
         if not os.path.exists(tile_path):
             request_payload = {
                 "input": {
@@ -1043,6 +1101,11 @@ def download_DEM_raster(raster_dir, bbox, instance="COPERNICUS_30", max_pixels=2
                     if response.status_code in (429, 500, 502, 503, 504):
                         raise requests.exceptions.RequestException(
                             f"transient DEM status {response.status_code}")
+                    if response.status_code in (401, 403) and instance == "COPERNICUS_30":
+                        use_aws = _to_aws(f"HTTP {response.status_code}")
+                        _dem_tile_from_aws(t_bbox, part_path)
+                        os.replace(part_path, tile_path)
+                        break
                     if response.status_code != 200:
                         raise RuntimeError(
                             f"DEM request failed ({response.status_code}): {response.text[:200]}")

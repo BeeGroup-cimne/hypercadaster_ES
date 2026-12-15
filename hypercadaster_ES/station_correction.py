@@ -80,6 +80,19 @@ class StationObservations:
         return len(self.stations)
 
 
+def area_stations(stations, area, margin_km=None):
+    """Mask of the ``stations`` (EPSG:4326 points) within ``margin_km`` (default
+    :data:`AREA_MARGIN_KM`) of the area of analysis ``area`` (WGS84
+    ``[min_lon, min_lat, max_lon, max_lat]``)."""
+    margin_km = AREA_MARGIN_KM if margin_km is None else float(margin_km)
+    lon_lo, lat_lo, lon_hi, lat_hi = (float(v) for v in area)
+    dlat = margin_km / 111.0
+    dlon = margin_km / (111.0 * max(np.cos(np.radians(0.5 * (lat_lo + lat_hi))), 0.1))
+    y, x = stations.geometry.y, stations.geometry.x
+    return ((y >= lat_lo - dlat) & (y <= lat_hi + dlat)
+            & (x >= lon_lo - dlon) & (x <= lon_hi + dlon)).to_numpy()
+
+
 def _intersects(bounds, other):
     return not (bounds[2] < other[0] or bounds[0] > other[2]
                 or bounds[3] < other[1] or bounds[1] > other[3])
