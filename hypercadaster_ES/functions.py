@@ -237,6 +237,17 @@ def _weather_stations(wd, gdf, which, years, bbox=None):
         wd, weather._resolve_weather_years(years), bounds=bbox, source=source)
 
 
+def _heatwave_kwargs(wd, gdf, station_which, rs_year, rs_months, bbox, elevation=True, sea=True):
+    """:func:`weather.point_weather` arguments for the satellite layer's
+    heatwave days (the weather layer's corrections, without the city), with
+    the stations of the satellite summer's year."""
+    year = remote_sensing.resolve_year(rs_year, rs_months)
+    return dict(era5_dir=utils.weather_era5_dir_(wd),
+                dem_dir=utils.DEM_raster_dir_(wd) if elevation else None,
+                census_dir=utils.census_tracts_dir_(wd) if sea else None,
+                stations=_weather_stations(wd, gdf, station_which, [year], bbox))
+
+
 def _join_station_layer(wd, gdf, stations, bbox, join_kwargs):
     """``gdf.attrs["weather_stations"]``: the stations the climate layer was
     aligned to, modelled as buildings (:func:`validation.station_layer`)."""
@@ -745,6 +756,13 @@ def merge(wd, province_codes=None, ine_codes=None, cadaster_codes=None,
                 cadaster_dir=utils.cadaster_dir_(wd),
                 bbox=remote_sensing_bbox,
                 era5_dir=utils.weather_era5_dir_(wd),
+                # The heatwave days of the LST products: the weather layer's.
+                heatwave=(_heatwave_kwargs(wd, gdf, weather_station_correction,
+                                           remote_sensing_year, remote_sensing_months,
+                                           weather_bbox, weather_elevation_correction,
+                                           weather_sea_correction)
+                          if weather_layer and (remote_sensing_lst_model or remote_sensing_lst_fusion)
+                          else None),
                 verbose=(verbose == "full"),
             )
 
@@ -895,13 +913,19 @@ def merge_bounding_box(wd, bbox, batch_size=10, alone=("08900",), force_update=F
     months = rs.get("remote_sensing_months", (6, 8))
     fusion = rs.get("remote_sensing_lst_fusion", False)
     if merge_kwargs.get("remote_sensing_layer", False):
+        lst = rs.get("remote_sensing_lst_model", False) or fusion
         gdf = remote_sensing.join_remote_sensing(
             gdf, utils.remote_sensing_dir_(wd), year=rs.get("remote_sensing_year"),
             months=months, buffers=rs.get("remote_sensing_buffers", (100,)),
             lst_model=rs.get("remote_sensing_lst_model", False),
             lst_model_years=rs.get("remote_sensing_lst_model_years", 5), lst_fusion=fusion,
             bbox=full_bbox, name=name, era5_dir=utils.weather_era5_dir_(wd),
-            cadaster_dir=utils.cadaster_dir_(wd), update=force_update)
+            cadaster_dir=utils.cadaster_dir_(wd), update=force_update,
+            heatwave=(_heatwave_kwargs(
+                wd, gdf, we.get("weather_station_correction", "auto"),
+                rs.get("remote_sensing_year"), months, full_bbox,
+                we.get("weather_elevation_correction", True), we.get("weather_sea_correction", True))
+                if merge_kwargs.get("weather_layer", False) and lst else None))
     if merge_kwargs.get("weather_layer", False):
         urban = (we.get("weather_urban_correction", True) and fusion
                  and merge_kwargs.get("remote_sensing_layer", False))

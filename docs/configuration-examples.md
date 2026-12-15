@@ -252,12 +252,23 @@ produced (`weather_years`, `social_ES_years`) gets its own output column
 (`heatwave_days_2023`, `heatwave_days_2024`, ...; `buildings: years: all`, the
 default; `latest` keeps the last one only). In the QGIS project, one map per
 indicator ("Heatwave days [2023–2025]") is drawn for the year of the temporal
-controller (View > Panels > Temporal Controller: the project's time range spans
-the years, a year per step; while the controller is off, the latest year). Its
-classes are computed over all the years, so a colour means the same value in
-every year. An indicator published every other year keeps its last value in
-between; before its first year the map is empty. `qgis: temporal: false` makes
+controller (View > Panels > Temporal Controller: a year per step, from 1
+January of the first year every map has data to 31 December of the last one,
+e.g. 01/01/2023 to 31/12/2025 for the last 3 complete years; while the
+controller is off, the latest year). Its classes are computed over all the
+years, so a colour means the same value in every year. An indicator published
+with a lag (the income atlas, two years behind) keeps its last value in the
+later years; its earlier years stay in the GeoPackage. `qgis: temporal: false` makes
 plain maps of the latest year. The satellite layer is one summer.
+
+**One legend per indicator.** The maps of an indicator share their classes on
+every layer that has it: the grid and H3 cells, the buildings (a building
+column shares the legend of the cell output averaged from it, e.g.
+`we__heatwave_days_{year}` and `heatwave_days_{year}`; amounts summed per cell
+keep their own), the weather stations (same output names as the cells) and the
+satellite bands (`lst` with the cells' `lst_mean`). The classes are computed
+over all their values, so a colour means the same value at every level; a
+map's `legend: <key>` groups other maps by hand.
 
 **Maps grouped by type.** Each map of the config has a `group`: the project
 shows them in subgroups per tessellation (heat stress, climate, surface

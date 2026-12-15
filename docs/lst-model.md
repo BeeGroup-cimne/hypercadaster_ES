@@ -83,8 +83,13 @@ apply it to the weather of every day of the season, clear or not.
 - **Weather**: hourly ERA5-Land at the land cell closest to the area's centre
   (`area_weather`), the four covariates `airTemperature`, `GHI`, `windSpeed`,
   `relativeHumidity`, linearly interpolated to the minute of each acquisition
-  (`covariates_at`). One weather series for the whole area: what varies across
-  the area goes into each pixel's coefficients.
+  (`covariates_at`). Each ERA5-Land row is the hour ending at its stamp, so it
+  is placed at that hour's middle (stamp − 30 min) first: the air, humidity,
+  wind and irradiance at an acquisition minute all describe that minute (before
+  1.8 the temperatures described half an hour later and the irradiance half an
+  hour earlier; the per-pixel coefficients absorbed most of that lag). One
+  weather series for the whole area: what varies across the area goes into
+  each pixel's coefficients.
 
 ### 2.2 The model
 
@@ -145,7 +150,16 @@ first, so a day outside the weather the model saw is not extrapolated linearly.
 - `lst_model_season`: mean over every day of the season.
 - `lst_model_heatwave`: mean over the season's heatwave days
   (`weather.heat_stress_daily`: the days whose daylight maximum heat index and
-  those of the two days before are all > 33 °C); NaN when there are none.
+  those of the two days before are all > 33 °C); NaN when there are none. With
+  the weather layer on, the days are those of the **corrected** weather at the
+  buildings' median position (`weather.point_weather`: height, sea, stations;
+  `lst_model.heatwave_weather`), the days `we__heatwave_days_{year}` counts
+  there; ERA5-Land's own day is too flat, and in Catalonia the station
+  correction moves the hot days by weeks. The products record it
+  (`heatwave_source`, `heatwave_dates` tags) and one made from ERA5-Land's days
+  is made again. The fit itself keeps the open-land ERA5-Land air (a station
+  stretch helped the afternoon pass but hurt the evening's in Cubells, and the
+  city's warmth would feed back into the heat island the fusion gives).
 - `lst_model_hottest`: the day with the warmest air at the overpass.
 
 They are written with `lst_model_rmse` and `lst_model_n_obs` to
@@ -300,10 +314,11 @@ NDVI (200 m), cadastral built fraction (200 m) ───────────
 **Weather → LST.** Both models learn how much warmer than the air each surface
 runs, given the ERA5-Land air temperature, sun, wind and humidity at the
 acquisition minute (§2.1). The `heatwave` products use the weather layer's own
-heatwave definition (`weather.heat_stress_daily`). This weather is the raw
-ERA5-Land point nearest the area's centre, **not** the corrected one of the
-climate layer (§5): what changes across the area is in each pixel's
-coefficients.
+heatwave definition (`weather.heat_stress_daily`) on the corrected weather at
+the buildings' median position, so they average the days the layer counts
+(§2.5). The fit's weather is the raw ERA5-Land point nearest the area's
+centre, **not** the corrected one of the climate layer (§5): what changes
+across the area is in each pixel's coefficients.
 
 **Overpass model → fusion.** `lst_model_season` is one of the fine predictors of
 the sharpening (§3.3): the day-time thermal fabric of the surface, at 30 m.

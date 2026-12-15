@@ -154,6 +154,12 @@ buildings:
     - {column: "we__hi_max_extreme_caution_days_{year}", agg: mean, name: "hi_max_extreme_caution_days_{year}", empty: interpolate}
     - {column: "we__hi_max_hazardous_days_{year}", agg: mean, name: "hi_max_hazardous_days_{year}", empty: interpolate}
     - {column: "we__hi_max_extreme_hazardous_days_{year}", agg: mean, name: "hi_max_extreme_hazardous_days_{year}", empty: interpolate}
+    # Wind, humidity, rain and sun (aligned to the stations by month where
+    # there are stations: weather_station_correction)
+    - {column: "we__wind_speed_mean_{year}", agg: mean, name: "wind_mean_{year}", empty: interpolate}
+    - {column: "we__relative_humidity_mean_{year}", agg: mean, name: "rh_mean_{year}", empty: interpolate}
+    - {column: "we__precipitation_{year}", agg: mean, name: "precipitation_{year}", empty: interpolate}
+    - {column: "we__ghi_{year}", agg: mean, name: "ghi_{year}", empty: interpolate}
     # Mean night-time warming of the air by the city (K; 0 without buildings).
     - {column: "we__urban_heat_island_night_{year}", agg: mean, name: "urban_heat_island_night_{year}", empty: zero}
 
@@ -240,7 +246,8 @@ building_layer:
 # station, years with >= 350 days) and `err_*` (model - observed):
 #   tx_mean / tn_mean  mean daily max / min (°C)   txx / tnn  annual extremes (°C)
 #   tropical_nights_air (min >= 20 °C), frost_days (min < 0 °C),
-#   hot_days (max >= 30 °C)
+#   hot_days (max >= 30 °C), wind_mean (m/s), rh_mean (%), precipitation (mm),
+#   ghi (kWh/m², XEMA's pyranometers)
 # plus station_offset_max / _min_{year} (K): what the station still differs by
 # after the daily correction, added to the buildings within ~1.5 km of it.
 weather_stations:
@@ -264,6 +271,14 @@ weather_stations:
     - {group: Model vs observed, column: "err_tn_mean_{year}", title: "Mean daily minimum {year}: model - observed (K)", ramp: rdbu, symmetric: true, decimals: 2}
     - {group: Station correction, column: "station_offset_min_{year}", title: "Station offset, daily minimum {year} (K)", ramp: rdbu, symmetric: true, decimals: 2}
     - {group: Station correction, column: "station_offset_max_{year}", title: "Station offset, daily maximum {year} (K)", ramp: rdbu, symmetric: true, decimals: 2}
+    - {group: Model vs observed, column: "obs_wind_mean_{year}", title: "Mean wind speed {year} (observed, m/s)", ramp: blues, decimals: 1}
+    - {group: Model vs observed, column: "err_wind_mean_{year}", title: "Mean wind speed {year}: model - observed (m/s)", ramp: rdbu, symmetric: true, decimals: 2}
+    - {group: Model vs observed, column: "obs_rh_mean_{year}", title: "Mean relative humidity {year} (observed, %)", ramp: blues, decimals: 1}
+    - {group: Model vs observed, column: "err_rh_mean_{year}", title: "Mean relative humidity {year}: model - observed (%)", ramp: rdbu, symmetric: true, decimals: 1}
+    - {group: Model vs observed, column: "obs_precipitation_{year}", title: "Precipitation {year} (observed, mm)", ramp: blues}
+    - {group: Model vs observed, column: "err_precipitation_{year}", title: "Precipitation {year}: model - observed (mm)", ramp: rdbu, symmetric: true}
+    - {group: Model vs observed, column: "obs_ghi_{year}", title: "Global irradiation {year} (observed, kWh/m²)", ramp: ylorrd}
+    - {group: Model vs observed, column: "err_ghi_{year}", title: "Global irradiation {year}: model - observed (kWh/m²)", ramp: rdbu, symmetric: true}
     - {group: Climate, column: "t_mean_{year}", title: "Mean air temperature {year} (model at the station, °C)", ramp: ylorrd, decimals: 2}
     - {group: Climate, column: "hdd_{year}", title: "Heating degree days {year} (model at the station)", ramp: blues}
     - {group: Climate, column: "cdd_{year}", title: "Cooling degree days {year} (model at the station)", ramp: ylorrd}
@@ -295,6 +310,9 @@ satellite:
 # ramp: inferno, magma, viridis, rdylgn, greens, blues, reds, ylorrd, spectral, rdbu (diverging)
 # method: jenks (default) | quantile | equal | pretty; classes: 9 (default); decimals: label decimals;
 # grouping: false drops the thousands separator (years); percent: true for 0-1 shares
+# One legend per indicator: the maps of an indicator share their classes on
+# every layer (cells, buildings via the cell output averaged from the column,
+# stations, satellite bands via `{band}_mean`); `legend: <key>` groups maps by hand.
 # `{year}` in column/title: with one year, that year; with several (years: all
 # above), one map for all of them, drawn for the year of QGIS's temporal
 # controller (View > Panels > Temporal Controller; the latest year while it is
@@ -321,6 +339,10 @@ qgis:
     - {group: Climate, column: "cdd_{year}", title: "Cooling degree days {year}", ramp: ylorrd}
     - {group: Climate, column: "hdd_{year}", title: "Heating degree days {year}", ramp: blues}
     - {group: Climate, column: "urban_heat_island_night_{year}", title: "Urban heat island, night mean {year} (K)", ramp: reds, decimals: 2}
+    - {group: Climate, column: "wind_mean_{year}", title: "Mean wind speed at 10 m {year} (m/s)", ramp: blues, decimals: 2}
+    - {group: Climate, column: "rh_mean_{year}", title: "Mean relative humidity {year} (%)", ramp: blues, decimals: 1}
+    - {group: Climate, column: "precipitation_{year}", title: "Precipitation {year} (mm)", ramp: blues}
+    - {group: Climate, column: "ghi_{year}", title: "Global horizontal irradiation {year} (kWh/m²)", ramp: ylorrd}
     # Surface temperature (remote_sensing_layer=True; the LST model at the
     # Landsat overpass with remote_sensing_lst_model=True; afternoon ~15:45,
     # evening ~23:15 and night ~04:50 local summer time from MODIS, sharpened

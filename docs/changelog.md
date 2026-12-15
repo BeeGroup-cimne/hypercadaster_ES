@@ -2,6 +2,55 @@
 
 All notable changes to hypercadaster_ES will be documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.1] - 2026-12-15
+
+### 🌬️ Wind, irradiance, rain and humidity aligned to the weather stations
+
+- `station_factors` (new): per station and month, `obs / model` of the wind
+  speed, GHI (XEMA's pyranometers) and precipitation, `obs − model` of the dew
+  point; a field over the area (network median + the stations' anomalies,
+  10 km, fading to the median; sensors beyond 4 robust SD left out), applied to
+  each grid point's hours before the height, sea, city and daily station
+  corrections (`join_weather(station_factors=True)`, the default with
+  stations). Barcelona box 2025 (XEMA + AEMET), leave one station out:
+  irradiance 3.7 → 2.0 %, dew point 0.8 → 0.4 K, rain 37 → 23 %, wind 29 → 28 %
+  monthly error.
+- Station daily means: `validation.xema_daily_means` (wind at 10 m, temperature,
+  humidity, rain, irradiance, reduced on the portal), AEMET's `velmedia`; the
+  current year's caches are refreshed after 3 days.
+- The aggregation adds wind, humidity, rain and irradiation per cell, and the
+  weather stations their observed and model − observed values.
+
+### ⏱️ ERA5-Land hours and cache
+
+- `averaged` rows are the hour ending at the stamp: temperatures
+  `(x(T−1h)+x(T))/2` per grid point, the sun of the GHI split at T − 30 min
+  (it was an hour after the GHI: no beam in the evening's last sunny hour,
+  beam with the sun almost down). Precipitation of the last hour in mm.
+- The ERA5-Land cache is keyed by mode (`..._{grid|ts}_{mode}.parquet`); a file
+  of an older version is converted once (its mode told from the sun it stores).
+
+### 📍 Corrected weather at points, coast anywhere, LST heatwave days
+
+- `weather.point_weather(era5_dir, lat, lon, years, ...)`: the corrected hourly
+  series at given points (elevation, sea, stations, monthly factors; city on
+  request), the four grid points mixed hour by hour.
+- `coastline(land=...)` / `join_weather(land=...)`: the coast from any land
+  polygons, not only Spain's census tracts.
+- One legend per indicator: the maps of an indicator share their classes on
+  every layer that has it (grid, H3, the buildings through the cell output
+  averaged from their column, the weather stations, the satellite bands through
+  their cell means), computed over all their values (`aggregation.shared_legends`;
+  a map's `legend:` key groups maps by hand).
+- QGIS's animation runs from 1 January of the first year every multi-year map
+  has data to 31 December of the last one (`aggregation.temporal_range`; e.g.
+  2023–2025 with the income atlas from 2021), not over every year any map has.
+- The LST model's and the fusion's heatwave days are those of the corrected
+  weather at the buildings' median position (`lst_model.heatwave_weather`,
+  `join_remote_sensing(heatwave=...)`), as `we__heatwave_days_{year}`; products
+  record `heatwave_source` and `heatwave_dates`, and older ones are made again.
+  The covariates are read at the middle of each ERA5-Land hour.
+
 ## [1.7.0] - 2026-12-15
 
 ### 🕰️ Several years in the aggregation output, in QGIS's temporal controller

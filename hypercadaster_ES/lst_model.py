@@ -387,8 +387,14 @@ def overpass_time_of_day(times):
     return dt.timedelta(seconds=int(round(float(np.mean(secs)))))
 
 
+#: Where the heatwave days of the products come from (raster tag
+#: ``heatwave_source``): the corrected weather at the area's centre
+#: (:func:`heatwave_weather`), as the weather layer's heatwave days.
+HEATWAVE_SOURCE = "corrected weather at the area's centre"
+
+
 def season_products(model, df_station, year, months=(6, 8), overpass=dt.timedelta(hours=10, minutes=40),
-                    tz_local="Europe/Madrid"):
+                    tz_local="Europe/Madrid", heatwave_df=None):
     """Predicted overpass-time LST maps of a season.
 
     For every day of ``months`` (first, last) of ``year`` the ERA5-Land weather
@@ -396,7 +402,9 @@ def season_products(model, df_station, year, months=(6, 8), overpass=dt.timedelt
 
     - ``lst_model_season``: mean over all the days of the season.
     - ``lst_model_heatwave``: mean over its heatwave days
-      (:func:`hypercadaster_ES.weather.heat_stress_daily`); NaN when there are none.
+      (:func:`hypercadaster_ES.weather.heat_stress_daily` of ``heatwave_df``,
+      the corrected weather of :func:`heatwave_weather`, else of
+      ``df_station``); NaN when there are none.
     - ``lst_model_hottest``: the day with the warmest air at the overpass.
     - ``lst_model_rmse`` / ``lst_model_n_obs``: the pixel's in-sample residual
       error and number of training observations.
@@ -414,7 +422,8 @@ def season_products(model, df_station, year, months=(6, 8), overpass=dt.timedelt
         raise ValueError(f"No ERA5-Land weather for {year}.")
     times, X, days = times[ok], X[ok], days[ok]
     pred = predict(model, X)                           # (d, y, x)
-    hw = weather.heat_stress_daily(df_station, tz_local=tz_local)
+    hw = weather.heat_stress_daily(df_station if heatwave_df is None else heatwave_df,
+                                   tz_local=tz_local)
     hw_days = {pd.Timestamp(d).date() for d, f in zip(hw["date"], hw["heatwave"]) if f}
     is_hw = np.array([d.date() in hw_days for d in days])
     hottest = int(np.nanargmax(X[:, 0]))
@@ -430,6 +439,9 @@ def season_products(model, df_station, year, months=(6, 8), overpass=dt.timedelt
         }
     info = {"year": int(year), "months": [m0, m1], "days": int(len(days)),
             "heatwave_days": int(is_hw.sum()),
+            "heatwave_dates": [str(d.date()) for d in days[is_hw]],
+            "heatwave_source": HEATWAVE_SOURCE if heatwave_df is not None
+            else "ERA5-Land at the area's centre",
             "hottest_day": str(days[hottest].date()),
             "hottest_air_temperature": round(float(X[hottest, 0]), 1),
             "overpass_utc": str(overpass)}
@@ -481,7 +493,14 @@ def same_grid(path, like):
 def area_weather(era5_dir, aoi, crs, years, tz_local="Europe/Madrid"):
     """Hourly ERA5-Land :data:`COVARIATES` (``time`` in UTC) of ``years`` at the
     land cell closest to the centre of ``aoi`` (a shapely geometry in ``crs``).
-    A year that cannot be had is skipped with a log line."""
+    A year that cannot be had is skipped with a log line.
+
+    Each row is the hour ending at ERA5-Land's stamp (averaged mode), so
+    ``time`` is put at its middle (the stamp - 30 min): interpolated at an
+    acquisition minute, the air, humidity, wind and irradiance all describe
+    that minute. The open-land series is the models' reference on purpose
+    (docs/lst-model.md): fitted on corrected air, the city's warmth would
+    feed back into the urban heat island the fusion gives."""
     import geopandas as gpd
     import polars as pl
     from hypercadaster_ES import weather
@@ -495,16 +514,58 @@ def area_weather(era5_dir, aoi, crs, years, tz_local="Europe/Madrid"):
             utils.log_detail(f"LST model: no ERA5-Land weather for {y} ({exc})")
     if not frames:
         raise ValueError("No ERA5-Land weather for the LST model.")
-    return pl.concat(frames, how="vertical_relaxed").unique("time").sort("time")
+    return (pl.concat(frames, how="vertical_relaxed").unique("time").sort("time")
+            .with_columns(pl.col("time") - pl.duration(minutes=30)))
+
+
+def heatwave_weather(aoi, crs, year, point_kwargs, tz_local="Europe/Madrid"):
+    """The corrected hourly weather of ``year`` at the area's centre:
+    :func:`hypercadaster_ES.weather.point_weather` with ``point_kwargs``
+    (``era5_dir``, and the corrections: ``dem_dir``, ``census_dir``,
+    ``stations``...; no city), whose heatwave days are those of the weather
+    layer there. The centre is ``point_kwargs["at"]`` (``(x, y)`` in ``crs``,
+    e.g. the buildings' median position: a coastal box's own centre may be at
+    sea), else the centre of ``aoi`` (a shapely geometry in ``crs``). ``None``
+    (logged) when it cannot be had."""
+    import geopandas as gpd
+    from shapely.geometry import Point
+    from hypercadaster_ES import weather
+    if not point_kwargs:
+        return None
+    kw = dict(point_kwargs)
+    at = kw.pop("at", None)
+    c = gpd.GeoSeries([Point(*at) if at is not None else aoi.centroid], crs=crs).to_crs("EPSG:4326").iloc[0]
+    era5_dir = kw.pop("era5_dir")
+    try:
+        df = weather.point_weather(era5_dir, c.y, c.x, years=[int(year)], tz_local=tz_local, **kw)
+    except Exception as exc:  # noqa: BLE001 - then ERA5-Land's own days
+        utils.log_detail(f"LST: no corrected weather for the heatwave days ({type(exc).__name__}: {exc})")
+        return None
+    if df.is_empty():
+        return None
+    return df.select("time", "airTemperature", "relativeHumidity")
+
+
+def _heatwave_current(path, heatwave):
+    """Whether a cached product's heatwave days came from where they should
+    (the corrected weather when ``heatwave`` is given)."""
+    if not heatwave:
+        return True
+    with rasterio.open(path) as src:
+        return src.tags().get("heatwave_source") == HEATWAVE_SOURCE
 
 
 def lst_model_for_area(rs_dir, name, bounds, crs, era5_dir, year, months=(6, 8),
                        training_years=5, like=None, buffer_m=300, update=False,
-                       tz_local="Europe/Madrid", validate=True):
+                       tz_local="Europe/Madrid", validate=True, heatwave=None):
     """End to end for one area (e.g. a municipality): cached Landsat stack of
     the training years, ERA5-Land at the overpass minutes (the cell closest to
     the area's centre), per-pixel fit, optional cross-validation and the season
     products of ``year`` on the grid of ``like``.
+
+    ``heatwave``: :func:`heatwave_weather`'s ``point_kwargs``, so the
+    heatwave days are the corrected weather's (a cached product of ERA5-Land's
+    own days is made again).
 
     Returns the products raster path, ``{rs_dir}/{name}_{year}_m{..}_lstmodel.tif``;
     its tags hold the fit summary and the cross-validation scores.
@@ -513,7 +574,7 @@ def lst_model_for_area(rs_dir, name, bounds, crs, era5_dir, year, months=(6, 8),
     from hypercadaster_ES.remote_sensing import raster_covers
     m0, m1 = int(months[0]), int(months[1])
     out = f"{rs_dir}/{name}_{year}_m{m0:02d}-{m1:02d}_lstmodel.tif"
-    if os.path.exists(out) and not update and same_grid(out, like):
+    if os.path.exists(out) and not update and same_grid(out, like) and _heatwave_current(out, heatwave):
         return out
     years = resolve_training_years(training_years, last_year=max(int(year), dt.date.today().year - 1)
                                    if isinstance(training_years, int) else None)
@@ -540,7 +601,9 @@ def lst_model_for_area(rs_dir, name, bounds, crs, era5_dir, year, months=(6, 8),
     if validate:
         info["cross_validation"] = cross_validate(lst, X, times)
     overpass = overpass_time_of_day(times)
-    bands, pinfo = season_products(model, wx, year, months, overpass=overpass, tz_local=tz_local)
+    hw = heatwave_weather(aoi, crs, year, heatwave, tz_local=tz_local)
+    bands, pinfo = season_products(model, wx, year, months, overpass=overpass, tz_local=tz_local,
+                                   heatwave_df=hw)
     info.update(pinfo)
     write_products(bands, st["transform"], st["crs"], out, like=like, info=info)
     utils.log_detail(

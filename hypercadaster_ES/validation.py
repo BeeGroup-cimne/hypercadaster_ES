@@ -48,6 +48,32 @@ XEMA_STATIONS = "yqwd-vj5e"     # station metadata
 XEMA_TX, XEMA_TN = "40", "42"
 #: Half-hour readings a day needs (of 48) to give a daily max / min.
 XEMA_MIN_READINGS = 40
+#: XEMA variables of the daily means (:func:`xema_daily_means`): code ->
+#: (column, reduction). Wind speed at 10 m (m/s), air temperature (°C),
+#: relative humidity (%), precipitation (mm), global irradiance (W/m²).
+XEMA_MEANS = {"30": ("wind", "avg"), "32": ("tmean", "avg"), "33": ("rh", "avg"),
+              "35": ("prec", "sum"), "36": ("ghi", "avg")}
+#: Days after which a cached year still in progress is downloaded again.
+PARTIAL_YEAR_REFRESH_DAYS = 3
+
+
+def _fresh(path, year):
+    """Whether a cached year of station data can be used: a past year always,
+    the current one (still filling) for :data:`PARTIAL_YEAR_REFRESH_DAYS`."""
+    if not os.path.exists(path):
+        return False
+    if int(year) < pd.Timestamp.today().year:
+        return True
+    return (time.time() - os.path.getmtime(path)) < PARTIAL_YEAR_REFRESH_DAYS * 86400
+
+
+def dew_point(t, rh):
+    """Dew point (°C) of air temperature ``t`` (°C) and relative humidity
+    ``rh`` (%), Magnus (the coefficients of the ERA5-Land transformation)."""
+    t = np.asarray(t, float)
+    rh = np.clip(np.asarray(rh, float), 0.1, 100.0)
+    g = np.log(rh / 100.0) + 17.67 * t / (243.5 + t)
+    return 243.5 * g / (17.67 - g)
 
 
 def aemet_dir_(wd):
@@ -160,11 +186,15 @@ def aemet_stations(cache_dir, update=False, key=None):
 def aemet_daily(cache_dir, year, update=False, key=None, window_days=AEMET_WINDOW_DAYS):
     """A calendar year of AEMET daily values of every station (cached as
     ``aemet_daily_{year}.parquet``): ``indicativo``, ``fecha``, ``tmed``,
-    ``tmax``, ``tmin`` (°C), ``prec`` (mm), ``hrMedia`` (%)."""
+    ``tmax``, ``tmin`` (°C), ``prec`` (mm), ``hrMedia`` (%), ``velmedia``
+    (mean wind speed, m/s). A cache without ``velmedia`` (an older version)
+    is downloaded again."""
     os.makedirs(cache_dir, exist_ok=True)
     path = os.path.join(cache_dir, f"aemet_daily_{int(year)}.parquet")
-    if os.path.exists(path) and not update:
-        return pd.read_parquet(path)
+    if _fresh(path, year) and not update:
+        df = pd.read_parquet(path)
+        if "velmedia" in df.columns:
+            return df
     key = key or aemet_api_key()
     start, end = pd.Timestamp(int(year), 1, 1), pd.Timestamp(int(year), 12, 31)
     frames, t = [], start
@@ -178,7 +208,7 @@ def aemet_daily(cache_dir, year, update=False, key=None, window_days=AEMET_WINDO
             frames.append(pd.DataFrame(rows))
         t = t1 + pd.Timedelta(days=1)
     df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
-    cols = ["tmed", "tmax", "tmin", "prec", "hrMedia"]
+    cols = ["tmed", "tmax", "tmin", "prec", "hrMedia", "velmedia"]
     for c in cols:
         df[c] = df[c].map(_num) if c in df.columns else np.nan
     df["fecha"] = pd.to_datetime(df["fecha"])
@@ -237,7 +267,7 @@ def xema_daily(cache_dir, year, update=False, min_readings=XEMA_MIN_READINGS):
     fewer than ``min_readings`` half hours is left out."""
     os.makedirs(cache_dir, exist_ok=True)
     path = os.path.join(cache_dir, f"xema_daily_{int(year)}.parquet")
-    if os.path.exists(path) and not update:
+    if _fresh(path, year) and not update:
         return pd.read_parquet(path)
     frames = []
     for m in range(1, 13):
@@ -267,13 +297,78 @@ def xema_daily(cache_dir, year, update=False, min_readings=XEMA_MIN_READINGS):
     return df
 
 
-def station_daily(wd, source, year, key=None):
-    """A year of daily max / min of a station network (``"aemet"`` or ``"xema"``)."""
+def xema_daily_means(cache_dir, year, update=False, min_readings=XEMA_MIN_READINGS):
+    """A calendar year of XEMA daily means of every station (cached as
+    ``xema_daily_means_{year}.parquet``): ``indicativo``, ``fecha`` (UTC day),
+    ``wind`` (mean wind speed at 10 m, m/s), ``tmean`` (°C), ``rh`` (%),
+    ``prec`` (mm) and ``ghi`` (global irradiation, kWh/m²: the mean
+    irradiance x 24 h), reduced on the portal (one query a month); a day with
+    fewer than ``min_readings`` half hours of a variable leaves it NaN."""
+    os.makedirs(cache_dir, exist_ok=True)
+    path = os.path.join(cache_dir, f"xema_daily_means_{int(year)}.parquet")
+    if _fresh(path, year) and not update:
+        return pd.read_parquet(path)
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _month_var(job):
+        t0, code = job
+        t1 = t0 + pd.offsets.MonthEnd(0)
+        rows = _xema_get(XEMA_DATA, {
+            "$select": "codi_estacio, codi_variable, date_trunc_ymd(data_lectura) as dia, "
+                       "avg(valor_lectura) as vavg, sum(valor_lectura) as vsum, count(*) as n",
+            "$where": f"codi_variable = '{code}' AND data_lectura between "
+                      f"'{t0:%Y-%m-%d}T00:00:00' and '{t1:%Y-%m-%d}T23:59:59'",
+            "$group": "codi_estacio, codi_variable, dia",
+            "$limit": 50000})
+        return pd.DataFrame(rows) if rows else None
+
+    # A month and variable per query (~30 s each on the portal), a few at once.
+    jobs = [(pd.Timestamp(int(year), m, 1), code) for m in range(1, 13) for code in XEMA_MEANS
+            if pd.Timestamp(int(year), m, 1) <= pd.Timestamp.today()]
+    utils.log_detail(f"XEMA daily means {year}: {len(jobs)} queries")
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        frames = [f for f in ex.map(_month_var, jobs) if f is not None]
+    cols = [c for c, _ in XEMA_MEANS.values()]
+    if not frames:
+        return pd.DataFrame(columns=["indicativo", "fecha", *cols])
+    d = pd.concat(frames, ignore_index=True)
+    for c in ("vavg", "vsum", "n"):
+        d[c] = pd.to_numeric(d[c], errors="coerce")
+    d = d[d["n"] >= min_readings]
+    d["fecha"] = pd.to_datetime(d["dia"])
+    parts = {}
+    for code, (col, how) in XEMA_MEANS.items():
+        v = d[d["codi_variable"] == code].set_index(["codi_estacio", "fecha"])
+        v = v["vsum"] * 48.0 / v["n"] if how == "sum" else v["vavg"]   # a sum over the whole day
+        parts[col] = v * 24.0 / 1000.0 if col == "ghi" else v
+    df = pd.concat(parts, axis=1).reset_index()
+    df = df.rename(columns={"codi_estacio": "indicativo"}).sort_values(["indicativo", "fecha"])
+    df = df.reset_index(drop=True)
+    df.to_parquet(path)
+    return df
+
+
+def station_daily(wd, source, year, key=None, means=False):
+    """A year of daily max / min of a station network (``"aemet"`` or
+    ``"xema"``). ``means=True`` adds, where the network has them, the daily
+    means the other corrections use: ``wind`` (m/s), ``tmean`` (°C), ``rh``
+    (%), ``td`` (dew point of the daily means, °C), ``prec`` (mm) and ``ghi``
+    (kWh/m², XEMA only)."""
     if source == "aemet":
-        return aemet_daily(aemet_dir_(wd), year, key=key)
-    if source == "xema":
-        return xema_daily(xema_dir_(wd), year)
-    raise ValueError(f"unknown station source {source!r} (aemet or xema)")
+        d = aemet_daily(aemet_dir_(wd), year, key=key)
+        if means:
+            d = d.assign(wind=d.get("velmedia", np.nan), tmean=d["tmed"], rh=d["hrMedia"],
+                         ghi=np.nan)
+    elif source == "xema":
+        d = xema_daily(xema_dir_(wd), year)
+        if means:
+            m = xema_daily_means(xema_dir_(wd), year)
+            d = d.merge(m, on=["indicativo", "fecha"], how="outer")
+    else:
+        raise ValueError(f"unknown station source {source!r} (aemet or xema)")
+    if means:
+        d["td"] = dew_point(d["tmean"], d["rh"])
+    return d
 
 
 def _sources(source):
@@ -302,7 +397,10 @@ def station_indicators(daily, min_days=350):
     (mean daily max / min), ``txx`` / ``tnn`` (annual extremes),
     ``tropical_nights_air`` (min >= 20 °C), ``frost_days`` (min < 0 °C),
     ``hot_days`` (max >= 30 °C). Stations with fewer than ``min_days`` days
-    with both max and min are left out (a count would be short)."""
+    with both max and min are left out (a count would be short). With the
+    daily means (:func:`station_daily` ``means=True``), also ``wind_mean``
+    (m/s), ``rh_mean`` (%), ``precipitation`` (mm) and ``ghi`` (kWh/m²), each
+    from a station with ``min_days`` days of it."""
     d = daily.dropna(subset=["tmax", "tmin"])
     g = d.groupby("indicativo")
     out = pd.DataFrame({
@@ -311,7 +409,17 @@ def station_indicators(daily, min_days=350):
         "tropical_nights_air": g["tmin"].apply(lambda v: int((v >= 20).sum())),
         "frost_days": g["tmin"].apply(lambda v: int((v < 0).sum())),
         "hot_days": g["tmax"].apply(lambda v: int((v >= 30).sum()))})
-    return out[out["n_days"] >= min_days].reset_index()
+    out = out[out["n_days"] >= min_days]
+    extra = {}
+    for k, (col, how) in STATION_MEANS.items():
+        if col in daily.columns:
+            gg = daily.dropna(subset=[col]).groupby("indicativo")[col]
+            v = gg.mean() if how == "mean" else gg.sum()
+            extra[k] = v[gg.size() >= min_days]
+    if extra:
+        out = out.join(pd.DataFrame(extra), how="outer")
+    out.index.name = "indicativo"
+    return out.reset_index()
 
 
 #: The model variants: each adds a correction (``join_weather`` arguments built
@@ -479,7 +587,13 @@ STATION_STEMS = {"tx_mean": "air_temperature_daily_max_mean",
                  "tn_mean": "air_temperature_daily_min_mean",
                  "txx": "air_temperature_max", "tnn": "air_temperature_min",
                  "tropical_nights_air": "tropical_nights_air", "frost_days": "frost_days",
-                 "hot_days": "hot_days"}
+                 "hot_days": "hot_days", "wind_mean": "wind_speed_mean",
+                 "rh_mean": "relative_humidity_mean", "precipitation": "precipitation",
+                 "ghi": "ghi"}
+#: Annual values of the stations' daily means (:func:`station_indicators`):
+#: name -> (daily column, reduction).
+STATION_MEANS = {"wind_mean": ("wind", "mean"), "rh_mean": ("rh", "mean"),
+                 "precipitation": ("prec", "sum"), "ghi": ("ghi", "sum")}
 
 
 def station_layer(gdf, wd, stations, years, bbox=None, indicators=None,

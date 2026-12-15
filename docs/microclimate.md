@@ -63,6 +63,20 @@ ERA5-Land (ECMWF) is an hourly land reanalysis on a 0.1° grid (~8 × 11 km at
 precipitation (ARCO store first, CDS as fallback; see
 [Data Sources](data-sources-coverage.md)).
 
+**Which hour a row is.** ERA5-Land's radiation and precipitation stamped T are
+the hour **ending** at T, while its temperatures, humidity and wind are
+instantaneous. In `averaged` mode (the default) every row describes that hour:
+the instantaneous variables become `(x(T−1h) + x(T)) / 2`, and the sun of the
+GHI's beam / sky split (DISC) and `sunElevation` / `sunAzimuth` are taken at
+T − 30 min. Before 1.8 the temperatures were `(x(T) + x(T+1h)) / 2` and the sun
+at T + 30 min, an hour after the GHI they split (on 21 June at Lleida, 628 W/m²
+of beam at 18:00 UTC with the sun at 10°, then none at 19:00 with 111 W/m² of
+GHI). The cache files carry their mode (`..._grid_averaged.parquet`,
+`..._instantaneous.parquet`), so a frame made one way never serves the other;
+a file of an older version is converted once (its mode told from the sun it
+stores; the old averaged one shifted an hour, exactly, and its sun recomputed:
+23 s for the Barcelona box's 3.7 M rows).
+
 A grid point's series describes an average over its cell: its terrain height is
 the cell's mean, its surface is the cell's land cover (no towns: the ECMWF land
 model has no urban tile), and coastal cells blend shore and hinterland. Pure sea
@@ -134,7 +148,9 @@ further inland.
 ### 3.1 The coastline (`microclimate.coastline`)
 
 1. **Land.** The union of the INE census tracts (`validated_census_2022.gpkg`,
-   already downloaded for the census layer) within the loaded box.
+   already downloaded for the census layer) within the loaded box, or any land
+   polygons given (`join_weather(land=...)`, `coastline(land=...)`: GISCO's or
+   OpenStreetMap's, so the coast is known outside Spain too).
 2. **Sea.** The parts of the box outside the land that contain an ERA5-Land sea
    point (a grid node without data, `microclimate.sea_points`). Reservoirs and
    gaps between tracts inland are outside the land too, but hold no sea point,
@@ -466,6 +482,65 @@ neighbours day to day, which raises the max error left at the stations
 cached layers took 16 minutes (59 860 series), including fetching its
 ERA5-Land tile again (the cache fix of the changelog).
 
+### 6.1 Wind, irradiance, rain and humidity, by month
+
+The temperature is aligned day by day; the other variables a station measures
+are aligned by month (`hc.station_factors`, `join_weather(station_factors=True)`,
+the default with stations), before the height, sea, city and daily station
+corrections:
+
+- **Wind speed** (10 m), **global irradiance** and **precipitation**: a factor,
+  the month's sum at the station over the model's at the station (bilinear
+  between the grid points) on the days both have;
+- **Humidity**: an offset of the dew point, the station's minus the model's,
+  each from the day's mean temperature and relative humidity, the model's
+  brought to the station's height (−2 K/km); the relative humidity follows
+  (and with it the heat index).
+
+A station-month needs 85 % of its days, a ratio within a sane range (a month
+too dry to compare, below 10 mm of modelled rain, is left out), and a value
+within 4 robust deviations of the network's (a faulty sensor, a pyranometer
+under rime). At any point the month's value is the network's median of that
+month plus the stations' anomalies weighted by `exp(−d / 10 km)`, beside a
+weight of `exp(−1)` for the median itself: next to a station mostly its own,
+away from them the network's. The factors multiply the hours (and the GHI's
+beam and diffuse parts); ERA5-Land's timing stays (its clouds, showers and
+gusts), at the stations' level. Irradiance comes from XEMA's ~150 pyranometers
+(AEMET publishes no irradiation history); wind, humidity and rain from XEMA
+(~100 anemometers at 10 m, ~180 hygrometers and gauges) and AEMET. The daily
+means are reduced on the portal (`validation.xema_daily_means`, one query per
+month) and AEMET's come with its daily values (`velmedia`, `hrMedia`, `prec`).
+
+Barcelona box, 2025 (XEMA + AEMET; the median of the stations' monthly
+errors, each station left out of the field that predicts it; the monthly
+values in brackets are XEMA's alone):
+
+| Variable | Network factor | Stations | Monthly error, raw → aligned |
+|---|---|---|---|
+| Irradiance (XEMA) | ×1.01 (0.90 in March, 1.07 in September) | 28 | 3.7 → 2.0 % |
+| Dew point | −0.9 K (−1.3 K in January and June) | 51 | 0.8 → 0.4 K |
+| Precipitation | ×0.69 (0.27 in January: ERA5-Land's drizzle) | 51 | 37 → 23 % |
+| Wind speed | ×0.84 (0.68 in December, 1.03 in July) | 33 | 29 → 28 % |
+
+The irradiance agrees with the network-wide check of greenshadow (ERA5-Land
+within ~2 % a year; clear days too dark, overcast days too bright, which a
+monthly factor cannot fix hour by hour). The wind gains least: an anemometer's
+exposure (a roof, a valley, a cape) is its own, so the field carries the
+network's mean bias and little of the station's. The ERA5-Land air is drier
+than the stations' by ~0.8 K of dew point, which raises the relative humidity
+and the heat index a little.
+
+### 6.2 The corrected weather at a point
+
+`weather.point_weather(era5_dir, lat, lon, years, ...)` returns the hourly
+series `join_weather` builds for a building there, without the indicators: the
+four grid points brought to the point (its height, its distance to the sea,
+the stations' stretch and local offset, the monthly factors) and mixed
+bilinearly hour by hour, the sun and the beam / sky split at the point; the
+city only with `lst_rasters`. The satellite layer takes its heatwave days from
+it ([LST models](lst-model.md#25-prediction-the-season-products)), and other
+tools (greenshadow's PV losses) can take the series itself.
+
 ---
 
 ## 7. Validation against weather stations
@@ -666,6 +741,11 @@ What the stations say about the model without them:
 - **One coast for the whole box.** Rivers and estuaries count as sea only where
   they connect to an ERA5-Land sea cell.
 - **No valley inversions** beyond what ERA5-Land contains (§2).
+- **Wind, sun and rain by month, not by hour.** The monthly factors fix the
+  level, not which hours are windy, cloudy or wet: ERA5-Land's clouds and
+  showers are its own (its clear days are a few % too dark and its overcast
+  ones far too bright at the station). A station's wind says more about its
+  mast than about the street next to it.
 - **Indicators are still from a model.** Use them to compare places and years
   with each other; the means and degree days are more robust than the counts
   above thresholds.
@@ -684,6 +764,8 @@ What the stations say about the model without them:
 | `weather_station_correction` / `stations` | `"auto"` | Station correction: XEMA in Catalonia, + AEMET with `AEMET_API_KEY` (both together where both apply); `False`: off |
 | `station_margin_km` | 10 km | Stations within this of the area of analysis |
 | `station_local_range_m` | 1 500 m | Fading of a station's local offset (0: none) |
+| `station_factors` | on (with stations) | Wind, irradiance, rain and dew point aligned to the stations by month (§6.1); a list picks the variables |
+| `land` | — | Land polygons for the coastline instead of the census tracts |
 | `weather_station_layer` | on | The stations used, modelled as buildings, as a `weather_stations` layer of the aggregation export (layer's values, observed, model − observed, offsets) |
 | `elevation_step_m`, `coast_step`, `uhi_step_k`, `station_step_k` | 50 m, 0.1, 0.25 K, 0.25 K | Lattice steps |
 
@@ -698,6 +780,8 @@ What the stations say about the model without them:
 | Station observations | `station_correction.load_observations` (`validation.station_inventory`, `station_daily`) |
 | Daily correction, variogram, kriging | `station_correction.fit_daily`, `daily_at`, `fit_variogram`, `kriging_weights` |
 | Stretch, local offsets | `station_correction.stretch`, `local_offsets` |
+| Monthly factors | `station_factors.fit_factors` (`model_daily`, `station_months`), `FactorField.at`, `apply_factors` |
+| Corrected hourly series at points | `weather.point_weather` |
 | Validation | `validation.validate_weather` (`source=`, `cv_folds=`, `cv_exclusion_m=`), `validation_summary` |
 | Fusion raster paths | `remote_sensing.lst_fusion_paths` |
 | End to end | `weather.join_weather` |
@@ -713,7 +797,12 @@ random field, the stretch moves the daily extremes exactly, local offsets fade,
 `join_weather` follows synthetic stations, ignores those outside the area and
 uses one on a cape past the last grid point. `tests/test_validation.py`: both
 networks scored together, with a held-out station's twin left out of its
-training.
+training. `tests/test_weather_plan.py`: averaged rows are the hour ending at
+the stamp (beam in every sunny hour), an older cache converted exactly, the
+monthly factors recover synthetic stations' ratios and move the layer's wind,
+rain and humidity, `point_weather` gives the layer's values at the point, a
+coastline from a land polygon, and the LST products take the given heatwave
+days.
 
 ## References
 

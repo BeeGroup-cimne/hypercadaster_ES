@@ -70,6 +70,13 @@ def transformation_pipe(df, mode="averaged"):
     ``surfacePressure`` with the ICAO standard sea-level value for older caches
     that predate that download field.
 
+    ERA5-Land's radiation and precipitation stamped T are the hour **ending**
+    at T. ``averaged`` makes every row describe that hour: the instantaneous
+    variables (temperatures, humidity, wind speed) become ``(x(T-1h) + x(T)) /
+    2`` and the sun (``sunElevation``, ``sunAzimuth`` and the DISC beam / sky
+    split of the GHI) is taken at T - 30 min. ``instantaneous`` keeps them at T
+    (the sun too).
+
     Parameters
     ----------
     df : polars.DataFrame
@@ -115,14 +122,14 @@ def transformation_pipe(df, mode="averaged"):
             ).alias("relativeHumidity")
         )
 
-    # Apply temporal averaging only if mode is "averaged"
-    for var in ["windSpeed", "soilTemperature", "dewAirTemperature", "airTemperature", "relativeHumidity"]:
+    # Apply temporal averaging only if mode is "averaged": the hour ending at
+    # the stamp, per grid point (its first hour keeps its own value).
+    for var in AVERAGED_VARIABLES:
         if var in df.columns:
             if mode == "averaged":
                 df = df.with_columns(
-                    pl.when(pl.col("time") < df.select(pl.col("time").max()).item())
-                    .then((pl.col(var).shift(-1) + pl.col(var)) / 2)
-                    .otherwise(pl.col(var))
+                    ((pl.col(var).shift(1) + pl.col(var)) / 2).over(["latitude", "longitude"])
+                    .fill_null(pl.col(var))
                     .alias(f"{var}_avg")
                 )
             else:
@@ -142,8 +149,6 @@ def transformation_pipe(df, mode="averaged"):
     df = df.with_columns(
         pl.when(pl.col("time") == df.select(pl.col("time").min()).item())
         .then(0)
-        .when(pl.col("time") == df.select(pl.col("time").max()).item())
-        .then(pl.col("totalPrecipitation"))
         .otherwise(pl.col("totalPrecipitation") * 1000)
         .alias("totalPrecipitation_avg")
     )
@@ -171,47 +176,45 @@ def transformation_pipe(df, mode="averaged"):
     rename_map = {col: col.replace("_avg", "") for col in df.columns if col.endswith("_avg")}
     df = df.rename(rename_map)
 
-    # Add solar position and solar radiation components
-    def join_solar_data(df):
+    return add_solar_columns(df, mode)
 
-        dfp = df.to_pandas()
-        location = pvlib.location.Location(
-            latitude=df.select("latitude").unique().item(),
-            longitude=df.select("longitude").unique().item())
-        solar_df = location.get_solarposition(
-            dfp['time'] + pd.Timedelta(minutes=30) if mode == "averaged" else dfp['time'],
-            pressure=dfp['surfacePressure'],
-            temperature=dfp['airTemperature']).reset_index()
-        dni = pvlib.irradiance.disc(
-            ghi=dfp["GHI"],
-            solar_zenith=solar_df['apparent_zenith'],
-            datetime_or_doy=solar_df['time'].dt.dayofyear,
-            pressure=dfp["surfacePressure"])
-        rad_df = pvlib.irradiance.complete_irradiance(
-            solar_zenith=solar_df['apparent_zenith'],
-            ghi=dfp["GHI"],
-            dni=dni["dni"],
-            dhi=None).rename(columns={'ghi': 'GHI', 'dni': 'DNI', 'dhi': 'DHI'})
-        solar_df = solar_df.drop(['apparent_zenith', 'zenith', 'apparent_elevation', 'equation_of_time'], axis=1)
-        solar_df = solar_df.rename(columns={'elevation': 'sunElevation', 'azimuth': 'sunAzimuth'})
-        if mode == "averaged":
-            solar_df['time'] = solar_df['time'] - pd.Timedelta(minutes=30)
-        solar_df = pl.from_pandas(pd.concat([solar_df, rad_df], axis=1))
-        # Ensure time column has consistent microsecond precision
-        solar_df = solar_df.with_columns(
-            pl.col("time").dt.cast_time_unit("us")
-        )
 
-        return solar_df.join(df.drop("GHI"), on="time", how="inner")
+#: Instantaneous ERA5-Land variables that ``averaged`` mode averages over the
+#: hour ending at the stamp.
+AVERAGED_VARIABLES = ("windSpeed", "soilTemperature", "dewAirTemperature", "airTemperature",
+                      "relativeHumidity")
+#: Columns :func:`add_solar_columns` (re)computes.
+SOLAR_COLUMNS = ("sunElevation", "sunAzimuth", "DNI", "DHI")
 
-    # Loop through each group and apply the join_solar_data function
-    result_list = []
-    for group_name, group_df in df.group_by("weatherStation"):
-        result = join_solar_data(group_df)
-        result_list.append(result)
-    df = pl.concat(result_list)
 
-    return df
+def add_solar_columns(df, mode="averaged"):
+    """``sunElevation`` / ``sunAzimuth`` (°) and the DISC beam / sky split of
+    ``GHI`` (``DNI``, ``DHI``, W/m²) of a transformed ERA5-Land frame, per grid
+    point; the existing ones are replaced. ``averaged``: the sun at T - 30 min,
+    the middle of the hour ending at T (as ERA5-Land's GHI); ``instantaneous``:
+    at T."""
+    shift = pd.Timedelta(minutes=-30 if mode == "averaged" else 0)
+    df = df.drop([c for c in SOLAR_COLUMNS if c in df.columns])
+    out = []
+    for (la, lo), g in df.group_by(["latitude", "longitude"], maintain_order=True):
+        g = g.sort("time")
+        dfp = g.select("time", "GHI", "surfacePressure", "airTemperature").to_pandas()
+        t = pd.DatetimeIndex(dfp["time"]) + shift
+        sol = pvlib.location.Location(latitude=la, longitude=lo).get_solarposition(
+            t, pressure=dfp["surfacePressure"].to_numpy(),
+            temperature=dfp["airTemperature"].fillna(12.0).to_numpy())
+        zen = sol["apparent_zenith"].to_numpy()
+        ghi = dfp["GHI"].to_numpy(dtype=float)
+        dni = pvlib.irradiance.disc(ghi=ghi, solar_zenith=zen, datetime_or_doy=t.dayofyear.to_numpy(),
+                                    pressure=dfp["surfacePressure"].to_numpy())["dni"]
+        rad = pvlib.irradiance.complete_irradiance(solar_zenith=zen, ghi=ghi,
+                                                   dni=np.asarray(dni, float), dhi=None)
+        out.append(g.with_columns(
+            pl.Series("sunElevation", sol["elevation"].to_numpy(dtype=float)),
+            pl.Series("sunAzimuth", sol["azimuth"].to_numpy(dtype=float)),
+            pl.Series("DNI", np.asarray(rad["dni"], float)),
+            pl.Series("DHI", np.asarray(rad["dhi"], float))))
+    return pl.concat(out) if out else df
 
 
 def _grid_bounds(lat_range, lon_range, pad_deg=0.0):
@@ -255,6 +258,52 @@ def _grid_cache_covers(file, lat_range, lon_range, tol=0.15):
         pl.col("longitude").min().alias("lo0"), pl.col("longitude").max().alias("lo1")).collect().row(0)
     return (ext[0] <= min(lat_range) + tol and ext[1] >= max(lat_range) - tol
             and ext[2] <= min(lon_range) + tol and ext[3] >= max(lon_range) - tol)
+
+
+def _cache_mode(df, n=400):
+    """How a transformed ERA5-Land frame was made, from the sun position it
+    stores: ``"instantaneous"`` (the sun at T), ``"averaged"`` (at T - 30 min,
+    the hour ending at T) or ``"averaged_v1"`` (at T + 30 min: hypercadaster
+    < 1.8's averaged mode, whose temperatures are ``(x(T) + x(T+1h)) / 2``)."""
+    day = df.filter(pl.col("sunElevation") > 15)
+    if day.is_empty():
+        return None
+    day = day.sample(min(n, day.height), seed=0)
+    t = pd.DatetimeIndex(day["time"].to_pandas())
+    errs = {}
+    for name, minutes in (("instantaneous", 0), ("averaged", -30), ("averaged_v1", 30)):
+        el = np.array([pvlib.solarposition.get_solarposition(
+            pd.DatetimeIndex([ti + pd.Timedelta(minutes=minutes)]), la, lo)["elevation"].iloc[0]
+            for ti, la, lo in zip(t, day["latitude"].to_list(), day["longitude"].to_list())])
+        errs[name] = float(np.nanmean(np.abs(el - day["sunElevation"].to_numpy())))
+    return min(errs, key=errs.get)
+
+
+def _migrate_legacy_cache(legacy, stem):
+    """Convert a cached frame of an older version (``legacy``, no mode in its
+    name) to ``{stem}_{mode}.parquet``: an instantaneous one is renamed; one of
+    the older averaged mode (``averaged_v1``, the hour starting at T) is
+    shifted an hour later per grid point (``(x(T-1h) + x(T)) / 2`` is the old
+    value of T - 1h) and its sun recomputed at T - 30 min. The bounds sidecar
+    follows. Returns the new path (``None`` when the mode could not be told)."""
+    df = pl.read_parquet(legacy)
+    kind = _cache_mode(df)
+    if kind is None:
+        return None
+    if kind == "averaged_v1":
+        df = df.sort(["latitude", "longitude", "time"]).with_columns(
+            [pl.col(v).shift(1).over(["latitude", "longitude"]).fill_null(pl.col(v)).alias(v)
+             for v in AVERAGED_VARIABLES if v in df.columns])
+        df = add_solar_columns(df, "averaged").sort(["latitude", "longitude", "time"])
+        kind = "averaged"
+    out = f"{stem}_{kind}.parquet"
+    df.write_parquet(out)
+    if os.path.exists(f"{legacy}.bounds.json"):
+        os.replace(f"{legacy}.bounds.json", f"{out}.bounds.json")
+    os.remove(legacy)
+    utils.log_detail(f"ERA5-Land: {os.path.basename(legacy)} kept as {kind} "
+                     f"({os.path.basename(out)})")
+    return out
 
 
 def _bounds_str(bounds):
@@ -421,7 +470,14 @@ def load_ERA5Land(data_dir, lat_range, lon_range, ym_range, tz_local, update=Tru
     # bounds used by download_ERA5Land below, since it receives lat/lon_range).
     grid_bounds = _grid_bounds(lat_range, lon_range)
     bounds_str = _bounds_str(grid_bounds)
-    file = f"{data_dir}/weather_{'~'.join([str(i) for i in ym_range])}_{bounds_str}_{"ts" if use_point_location else "grid"}.parquet"
+    if mode not in ("averaged", "instantaneous"):
+        raise ValueError(f"mode must be 'averaged' or 'instantaneous', not {mode!r}")
+    stem = f"{data_dir}/weather_{'~'.join([str(i) for i in ym_range])}_{bounds_str}_{"ts" if use_point_location else "grid"}"
+    # The mode is part of the key: a frame transformed one way never serves
+    # the other. A file of an older version (no mode in the name) is converted.
+    file = f"{stem}_{mode}.parquet"
+    if not os.path.exists(file) and os.path.exists(f"{stem}.parquet") and not update:
+        _migrate_legacy_cache(f"{stem}.parquet", stem)
     if not use_point_location and os.path.exists(file) and not update \
             and not _grid_cache_covers(file, lat_range, lon_range):
         utils.log_detail(f"ERA5-Land: cached {os.path.basename(file)} covers less than its "
@@ -2202,6 +2258,126 @@ def _station_correction(df, obs, year, node_lat, node_lon, bxy, proj_crs, area, 
             "stations": st["station"].to_numpy(), "local_x": dx_st, "local_n": dn_st}, note
 
 
+#: Columns :func:`point_weather` mixes between the grid points (the wind
+#: direction and the sun are derived again afterwards).
+_SERIES_BLEND = ("airTemperature", "dewAirTemperature", "relativeHumidity", "windSpeed",
+                 "windSpeedEast", "windSpeedNorth", "GHI", "totalPrecipitation", "surfacePressure")
+
+
+def _finish_series(acc, times, lats, lons, mode):
+    """The hourly frames of :func:`point_weather` from ``join_weather``'s
+    accumulators: weighted sums divided by the weights, the wind direction
+    from the mixed components, and the sun and the GHI's beam / sky split at
+    the point."""
+    w = acc["w"]
+    frames = []
+    for i in range(w.shape[0]):
+        ok = w[i] > 0
+        if not ok.any():
+            frames.append(None)
+            continue
+        cols = {c: acc[c][i, ok] / w[i, ok] for c in acc if c != "w"}
+        f = pl.DataFrame({"time": times[ok], **cols}).with_columns(
+            pl.col("time").dt.cast_time_unit("us"),
+            pl.lit(float(lats[i])).alias("latitude"), pl.lit(float(lons[i])).alias("longitude"))
+        if f["time"].dtype.time_zone is None:
+            f = f.with_columns(pl.col("time").dt.replace_time_zone("UTC"))
+        if "windSpeedEast" in f.columns and "windSpeedNorth" in f.columns:
+            f = f.with_columns((np.degrees(np.arctan2(pl.col("windSpeedEast"), pl.col("windSpeedNorth")))
+                                % 360).alias("windDirection"))
+        if "GHI" in f.columns:
+            if "surfacePressure" not in f.columns:
+                f = f.with_columns(pl.lit(101325.0).alias("surfacePressure"))
+            f = add_solar_columns(f, mode)
+        frames.append(f.sort("time"))
+    return frames
+
+
+def _dem_at(dem_dir, lats, lons):
+    """Ground elevation (m) at the points from the DEM in ``dem_dir`` (its
+    ``tiles/*.tif``, else ``DEM.tif``; EPSG:4326); NaN where none covers."""
+    import glob
+    import rasterio
+    lats, lons = np.asarray(lats, float), np.asarray(lons, float)
+    paths = sorted(glob.glob(os.path.join(dem_dir, "tiles", "*.tif"))) or \
+        [p for p in [os.path.join(dem_dir, "DEM.tif")] if os.path.exists(p)]
+    out = np.full(len(lats), np.nan)
+    for p in paths:
+        with rasterio.open(p) as src:
+            b = src.bounds
+            inside = np.flatnonzero(~np.isfinite(out) & (lons >= b.left) & (lons < b.right)
+                                    & (lats > b.bottom) & (lats <= b.top))
+            if not len(inside):
+                continue
+            v = np.array([x[0] for x in src.sample(zip(lons[inside], lats[inside]))], float)
+            if src.nodata is not None:
+                v[v == src.nodata] = np.nan
+            out[inside] = v
+    return out
+
+
+def point_weather(era5_dir, lat, lon, years=1, elevation=None, *, dem_dir=None, census_dir=None,
+                  land=None, stations=None, station_factors=True, lst_rasters=None,
+                  lst_footprints=None, mode="averaged", tz_local="Europe/Madrid", update=False,
+                  bbox=None, **join_kwargs):
+    """The corrected hourly weather at given points: :func:`join_weather`'s
+    per-building path without the indicators.
+
+    The four ERA5-Land grid points around each point are brought to it (its
+    height against theirs with the grid's lapse rate, its distance to the sea,
+    the stations' daily stretch and local offset, and the monthly wind,
+    irradiance, rain and humidity factors) and mixed bilinearly hour by hour
+    (the relative humidity too, as the layer's statistics use it); the sun and
+    the GHI's beam / sky split are taken at the point. The
+    city correction is off unless ``lst_rasters`` is given (it is a night-time
+    term of the buildings).
+
+    Parameters
+    ----------
+    era5_dir : str
+        ERA5-Land cache directory.
+    lat, lon : float or sequence of float
+        WGS84 points (e.g. an area's centre, or its elevation bands).
+    years : int or sequence of int, default 1
+        As :func:`join_weather`.
+    elevation : float or sequence of float, optional
+        The points' heights (m); with ``dem_dir`` and none given, read from
+        its ``DEM.tif``. Without ``dem_dir`` no height correction.
+    dem_dir, census_dir, land, stations, station_factors, lst_rasters, lst_footprints, mode, tz_local, update, bbox
+        As :func:`join_weather` (``census_dir`` or ``land``: the sea
+        correction; ``stations``: the station correction).
+
+    Returns
+    -------
+    polars.DataFrame
+        ``point`` (0-based, in the order given), ``time`` (UTC), ``latitude``,
+        ``longitude``, ``airTemperature``, ``dewAirTemperature``,
+        ``relativeHumidity``, ``windSpeed``, ``windDirection``, ``GHI``,
+        ``DNI``, ``DHI``, ``totalPrecipitation``, ``surfacePressure``,
+        ``sunElevation``, ``sunAzimuth`` (those ERA5-Land has).
+    """
+    import geopandas as gpd
+    lat, lon = np.atleast_1d(np.asarray(lat, float)), np.atleast_1d(np.asarray(lon, float))
+    pts = gpd.GeoDataFrame(geometry=gpd.points_from_xy(lon, lat), crs="EPSG:4326")
+    if dem_dir:
+        z = (np.broadcast_to(np.asarray(elevation, float), lat.shape).copy()
+             if elevation is not None else _dem_at(dem_dir, lat, lon))
+        pts["elevation"] = z
+    pts = pts.to_crs(pts.estimate_utm_crs())
+    out = {}
+    join_weather(pts, era5_dir, years=years, indicators=["t_mean"], tz_local=tz_local,
+                 update=update, mode=mode, bbox=bbox, dem_dir=dem_dir, census_dir=census_dir,
+                 land=land, lst_rasters=lst_rasters, lst_footprints=lst_footprints,
+                 stations=stations, station_factors=station_factors, verbose=False,
+                 _series_out=out, **join_kwargs)
+    frames = [f.with_columns(pl.lit(i).alias("point")) for y in sorted(out)
+              for i, f in enumerate(out[y]) if f is not None]
+    if not frames:
+        return pl.DataFrame()
+    df = pl.concat(frames, how="diagonal_relaxed").sort(["point", "time"])
+    return df.select("point", "time", *[c for c in df.columns if c not in ("point", "time")])
+
+
 def join_weather(gdf, era5_dir, years=5, indicators=None, hdd_base=18.0,
                  cdd_base=21.0, search_deg=0.6, tz_local="Europe/Madrid",
                  update=False, mode="averaged", bbox=None,
@@ -2210,7 +2386,8 @@ def join_weather(gdf, era5_dir, years=5, indicators=None, hdd_base=18.0,
                  elevation_step_m=50.0, census_dir=None, sea=True, lst_rasters=None,
                  uhi_alpha=None, uhi_day_share=None, uhi_months=(6, 8), lst_footprints=None,
                  coast_step=0.1, uhi_step_k=0.25, stations=None, station_margin_km=None,
-                 station_local_range_m=None, station_step_k=0.25, verbose=True):
+                 station_local_range_m=None, station_step_k=0.25, station_factors=True,
+                 land=None, verbose=True, _series_out=None):
     """Join annually-aggregated ERA5-Land climate indicators onto every building.
 
     For each requested calendar year the ERA5-Land grid covering the buildings'
@@ -2364,6 +2541,15 @@ def join_weather(gdf, era5_dir, years=5, indicators=None, hdd_base=18.0,
         no local offsets.
     station_step_k : float, default 0.25
         Lattice step of the local offsets (K).
+    land : shapely geometry or geopandas.GeoSeries, optional
+        The land (WGS84 unless a GeoSeries with its CRS) for the coastline of
+        the sea correction, instead of the INE census tracts of ``census_dir``
+        (e.g. outside Spain: GISCO's or OpenStreetMap's land polygons).
+    station_factors : bool or sequence of str, default True
+        With ``stations`` (loaded with their daily means), also align the wind
+        speed, irradiance, precipitation and dew point (humidity) to them, by
+        month (:mod:`hypercadaster_ES.station_factors`); a sequence picks the
+        variables (``wind``, ``ghi``, ``precipitation``, ``dew_point``).
     use_point_location : bool, default False
         When ``True`` (recommended for a **single municipality**) download only
         the single ERA5-Land point nearest the municipality centroid via the
@@ -2592,13 +2778,14 @@ def join_weather(gdf, era5_dir, years=5, indicators=None, hdd_base=18.0,
 
         # Sea: the coastline of the loaded grid's extent.
         coast = None
-        if sea and census_dir and grid:
+        if sea and (census_dir or land is not None) and grid:
             bounds = [float(df["longitude"].min()), float(df["latitude"].min()),
                       float(df["longitude"].max()), float(df["latitude"].max())]
             key = tuple(round(v, 1) for v in bounds)
             if key not in coast_cache:
                 try:
-                    coast_cache[key] = mc.coastline(census_dir, bounds, *mc.sea_points(df), crs=proj_crs)
+                    coast_cache[key] = mc.coastline(census_dir, bounds, *mc.sea_points(df), crs=proj_crs,
+                                                    land=land)
                 except Exception as e:  # noqa: BLE001 - the sea term is an extra
                     log(f"{year}: no coastline ({type(e).__name__}: {e})")
                     coast_cache[key] = None
@@ -2676,8 +2863,9 @@ def join_weather(gdf, era5_dir, years=5, indicators=None, hdd_base=18.0,
                          f"(buildings {np.percentile(u_b[finite], 50):.1f} K median, "
                          f"{np.percentile(u_b[finite], 95):.1f} K at the 95th percentile)")
 
-        # Stations: a daily correction per point, local offsets per building.
-        scorr = None
+        # Stations: a daily correction per point, local offsets per building;
+        # wind, irradiance, rain and humidity by month per point.
+        scorr, node_factors = None, None
         if stations is not None and len(stations) and len(nodes):
             try:
                 scorr, s_note = _station_correction(
@@ -2691,6 +2879,18 @@ def join_weather(gdf, era5_dir, years=5, indicators=None, hdd_base=18.0,
             except Exception as e:  # noqa: BLE001 - the station correction is an extra
                 scorr, s_note = None, f"failed ({type(e).__name__}: {e})"
             notes.append(s_note if scorr is not None else f"no station correction ({s_note})")
+            if station_factors:
+                from hypercadaster_ES import station_factors as sf
+                try:
+                    field = sf.fit_factors(
+                        df, stations, area, margin_km=station_margin_km, dem_dir=dem_dir,
+                        variables=None if station_factors is True else station_factors)
+                except Exception as e:  # noqa: BLE001 - an extra, as the temperature's
+                    field = None
+                    notes.append(f"no monthly station factors ({type(e).__name__}: {e})")
+                if field:
+                    node_factors = field.at(nlat, nlon)
+                    notes.append(field.note())
             if scorr is not None:
                 used_stations[int(year)] = {
                     "station": [str(v) for v in scorr["stations"]],
@@ -2705,6 +2905,13 @@ def join_weather(gdf, era5_dir, years=5, indicators=None, hdd_base=18.0,
         per_node = {stat_key: np.full(codes.shape, np.nan) for stat_key, _ in keep}
         uhi_night = np.zeros(codes.shape)
         n_variants = 0
+        acc = None
+        if _series_out is not None:
+            # point_weather: each point's hourly series, its grid points
+            # brought to it exactly and mixed hour by hour.
+            ytimes = np.unique(df["time"].to_numpy())
+            acc = {"w": np.zeros((n, len(ytimes)))}
+            acc.update({c: np.zeros((n, len(ytimes))) for c in _SERIES_BLEND if c in df.columns})
         for j, c in enumerate(nodes.tolist()):
             at = (idx == j) & used
             if not at.any():
@@ -2726,6 +2933,9 @@ def join_weather(gdf, era5_dir, years=5, indicators=None, hdd_base=18.0,
             lattice, inv = np.unique(corners[live], axis=0, return_inverse=True)
             K = lattice * steps
             base = station_timeseries(df, *_decode(c)).sort("time")
+            if node_factors is not None:
+                from hypercadaster_ES import station_factors as sf
+                base = sf.apply_factors(base, {v: a[j] for v, a in node_factors.items()})
             hours = base.select("time")
             if urban:
                 G, night = mc.urban_profile(base, tz_local, months=uhi_months, day_share=uhi_day_share)
@@ -2742,6 +2952,24 @@ def join_weather(gdf, era5_dir, years=5, indicators=None, hdd_base=18.0,
             else:
                 lap = np.full(base.height, lapse_const)
                 ct = ctd = np.zeros(base.height)
+            if acc is not None:
+                slot = np.nonzero(at)[1]
+                ti = np.searchsorted(ytimes, base["time"].to_numpy())
+                for r, row in enumerate(rows_at):
+                    dT = dz[row, slot[r]] / 1000.0 * lap + dc[row, slot[r]] * ct + u_b[row] * G
+                    if local:
+                        dT = dT + scorr["dx"][row] * pos + scorr["dn"][row] * (1.0 - pos)
+                    dTd = dz[row, slot[r]] / 1000.0 * DEW_POINT_LAPSE_RATE_K_PER_KM + dc[row, slot[r]] * ctd
+                    sh = apply_offsets(base, dT, dTd)
+                    w = weights[row, slot[r]]
+                    for col in acc:
+                        if col == "w":
+                            continue
+                        v = sh[col].cast(pl.Float64).to_numpy()
+                        ok = np.isfinite(v)
+                        acc[col][row, ti[ok]] += w * v[ok]
+                    acc["w"][row, ti[np.isfinite(sh["airTemperature"].cast(pl.Float64).to_numpy())]] += w
+                continue
             stats = {}
             for a in range(0, len(K), 1024):
                 Kc = K[a:a + 1024]
@@ -2770,6 +2998,12 @@ def join_weather(gdf, era5_dir, years=5, indicators=None, hdd_base=18.0,
                 per_node[stat_key][at] = (vals * w8).reshape(-1, m).sum(axis=0)
             if urban and night.any():
                 uhi_night[at] = u_b[rows_at] * float(G[night].mean())
+
+        if acc is not None:
+            _series_out[int(year)] = _finish_series(acc, ytimes, blat, blon, mode)
+            log(f"{year}: hourly series at {n} points ({len(nodes)} grid points"
+                + "".join(f"; {x}" for x in notes if x) + ")")
+            continue
 
         def _blend(vals):
             w = np.where(used & np.isfinite(vals), weights, 0.0)

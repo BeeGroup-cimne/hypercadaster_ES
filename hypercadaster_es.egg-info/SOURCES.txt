@@ -22,6 +22,7 @@ hypercadaster_ES/remote_sensing.py
 hypercadaster_ES/reporting.py
 hypercadaster_ES/social.py
 hypercadaster_ES/station_correction.py
+hypercadaster_ES/station_factors.py
 hypercadaster_ES/topology.py
 hypercadaster_ES/utils.py
 hypercadaster_ES/validation.py
@@ -59,6 +60,7 @@ tests/test_merge_bounding_box.py
 tests/test_microclimate.py
 tests/test_remote_sensing.py
 tests/test_shadow_rules.py
+tests/test_shared_legends.py
 tests/test_social.py
 tests/test_station_correction.py
 tests/test_station_layer.py
@@ -67,4 +69,5 @@ tests/test_theoretical_cat_spaces.py
 tests/test_topology.py
 tests/test_validation.py
 tests/test_weather.py
+tests/test_weather_plan.py
 tests/test_zero_floor_buildings.py

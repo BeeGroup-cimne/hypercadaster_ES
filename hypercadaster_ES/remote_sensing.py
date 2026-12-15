@@ -775,7 +775,7 @@ def join_remote_sensing(gdf, rs_dir, year=None, months=DEFAULT_MONTHS, buffers=(
                         max_cloud_cover=20, resolution=10, composition="median",
                         update=False, lst_model=False, lst_model_years=5, era5_dir=None,
                         lst_fusion=False, cadaster_dir=None, by_municipality=True, bbox=None,
-                        name=None, verbose=True):
+                        name=None, heatwave=None, verbose=True):
     """Join the NDVI and LST surface indicators onto every building.
 
     One raster per municipality (``cadaster_code``; the whole frame when the
@@ -843,6 +843,11 @@ def join_remote_sensing(gdf, rs_dir, year=None, months=DEFAULT_MONTHS, buffers=(
     name : str, optional
         Cache name of that single raster (default ``bbox_{bbox}`` or
         ``area_{bounds}``).
+    heatwave : dict, optional
+        :func:`hypercadaster_ES.weather.point_weather` arguments (``era5_dir``,
+        ``dem_dir``, ``census_dir``, ``stations``...): the LST model's and the
+        fusion's heatwave days come from the corrected weather at each area's
+        centre, as the weather layer's (else ERA5-Land's own there).
     verbose : bool, default True
         Per-municipality progress.
 
@@ -919,13 +924,20 @@ def join_remote_sensing(gdf, rs_dir, year=None, months=DEFAULT_MONTHS, buffers=(
             utils.log_detail(f"remote sensing: {area_name} skipped ({type(exc).__name__}: {exc})")
             continue
         mpath = None
+        # The heatwave days at the buildings' median position.
+        hw = None
+        if heatwave and (lst_model or lst_fusion):
+            cen = shapely.centroid(np.asarray(sub.values))
+            hw = dict(heatwave, at=(float(np.median(shapely.get_x(cen))),
+                                    float(np.median(shapely.get_y(cen)))))
         if lst_model:
             try:
                 from hypercadaster_ES import lst_model as lm
                 mpath = lm.lst_model_for_area(
                     rs_dir, area_name, bounds, work_crs, era5_dir, year, months,
                     training_years=lst_model_years, like=path,
-                    buffer_m=max([300.0] + [float(b) + 50 for b in buffers]), update=update)
+                    buffer_m=max([300.0] + [float(b) + 50 for b in buffers]), update=update,
+                    heatwave=hw)
                 mr = read_surface_indicators(mpath)
                 mr["bands"] = {k: v for k, v in mr["bands"].items()
                                if k in ("lst_model_season", "lst_model_heatwave", "lst_model_hottest")}
@@ -939,7 +951,7 @@ def join_remote_sensing(gdf, rs_dir, year=None, months=DEFAULT_MONTHS, buffers=(
                 fpath = lf.lst_fusion_for_area(
                     rs_dir, area_name, bounds, work_crs, era5_dir, year, months,
                     training_years=lst_model_years, like=path, model_raster=mpath,
-                    geoms=sub.values, area=area, update=update)
+                    geoms=sub.values, area=area, update=update, heatwave=hw)
                 fr = read_surface_indicators(fpath)
                 stats = stats.join(building_surface_indicators(sub, fr, buffers=buffers))
             except Exception as exc:  # noqa: BLE001 - the fusion is an extra

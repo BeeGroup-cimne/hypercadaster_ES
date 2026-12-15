@@ -22,7 +22,8 @@ Manifest (JSON)::
 A layer's ``group`` puts it in a subgroup of its group (in the order they
 first appear); ``years`` makes it a temporal layer redrawn at every step of
 the temporal controller (its expression reads ``@map_start_time``), and
-``temporal`` sets the project's time range, a year per step.
+``temporal`` sets the project's time range (1 January of ``start`` to 31
+December of ``end``), a year per step.
 
 Paths are stored relative to the project, so the output folder can be moved.
 """
@@ -213,12 +214,17 @@ def _year_start(year):
     return QDateTime(QDate(int(year), 1, 1), QTime(0, 0, 0), Qt.TimeSpec.UTC)
 
 
+def _year_end(year):
+    return QDateTime(QDate(int(year), 12, 31), QTime(23, 59, 59), Qt.TimeSpec.UTC)
+
+
 def _set_time(project, temporal):
-    """The project's time range over ``temporal`` ``{start, end}`` years, a
-    year per step, and the temporal controller in animation mode."""
+    """The project's time range over ``temporal`` ``{start, end}`` years (1
+    January of the first to 31 December of the last), a year per step, and
+    the temporal controller in animation mode."""
     ts = project.timeSettings()
     ts.setTemporalRange(QgsDateTimeRange(_year_start(temporal["start"]),
-                                         _year_start(int(temporal["end"]) + 1), True, False))
+                                         _year_end(temporal["end"]), True, True))
     ts.setTimeStep(1)
     ts.setTimeStepUnit(Qgis.TemporalUnit.Years)
     ts.setFramesPerSecond(1)

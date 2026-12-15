@@ -20,6 +20,8 @@ def _frame(building_gdf):
         frame[f"we__heatwave_days_{y}"] = np.linspace(10, 20, n) + 10 * k
         frame[f"we__hi_max_hazardous_days_{y}"] = np.linspace(0, 3, n) + k
         frame[f"so__pct_foreign_nationality_{y}"] = 10.0 + k
+    for y in (2021, 2022, 2023):                   # published with a lag
+        frame[f"so__net_income_per_household_{y}"] = np.linspace(30000, 40000, n) + 500 * (y - 2021)
     frame["we__hdd_2025"] = np.linspace(900, 1000, n)
     frame["ctagg__people_per_dwelling"] = 2.0
     return frame
@@ -58,6 +60,13 @@ def test_one_map_steps_through_the_years():
     assert hw1["years"] is None and hw1["params"]["expression"] == '"heatwave_days_2025"'
 
 
+def test_animation_spans_the_years_every_map_has():
+    # Income 2021-2023 (kept after 2023), climate and foreign residents 2023-2025.
+    r = agg.temporal_range([[2021, 2022, 2023], None, [2023, 2024, 2025], [2022, 2023, 2024], []])
+    assert r == {"start": 2023, "end": 2025}
+    assert agg.temporal_range([None, []]) is None
+
+
 def test_year_columns_without_data_are_left_out():
     layer = pd.DataFrame({"heatwave_days_2024": [np.nan, np.nan], "heatwave_days_2025": [1.0, 2.0]})
     (spec,) = agg._map_specs(layer, "g", [{"column": "heatwave_days_{year}"}], "x.gpkg", {})
@@ -81,7 +90,7 @@ lyr = [n.layer() for n in heat.findLayers() if n.layer().name().startswith('Heat
 tp = lyr.temporalProperties()
 print('TEMPORAL', tp.isActive(), tp.mode() == Qgis.VectorTemporalMode.RedrawLayerOnly)
 r = p.timeSettings().temporalRange()
-print('RANGE', r.begin().date().year(), r.end().date().year(),
+print('RANGE', r.begin().date().toString('yyyy-MM-dd'), r.end().date().toString('yyyy-MM-dd'),
       p.timeSettings().timeStepUnit() == Qgis.TemporalUnit.Years, p.timeSettings().timeStep())
 expr = lyr.renderer().classAttribute()
 f = next(lyr.getFeatures("n_buildings > 0"))
@@ -102,7 +111,7 @@ print('F', *[round(f[f'heatwave_days_{{y}}'], 3) for y in (2023, 2024, 2025)])
     subs = lines["SUBS"].split("|")
     assert subs[0] == "Heat stress" and "Population and income" in subs
     assert lines["TEMPORAL"] == "True True"
-    assert lines["RANGE"] == "2023 2026 True 1.0"
+    assert lines["RANGE"] == "2023-01-01 2025-12-31 True 1.0"
     v = [float(x) for x in lines["VALUES"].split()]
     f = [float(x) for x in lines["F"].split()]
     # Off: the latest year; each year its own column; past the end: the last.

@@ -60,13 +60,20 @@ MIN_STATION_DAYS = 180
 CATALONIA_BOUNDS = (0.1, 40.5, 3.4, 42.9)
 
 
+#: Daily columns kept from the networks: max / min air temperature (°C), and
+#: the means of :mod:`hypercadaster_ES.station_factors` where measured.
+DAILY_COLUMNS = ("tmax", "tmin", "wind", "td", "rh", "prec", "ghi")
+
+
 @dataclass
 class StationObservations:
     """Stations and their daily max / min air temperature.
 
     ``stations``: GeoDataFrame (EPSG:4326) with ``station`` (unique id),
     ``source``, ``altitud`` (m). ``daily``: DataFrame with ``station``,
-    ``fecha`` (UTC day), ``tmax``, ``tmin`` (°C)."""
+    ``fecha`` (UTC day), ``tmax``, ``tmin`` (°C) and, when loaded with
+    ``means``, ``wind`` (m/s), ``td`` (°C), ``rh`` (%), ``prec`` (mm), ``ghi``
+    (kWh/m²)."""
     stations: "object"
     daily: pd.DataFrame
 
@@ -98,7 +105,7 @@ def _intersects(bounds, other):
                 or bounds[3] < other[1] or bounds[1] > other[3])
 
 
-def load_observations(wd, years, bounds=None, source="auto", key=None):
+def load_observations(wd, years, bounds=None, source="auto", key=None, means=True):
     """The station observations of ``years`` for an area.
 
     Parameters
@@ -113,6 +120,9 @@ def load_observations(wd, years, bounds=None, source="auto", key=None):
     source : {"auto", "xema", "aemet"} or a sequence of them, default "auto"
         ``"auto"``: XEMA where the area touches Catalonia, plus AEMET when
         ``AEMET_API_KEY`` is set.
+    means : bool, default True
+        Also the daily means of wind, humidity (dew point), precipitation and
+        irradiance (:mod:`hypercadaster_ES.station_factors`).
 
     Returns
     -------
@@ -133,15 +143,15 @@ def load_observations(wd, years, bounds=None, source="auto", key=None):
     for src in sources:
         try:
             st = validation.station_inventory(wd, src, key=key)
-            d = pd.concat([validation.station_daily(wd, src, int(y), key=key) for y in years],
-                          ignore_index=True)
+            d = pd.concat([validation.station_daily(wd, src, int(y), key=key, means=means)
+                       for y in years], ignore_index=True)
         except Exception as e:  # noqa: BLE001 - a network is an extra
             utils.log_detail(f"station correction: {src} unavailable ({type(e).__name__}: {e})")
             continue
         st = st.assign(station=src + ":" + st["indicativo"].astype(str), source=src)
         d = d.assign(station=src + ":" + d["indicativo"].astype(str))
         stations.append(st[["station", "source", "nombre", "altitud", "geometry"]])
-        daily.append(d[["station", "fecha", "tmax", "tmin"]])
+        daily.append(d[["station", "fecha"] + [c for c in DAILY_COLUMNS if c in d.columns]])
     if not stations:
         return None
     st = gpd.GeoDataFrame(pd.concat(stations, ignore_index=True), crs="EPSG:4326")

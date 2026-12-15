@@ -91,7 +91,7 @@ def test_grid_cache_holds_the_whole_degree_box(monkeypatch, tmp_path):
     df = weather.load_ERA5Land(str(tmp_path), [41.05, 41.95], [1.05, 2.95], **kw)
     assert len(calls) == 1 and df["latitude"].max() == pytest.approx(42.0)
     # An older cache file of the first area only (no .bounds.json) is gathered again.
-    f = next(tmp_path.glob("*_grid.parquet"))
+    f = next(tmp_path.glob("*_grid_averaged.parquet"))
     pl.read_parquet(f).filter(pl.col("latitude") <= 41.5).write_parquet(f)
     (tmp_path / f"{f.name}.bounds.json").unlink()
     df = weather.load_ERA5Land(str(tmp_path), [41.05, 41.95], [1.05, 2.95], **kw)

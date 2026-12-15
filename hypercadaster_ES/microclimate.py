@@ -67,11 +67,14 @@ def sea_points(df):
 
 
 def coastline(census_dir, bounds_wgs84, sea_lats, sea_lons, crs, year=2022,
-              max_sea_km=COAST_MAX_SEA_KM, edge_m=2000.0):
+              max_sea_km=COAST_MAX_SEA_KM, edge_m=2000.0, land=None):
     """The coastline within ``bounds_wgs84`` (``[min_lon, min_lat, max_lon,
     max_lat]``) as a MultiLineString in ``crs`` (projected), or ``None``.
 
-    The land is the union of the census tracts (INE, ``validated_census_{year}.gpkg``
+    The land is ``land`` (a shapely geometry in WGS84, or a GeoSeries /
+    GeoDataFrame with its CRS: any land polygons, e.g. GISCO's or
+    OpenStreetMap's, so the coast is known outside Spain too) or else the union
+    of the census tracts (INE, ``validated_census_{year}.gpkg``
     in ``census_dir``) touching the box, and the sea the parts of the box
     outside it that hold an ERA5-Land sea point (``sea_lats``/``sea_lons``,
     :func:`sea_points`), so reservoirs and gaps between tracts inland are not
@@ -82,17 +85,29 @@ def coastline(census_dir, bounds_wgs84, sea_lats, sea_lons, crs, year=2022,
     """
     import geopandas as gpd
     from scipy.spatial import cKDTree
-    path = os.path.join(census_dir, f"validated_census_{year}.gpkg")
-    if not os.path.exists(path) or len(sea_lats) == 0:
+    if len(sea_lats) == 0:
         return None
-    import pyogrio
-    src_crs = pyogrio.read_info(path)["crs"]
     box = shapely.box(*map(float, bounds_wgs84))
-    src_box = gpd.GeoSeries([box], crs="EPSG:4326").to_crs(src_crs).total_bounds
-    tracts = gpd.read_file(path, bbox=tuple(src_box), columns=[])
-    if tracts.empty:
-        return None
-    land = shapely.coverage_union_all(tracts.to_crs(crs).geometry.values)
+    if land is not None:
+        if not isinstance(land, (gpd.GeoSeries, gpd.GeoDataFrame)):
+            land = gpd.GeoSeries([land], crs="EPSG:4326")
+        land = land.geometry if isinstance(land, gpd.GeoDataFrame) else land
+        cut = gpd.GeoSeries([box.buffer(0.2)], crs="EPSG:4326").to_crs(land.crs).iloc[0]
+        land = land.clip(cut).to_crs(crs)
+        land = shapely.union_all(land.geometry.values) if len(land) else None
+        if land is None or land.is_empty:
+            return None
+    else:
+        path = os.path.join(census_dir, f"validated_census_{year}.gpkg") if census_dir else ""
+        if not os.path.exists(path):
+            return None
+        import pyogrio
+        src_crs = pyogrio.read_info(path)["crs"]
+        src_box = gpd.GeoSeries([box], crs="EPSG:4326").to_crs(src_crs).total_bounds
+        tracts = gpd.read_file(path, bbox=tuple(src_box), columns=[])
+        if tracts.empty:
+            return None
+        land = shapely.coverage_union_all(tracts.to_crs(crs).geometry.values)
     sea = gpd.GeoSeries(gpd.points_from_xy(sea_lons, sea_lats), crs="EPSG:4326").to_crs(crs)
     sea_xy = np.column_stack([sea.x, sea.y])
     # The sea: the parts of the box outside the land that hold an ERA5-Land

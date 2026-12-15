@@ -826,7 +826,8 @@ def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
         qgz = write_qgis_project(out_dir, name, layers, raster_out, crs, qcfg,
                                  satellite_label=satellite_label, qgis_python=qgis_python,
                                  building_columns={s["name"]: s["empty"] for s in specs},
-                                 building_layer=building_layer, station_layer=station_layer)
+                                 building_layer=building_layer, station_layer=station_layer,
+                                 building_aliases=building_aliases(bcfg.get("columns")))
     return {"gpkg": gpkg, "qgis": qgz, "layers": layers, "skipped": skipped, "raster": raster_out}
 
 
@@ -1017,88 +1018,168 @@ def find_qgis_python(qgis_python=None):
     return None
 
 
-def _map_specs(layer, layer_name, maps, gpkg, building_columns, defaults=None):
-    """The configured ``maps`` of one GeoPackage ``layer`` as builder specs
-    (``defaults``: the project-wide ``classes`` / ``method``)."""
+def _resolve_map(layer, m, building_columns, temporal=True):
+    """One configured map ``m`` on ``layer``: its title, columns, years (of
+    a temporal map), QGIS expression, the values its classes come from and the
+    column's ``empty`` rule (``kind``); ``None`` when the layer lacks it."""
+    col, title = m.get("column"), m.get("title", m.get("column"))
+    years = None
+    if col and "{year}" in col:
+        found = {y: c for y, c in _year_columns(layer.columns, col).items()
+                 if pd.to_numeric(layer[c], errors="coerce").notna().any()}
+        if not found:
+            return None
+        if temporal and len(found) > 1:
+            # One map for all the years, drawn for the year of the
+            # temporal controller (the latest one while it is off).
+            years = sorted(found)
+            cols = [found[y] for y in years]
+            title = str(title).replace("{year}", f"[{years[0]}–{years[-1]}]")
+        else:
+            year = max(found)
+            cols, title = [found[year]], str(title).replace("{year}", str(year))
+    elif col in layer.columns:
+        cols = [col]
+    else:
+        return None
+    col = cols[-1]
+    if years:
+        # The latest year up to the controller's: a variable published
+        # every other year keeps its last value in between.
+        value = ("CASE WHEN @map_start_time IS NULL THEN " + f'"{col}"'
+                 + "".join(f' WHEN year(@map_start_time) >= {y} THEN "{c}"'
+                           for y, c in zip(years[::-1], cols[::-1])) + " END")
+    else:
+        value = f'"{col}"'
+    # A building variable describes only the cells with buildings (it
+    # is NULL or a 0 fill elsewhere): its map draws those cells alone,
+    # through an expression NULL in the others, and its classes come
+    # from their values. The breaks are computed here: QGIS's own
+    # classification counts NULL as 0, and filtering the layers instead
+    # (setSubsetString) breaks the second table of a GeoPackage.
+    kind = (building_columns.get(col) if isinstance(building_columns, dict)
+            else "null" if col in building_columns else None)
+    if kind == "null":
+        expression = f'CASE WHEN "n_buildings" > 0 THEN {value} END'
+        values = layer.loc[layer["n_buildings"] > 0, cols]
+    else:
+        expression, values = value, layer[cols]
+    # The classes of a map of several years: over all of them, so that
+    # one colour means the same value in every year.
+    values = pd.to_numeric(pd.Series(values.to_numpy().ravel()), errors="coerce").dropna()
+    return {"title": title, "cols": cols, "years": years, "expression": expression,
+            "values": values, "kind": kind}
+
+
+def _legend(values, m, defaults=None, kinds=()):
+    """The classes of a map over ``values``: ``{"breaks", "classes",
+    "method", "zero_class"}`` (``None`` for a one-colour map). Amounts that
+    are 0 in most places (no dwellings in the fields, a ``zero`` rule in
+    ``kinds``), or any variable 0 in at least half of them: a class of its own
+    for 0, the others over the positive values; ``symmetric``: equal classes
+    centred on 0."""
     defaults = defaults or {}
-    d_classes, d_method = int(defaults.get("classes", 9)), defaults.get("method", "jenks")
+    values = pd.to_numeric(pd.Series(values), errors="coerce").dropna()
+    if values.round(6).nunique() < 2:
+        return None
+    classes = int(m.get("classes", defaults.get("classes", 9)))
+    method = m.get("method", defaults.get("method", "jenks"))
+    zero_class = False
+    zeros = (values == 0)
+    if ("zero" in kinds or zeros.mean() >= 0.5) and zeros.any() and (values > 0).sum() > 1:
+        zero_class, values, classes = True, values[values > 0], max(classes - 1, 2)
+    if m.get("symmetric"):
+        lim = float(np.nanmax(np.abs(values)))
+        breaks = [float(b) for b in np.linspace(-lim, lim, classes + 1)] if lim > 0 else []
+    else:
+        breaks = class_breaks(values, method, classes)
+    if len(breaks) < 2:
+        return None
+    return {"breaks": breaks, "classes": classes, "method": method, "zero_class": zero_class}
+
+
+def legend_key(m, aliases=None):
+    """The indicator a map shows, shared by the maps of it on every layer
+    (cells, buildings, stations, rasters), so they share their classes: its
+    ``legend`` key, else its column, a building column being named as the
+    cell output averaged from it (``aliases``)."""
+    if m.get("legend"):
+        return str(m["legend"])
+    col = str(m.get("column", ""))
+    return (aliases or {}).get(col, col)
+
+
+#: Values of one layer a shared legend is computed from (a random sample
+#: beyond it, so the buildings do not outweigh the cells).
+LEGEND_SAMPLE = 200_000
+
+
+def shared_legends(sources, defaults=None):
+    """Classes shared by the maps of one indicator across layers.
+
+    ``sources``: ``(layer, maps, building_columns, aliases)`` per layer, or
+    ``(None, {key: values}, None, None)`` for precomputed values (the raster
+    pixels). Returns ``{key: legend}`` (:func:`_legend`) for the keys found
+    on more than one layer, over all their values (each layer sampled to
+    :data:`LEGEND_SAMPLE`), with the settings of the first map of the key."""
+    defaults = defaults or {}
+    pooled, first, kinds, symmetric, n_layers = {}, {}, {}, {}, {}
+    rng = np.random.default_rng(0)
+    for layer, maps, building_columns, aliases in sources:
+        if layer is None:
+            items = [(k, {"column": k}, pd.Series(v), None) for k, v in maps.items()]
+        else:
+            items = []
+            for m in maps:
+                r = _resolve_map(layer, m, building_columns or {}, defaults.get("temporal", True))
+                if r is not None:
+                    items.append((legend_key(m, aliases), m, r["values"], r["kind"]))
+        for key, m, v, kind in items:
+            v = pd.to_numeric(v, errors="coerce").dropna().to_numpy(float)
+            if len(v) > LEGEND_SAMPLE:
+                v = rng.choice(v, LEGEND_SAMPLE, replace=False)
+            pooled.setdefault(key, []).append(v)
+            first.setdefault(key, m)
+            kinds.setdefault(key, set()).add(kind)
+            symmetric[key] = symmetric.get(key, False) or bool(m.get("symmetric"))
+            n_layers[key] = n_layers.get(key, 0) + 1
+    out = {}
+    for key, parts in pooled.items():
+        if n_layers[key] < 2:
+            continue
+        m = dict(first[key], symmetric=symmetric[key])
+        leg = _legend(np.concatenate(parts), m, defaults, kinds[key])
+        if leg is not None:
+            out[key] = leg
+    return out
+
+
+def _map_specs(layer, layer_name, maps, gpkg, building_columns, defaults=None, legends=None,
+               aliases=None):
+    """The configured ``maps`` of one GeoPackage ``layer`` as builder specs
+    (``defaults``: the project-wide ``classes`` / ``method``; ``legends``:
+    classes shared with other layers, :func:`shared_legends`, by
+    :func:`legend_key`)."""
+    defaults = defaults or {}
     temporal = defaults.get("temporal", True)
     specs = []
     for m in maps:
-        col, title = m.get("column"), m.get("title", m.get("column"))
-        years = None
-        if col and "{year}" in col:
-            found = {y: c for y, c in _year_columns(layer.columns, col).items()
-                     if pd.to_numeric(layer[c], errors="coerce").notna().any()}
-            if not found:
-                continue
-            if temporal and len(found) > 1:
-                # One map for all the years, drawn for the year of the
-                # temporal controller (the latest one while it is off).
-                years = sorted(found)
-                cols = [found[y] for y in years]
-                title = str(title).replace("{year}", f"[{years[0]}–{years[-1]}]")
-            else:
-                year = max(found)
-                cols, title = [found[year]], str(title).replace("{year}", str(year))
-        elif col in layer.columns:
-            cols = [col]
-        else:
+        r = _resolve_map(layer, m, building_columns, temporal)
+        if r is None or r["values"].round(6).nunique() < 2:
+            continue      # a constant (or empty) variable makes a one-colour map
+        leg = (legends or {}).get(legend_key(m, aliases)) or _legend(
+            r["values"], m, defaults, (r["kind"],))
+        if leg is None:
             continue
-        col = cols[-1]
-        if years:
-            # The latest year up to the controller's: a variable published
-            # every other year keeps its last value in between.
-            value = ("CASE WHEN @map_start_time IS NULL THEN " + f'"{col}"'
-                     + "".join(f' WHEN year(@map_start_time) >= {y} THEN "{c}"'
-                               for y, c in zip(years[::-1], cols[::-1])) + " END")
-        else:
-            value = f'"{col}"'
-        # A building variable describes only the cells with buildings (it
-        # is NULL or a 0 fill elsewhere): its map draws those cells alone,
-        # through an expression NULL in the others, and its classes come
-        # from their values. The breaks are computed here: QGIS's own
-        # classification counts NULL as 0, and filtering the layers instead
-        # (setSubsetString) breaks the second table of a GeoPackage.
-        kind = (building_columns.get(col) if isinstance(building_columns, dict)
-                else "null" if col in building_columns else None)
-        zero_class = False
-        if kind == "null":
-            expression = f'CASE WHEN "n_buildings" > 0 THEN {value} END'
-            values = layer.loc[layer["n_buildings"] > 0, cols]
-        else:
-            expression, values = value, layer[cols]
-        # The classes of a map of several years: over all of them, so that
-        # one colour means the same value in every year.
-        values = pd.to_numeric(pd.Series(values.to_numpy().ravel()), errors="coerce").dropna()
-        # A constant (or empty) variable makes a one-colour map: leave it out.
-        if values.round(6).nunique() < 2:
-            continue
-        classes = int(m.get("classes", d_classes))
-        method = m.get("method", d_method)
-        # Amounts that are 0 in most cells (no dwellings in the fields), or any
-        # variable 0 in at least half of them (interpolated-pixel shares): a
-        # class of its own for 0, the others over the cells that have some.
-        zeros = (values == 0)
-        if (kind == "zero" or zeros.mean() >= 0.5) and zeros.any() and (values > 0).sum() > 1:
-            zero_class, values, classes = True, values[values > 0], max(classes - 1, 2)
-        if m.get("symmetric"):
-            # Differences: classes of equal width centred on 0.
-            lim = float(np.nanmax(np.abs(values)))
-            breaks = [float(b) for b in np.linspace(-lim, lim, classes + 1)] if lim > 0 else []
-        else:
-            breaks = class_breaks(values, method, classes)
-        if len(breaks) < 2:
-            continue
-        specs.append({"name": title, "type": "vector", "source": gpkg,
+        specs.append({"name": r["title"], "type": "vector", "source": gpkg,
                       "layer": layer_name, "style": "graduated",
                       "visible": False, "group": m.get("group"),
-                      "years": years,
-                      "params": {"expression": expression, "breaks": breaks,
+                      "years": r["years"],
+                      "params": {"expression": r["expression"], "breaks": leg["breaks"],
                                  "ramp": m.get("ramp", "viridis"),
-                                 "classes": classes,
-                                 "method": method,
-                                 "zero_class": zero_class,
+                                 "classes": leg["classes"],
+                                 "method": leg["method"],
+                                 "zero_class": leg["zero_class"],
                                  "unit": m.get("unit", ""), "percent": m.get("percent", False),
                                  "decimals": m.get("decimals", 0),
                                  "grouping": m.get("grouping", True),
@@ -1312,21 +1393,65 @@ def export_tiles(wd, tiles, name, out_dir=None, config=None, aggregations=None,
         stations=st, satellite_cells=satellite_cells, project_raster=vrt)
 
 
+def temporal_range(year_lists):
+    """The temporal controller's range over the maps' years (``year_lists``:
+    each multi-year map's years; ``None`` / empty for the others): from the
+    first year every map has data (the latest of their first years; a map
+    keeps its last year's value after it) to the last year of any, as
+    ``{"start": year, "end": year}`` (1 January to 31 December); ``None``
+    without multi-year maps."""
+    lists = [sorted(y) for y in year_lists if y]
+    if not lists:
+        return None
+    return {"start": int(max(y[0] for y in lists)), "end": int(max(y[-1] for y in lists))}
+
+
+#: The satellite raster's bands in the project: (band, title, ramp).
+_SATELLITE_BANDS = (
+    ("lst", "Land surface temperature (°C)", "inferno"),
+    ("ndvi", "NDVI", "rdylgn"),
+    ("lst_model_heatwave", "LST model: heatwave days (°C, overpass)", "inferno"),
+    ("lst_model_season", "LST model: season mean (°C, overpass)", "inferno"),
+    ("lst_model_hottest", "LST model: hottest day (°C, overpass)", "inferno"),
+    ("lst_model_rmse", "LST model: residual error (°C)", "reds"),
+    ("lst_afternoon_heatwave", "LST afternoon: heatwave days (°C, MODIS fusion)", "inferno"),
+    ("lst_evening_heatwave", "LST evening: heatwave days (°C, MODIS fusion)", "inferno"),
+    ("lst_night_heatwave", "LST night: heatwave days (°C, MODIS fusion)", "inferno"),
+    ("lst_night_season", "LST night: season mean (°C, MODIS fusion)", "inferno"))
+
+
+def building_aliases(entries):
+    """``{building column pattern: cell output}`` of the config's
+    ``buildings`` entries averaging a column under an explicit name (a
+    building's value and a cell's mean are on the same scale; its sums are
+    not), so a map of the column on the buildings shares the cells' legend."""
+    out = {}
+    for e in entries or []:
+        if isinstance(e, dict) and e.get("agg", "mean") == "mean" and e.get("name"):
+            out.setdefault(str(e["column"]), str(e["name"]))
+    return out
+
+
 def write_qgis_project(out_dir, name, layers, raster_path, crs, qcfg,
                        satellite_label=None, qgis_python=None, building_columns=(),
-                       building_layer=None, station_layer=None):
+                       building_layer=None, station_layer=None, building_aliases=None):
     """Write ``{out_dir}/{name}.qgz`` with one group per tessellation (a
     layer per configured map, the first one visible, in subgroups by the maps'
     ``group``), the satellite rasters and an OpenStreetMap basemap. A map of a
     ``{year}`` column with several years is one layer drawn for the year of
     QGIS's temporal controller (the project's time range spans the years, a
-    year per step; the latest year while the controller is off). ``building_columns`` maps each building output to
+    year per step, from the first year all of them have data to the last one
+    (:func:`temporal_range`); the latest year while the controller is off). ``building_columns`` maps each building output to
     its ``empty`` rule: ``null`` ones are drawn on the cells with buildings
     only, ``zero`` ones everywhere with a class of their own for 0 (a set is
     read as all ``null``). ``building_layer`` = ``(gpkg layer name,
     GeoDataFrame, maps)`` adds a group of maps of the footprints, and
     ``station_layer`` (same tuple) a group of point maps of the weather
-    stations, labelled with their names, drawn on top. Returns the path, or
+    stations, labelled with their names, drawn on top. The maps of one
+    indicator share their classes on every layer that has it (the cells, the
+    buildings: ``building_aliases`` names each building column as the cell
+    output averaged from it, the stations, the satellite bands as their cell
+    means ``{band}_mean``; :func:`shared_legends`). Returns the path, or
     ``None`` (with a log line) when no PyQGIS interpreter is found."""
     python = find_qgis_python(qgis_python)
     if python is None:
@@ -1337,50 +1462,53 @@ def write_qgis_project(out_dir, name, layers, raster_path, crs, qcfg,
     gpkg = os.path.join(out_dir, f"{name}.gpkg")
     maps = qcfg.get("maps") or []
     groups = []
+    # The satellite bands: a decimated read (~4 M pixels) of each, sampled.
+    bands = []
     if raster_path:
-        sat_layers = []
         import rasterio
         with rasterio.open(raster_path) as src:
             names = [d for d in src.descriptions]
-            for band_name, title, ramp in (
-                    ("lst", "Land surface temperature (°C)", "inferno"),
-                    ("ndvi", "NDVI", "rdylgn"),
-                    ("lst_model_heatwave", "LST model: heatwave days (°C, overpass)", "inferno"),
-                    ("lst_model_season", "LST model: season mean (°C, overpass)", "inferno"),
-                    ("lst_model_hottest", "LST model: hottest day (°C, overpass)", "inferno"),
-                    ("lst_model_rmse", "LST model: residual error (°C)", "reds"),
-                    ("lst_afternoon_heatwave", "LST afternoon: heatwave days (°C, MODIS fusion)", "inferno"),
-                    ("lst_evening_heatwave", "LST evening: heatwave days (°C, MODIS fusion)", "inferno"),
-                    ("lst_night_heatwave", "LST night: heatwave days (°C, MODIS fusion)", "inferno"),
-                    ("lst_night_season", "LST night: season mean (°C, MODIS fusion)", "inferno")):
+            k = max(1, int(np.ceil(np.sqrt(src.width * src.height / 4e6))))
+            for band_name, title, ramp in _SATELLITE_BANDS:
                 if band_name not in names:
                     continue
                 b = names.index(band_name) + 1
-                # A large raster (a VRT of several areas): classes from a
-                # decimated read (~4 M pixels).
-                k = max(1, int(np.ceil(np.sqrt(src.width * src.height / 4e6))))
                 a = src.read(b, out_shape=(max(1, src.height // k), max(1, src.width // k)))
                 v = a[np.isfinite(a)]
                 if not v.size:
                     continue
-                # The project's classes over a sample of the pixels.
                 if v.size > 200_000:
                     v = np.random.default_rng(0).choice(v, 200_000, replace=False)
-                breaks = class_breaks(v, qcfg.get("method", "jenks"), int(qcfg.get("classes", 9)))
-                if len(breaks) < 2:
-                    continue
-                lo, hi = float(breaks[0]), float(breaks[-1])
-                sat_layers.append({"name": title, "type": "raster", "source": raster_path,
-                                   "style": "pseudocolor", "visible": False,
-                                   "params": {"band": b, "lo": lo, "hi": hi, "ramp": ramp,
-                                              "breaks": breaks,
-                                              "decimals": 2 if band_name == "ndvi" else 1}})
+                bands.append((band_name, b, title, ramp, v))
+    # One legend per indicator over every layer that maps it.
+    sources = [(layer, maps, building_columns, None) for layer in layers.values()]
+    if building_layer is not None:
+        sources.append((building_layer[1], building_layer[2], {}, building_aliases))
+    if station_layer is not None:
+        sources.append((station_layer[1], station_layer[2], {}, None))
+    if bands:
+        sources.append((None, {f"{n}_mean": v for n, _, _, _, v in bands}, None, None))
+    legends = shared_legends(sources, qcfg)
+    if raster_path:
+        sat_layers = []
+        for band_name, b, title, ramp, v in bands:
+            leg = legends.get(f"{band_name}_mean")
+            breaks = (leg["breaks"] if leg else
+                      class_breaks(v, qcfg.get("method", "jenks"), int(qcfg.get("classes", 9))))
+            if len(breaks) < 2:
+                continue
+            lo, hi = float(breaks[0]), float(breaks[-1])
+            sat_layers.append({"name": title, "type": "raster", "source": raster_path,
+                               "style": "pseudocolor", "visible": False,
+                               "params": {"band": b, "lo": lo, "hi": hi, "ramp": ramp,
+                                          "breaks": breaks,
+                                          "decimals": 2 if band_name == "ndvi" else 1}})
         groups.append({"name": "Satellite" + (f" ({satellite_label})" if satellite_label else "")
                                + " - interpolated pixels", "expanded": False,
                        "exclusive": True, "layers": sat_layers})
     first_group = True
     for layer_name, layer in layers.items():
-        specs = _map_specs(layer, layer_name, maps, gpkg, building_columns, qcfg)
+        specs = _map_specs(layer, layer_name, maps, gpkg, building_columns, qcfg, legends)
         if specs:
             specs[0]["visible"] = True
         groups.append({"name": layer_name, "expanded": first_group, "visible": first_group,
@@ -1388,14 +1516,14 @@ def write_qgis_project(out_dir, name, layers, raster_path, crs, qcfg,
         first_group = False
     if building_layer is not None:
         bname, blayer, bmaps = building_layer
-        specs = _map_specs(blayer, bname, bmaps, gpkg, {}, qcfg)
+        specs = _map_specs(blayer, bname, bmaps, gpkg, {}, qcfg, legends, building_aliases)
         if specs:
             specs[0]["visible"] = True
             groups.insert(0, {"name": f"Buildings ({len(blayer)})", "expanded": False,
                               "visible": False, "exclusive": True, "layers": specs})
     if station_layer is not None:
         sname, slayer, smaps = station_layer
-        specs = _map_specs(slayer, sname, smaps, gpkg, {}, qcfg)
+        specs = _map_specs(slayer, sname, smaps, gpkg, {}, qcfg, legends)
         for spec in specs:
             spec["params"]["label"] = "name"
         if specs:
@@ -1411,9 +1539,9 @@ def write_qgis_project(out_dir, name, layers, raster_path, crs, qcfg,
                 "groups": groups}
     # Maps of several years: the temporal controller steps through them, a
     # year at a time.
-    years = sorted({y for g in groups for spec in g["layers"] for y in (spec.get("years") or [])})
-    if years:
-        manifest["temporal"] = {"start": years[0], "end": years[-1]}
+    temporal = temporal_range(spec.get("years") for g in groups for spec in g["layers"])
+    if temporal:
+        manifest["temporal"] = temporal
     man_path = os.path.join(out_dir, f".{name}_qgis_manifest.json")
     with open(man_path, "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, indent=1)

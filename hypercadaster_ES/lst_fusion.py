@@ -333,14 +333,15 @@ def _local_clock(overpass_utc, year, months, tz_local):
 def lst_fusion_for_area(rs_dir, name, bounds, crs, era5_dir, year, months=(6, 8),
                         training_years=5, like=None, model_raster=None, geoms=None, area=None,
                         smoothing_m=SMOOTHING_M, update=False, tz_local="Europe/Madrid",
-                        validate=True):
+                        validate=True, heatwave=None):
     """End to end for one area (e.g. a municipality): cached MODIS years, a
     1 km model per pass (:func:`pass_models`), its season products of ``year``
     and their sharpening onto the grid of ``like`` (the surface-indicators
     raster), with ``model_raster`` (the :mod:`~hypercadaster_ES.lst_model`
     products on that grid), ``geoms`` (the area's building footprints, in
     ``crs``) and ``area`` (its polygon, in ``crs``; see
-    :func:`hypercadaster_ES.utils.municipality_area`).
+    :func:`hypercadaster_ES.utils.municipality_area`). ``heatwave``: as
+    :func:`hypercadaster_ES.lst_model.lst_model_for_area`'s.
 
     Returns ``{rs_dir}/{name}_{year}_m{..}_lstfusion.tif`` (bands
     :data:`PRODUCT_BANDS`, °C); its tags hold, per time of day, the pass time,
@@ -351,7 +352,8 @@ def lst_fusion_for_area(rs_dir, name, bounds, crs, era5_dir, year, months=(6, 8)
     from hypercadaster_ES import remote_sensing as rs
     m0, m1 = int(months[0]), int(months[1])
     out = f"{rs_dir}/{name}_{year}_m{m0:02d}-{m1:02d}_lstfusion.tif"
-    if os.path.exists(out) and not update and lm.same_grid(out, like):
+    if (os.path.exists(out) and not update and lm.same_grid(out, like)
+            and lm._heatwave_current(out, heatwave)):
         return out
     years = lm.resolve_training_years(training_years, last_year=max(int(year), dt.date.today().year - 1)
                                       if isinstance(training_years, int) else None)
@@ -366,6 +368,7 @@ def lst_fusion_for_area(rs_dir, name, bounds, crs, era5_dir, year, months=(6, 8)
                         update=update)
     wx = lm.area_weather(era5_dir, aoi, crs, sorted(set(years) | {int(year)}), tz_local=tz_local)
     models = pass_models(stack, wx, validate=validate)
+    hw = lm.heatwave_weather(aoi, crs, year, heatwave, tz_local=tz_local)
     if not models:
         raise ValueError("Not enough MODIS observations for any pass.")
 
@@ -394,7 +397,9 @@ def lst_fusion_for_area(rs_dir, name, bounds, crs, era5_dir, year, months=(6, 8)
             predictors["lst_overpass"], [k for k in predictors if k != "lst_overpass"])
     for tname, pm in models.items():
         coarse, pinfo = lm.season_products(pm["model"], wx, year, months,
-                                           overpass=pm["overpass"], tz_local=tz_local)
+                                           overpass=pm["overpass"], tz_local=tz_local,
+                                           heatwave_df=hw)
+        info["heatwave_source"] = pinfo["heatwave_source"]
         tinfo = {"pass": " ".join(TIMES[tname]), "overpass_utc": str(pm["overpass"]),
                  "local_time": _local_clock(pm["overpass"], year, months, tz_local),
                  "dates": pm["dates"], "dropped_dates": pm["dropped"],

@@ -21,6 +21,7 @@ hypercadaster_ES/
 ├── weather.py           # ERA5-Land → weather_layer indicators, climate stats + EPW files
 ├── microclimate.py      # Local climate corrections: coastline / distance to the sea, night LST urban heat island
 ├── station_correction.py # Climate aligned to weather stations: daily max/min errors kriged to the grid + local offsets
+├── station_factors.py  # Wind, irradiance, rain and humidity aligned to weather stations by month
 ├── validation.py       # Climate layer vs weather stations (XEMA, AEMET): bias, centred RMSE, r per correction
 ├── aggregation.py       # Config-driven grid/H3 aggregation (aggregation_config.yaml) → GeoPackage + QGIS project
 ├── lst_model.py         # Per-pixel LST model at the Landsat overpass, ERA5-Land driven (season / heatwave / hottest-day maps)
@@ -261,19 +262,28 @@ statistics and cached per-year EPW files:
   hour (`estimate_lapse_rate`: the lapse rate alone).
 - **`variant_statistics(df_station, dT, dTd)`** — `weather_statistics` of many
   shifted copies of one series at once (identical results, ~50x faster).
+- **`point_weather(era5_dir, lat, lon, years, ...)`** — the corrected hourly
+  series at given points (`join_weather`'s per-building path without the
+  indicators: elevation, sea, stations, monthly station factors; city only with
+  `lst_rasters`), the four grid points mixed hour by hour, the sun and the beam /
+  sky split at the point.
 - **`load_ERA5Land(...)`** — gathers ERA5-Land with the **ARCO analysis-ready Zarr**
   stores first (`_load_ARD`, no CDS queue; `HC_ERA5_ARD=0` to disable) and the classic
   `cdsapi` retrieve (GRIB/CSV) as fallback; the grid extent adapts to the requested
-  province.
+  province. The cache is keyed by `mode` (`..._{grid|ts}_{mode}.parquet`): `averaged`
+  rows are the hour ending at the stamp (temperatures `(x(T-1h)+x(T))/2`, the sun
+  of the GHI split at T − 30 min, `add_solar_columns`); a file of an older version
+  is converted once (`_migrate_legacy_cache`, its mode told by `_cache_mode`).
 
 ## 🌡️ microclimate.py — the sea and the city
 
 ERA5-Land (0.1°, no towns) seen from a building (explained in
 [How the weather indicators are computed](microclimate.md)):
 
-- **`sea_points(df)`**, **`coastline(census_dir, bounds, sea_lats, sea_lons, crs)`** —
-  the coast is the outline of the census tracts within 20 km of an ERA5-Land sea
-  cell (no inland borders); **`coast_distance`**, **`coast_index`** (`exp(-d/L)`).
+- **`sea_points(df)`**, **`coastline(census_dir, bounds, sea_lats, sea_lons, crs, land=None)`** —
+  the coast is the outline of the land (the census tracts, or any `land`
+  polygons, e.g. outside Spain) within 20 km of an ERA5-Land sea cell (no inland
+  borders); **`coast_distance`**, **`coast_index`** (`exp(-d/L)`).
 - **`night_lst_excess(geoms, fusion_path, dem_dir, coast, ...)`** — each building's
   night LST (MODIS fusion) minus that of the same place without buildings: a 100 m
   regression of the night LST on footprint share, NDVI, height, coast and a trend.
@@ -298,6 +308,20 @@ ERA5-Land (0.1°, no towns) seen from a building (explained in
   by `cx` and min by `cn` (**`day_position`**, **`day_index`**, **`daily_extremes`**).
 - **`local_offsets(xy_st, dx, dn, xy)`** — what each station still differs by,
   fading over `LOCAL_RANGE_M` (1.5 km).
+
+## 🌬️ station_factors.py — wind, irradiance, rain and humidity aligned to stations
+
+- **`fit_factors(df, obs, area)`** → `FactorField`: per station and month,
+  `obs / model` of the wind speed, GHI (XEMA's pyranometers) and precipitation
+  sums, and `obs − model` of the dew point (**`model_daily`**,
+  **`station_months`**); the network's monthly median plus the stations'
+  anomalies weighted by `exp(-d / 10 km)` (fading to the median); sensors beyond
+  4 robust SD left out; leave-one-station-out error in the log.
+- **`FactorField.at(lats, lons)`** — the monthly factors / offsets at any point;
+  **`apply_factors(series, factors)`** — a grid point's hours multiplied (wind,
+  GHI and its beam / diffuse parts, rain) and its dew point moved, the humidity
+  following. `join_weather(station_factors=True)` applies them before the
+  height, sea, city and daily station corrections.
 - Used by `weather.join_weather(stations=, station_local_range_m=, station_step_k=)`.
 
 ## ✅ validation.py — the climate layer against weather stations
@@ -358,8 +382,12 @@ under QGIS's own Python (`HC_QGIS_PYTHON` or `python3` with PyQGIS).
   surface temperature, ...). A map of a `{year}` column with several years is
   one temporal layer ("redraw layer only"; its expression picks the column of
   `year(@map_start_time)`, the latest one while the temporal controller is
-  off), classed over all the years; the project's time range spans them, a
-  year per step (`_qgis_builder._set_time`).
+  off), classed over all the years; the project's time range runs from the
+  first year every map has data to the last one, a year per step
+  (`temporal_range`, `_qgis_builder._set_time`).
+- One legend per indicator across the layers (`shared_legends`, `legend_key`,
+  `building_aliases`): cells, buildings, stations and satellite bands that show
+  it share its classes.
 - NDVI / LST per cell come from the raster's pixels after
   `remote_sensing.fill_gaps` interpolates the ones without a clear observation,
   so cells without buildings get values (`{band}_interpolated_share` says how
