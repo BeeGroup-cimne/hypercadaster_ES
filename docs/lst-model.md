@@ -5,6 +5,11 @@ How `hypercadaster_ES` turns satellite land surface temperature (LST) into the
 overpass (`hc.lst_model`) and the afternoon / evening / night fusion with MODIS
 (`hc.lst_fusion`).
 
+The LST and the climate indicators depend on each other: the LST models are
+driven by the ERA5-Land weather, and the night LST of the fusion gives the
+weather indicators their urban heat island (§4, and
+[How the weather indicators are computed](microclimate.md)).
+
 This is the *why* document. For the columns see
 [Output Data Schema](output-schema.md);
 for the function signatures, [Library Structure](library-structure.md); for the
@@ -20,7 +25,8 @@ greenshadow's
 | MODIS fusion | ~15:40, ~23:10, ~04:50 CEST, any day | 10 m (1 km model, sharpened) | 5 years of MODIS + ERA5-Land; overpass model, NDVI, cadastre | `rs__lst_{afternoon,evening,night}_{season,heatwave,hottest}_{year}` |
 
 All three are skin temperatures of what the satellite sees (roofs, canopy,
-pavement), not air temperatures.
+pavement), not air temperatures. §4 is how the night one is turned into an air
+temperature correction.
 
 ---
 
@@ -263,7 +269,75 @@ relation with the built fraction holding at finer scale.
 
 ---
 
-## 4. Limits
+## 4. From the LST to the weather indicators
+
+The three products are linked to each other and to the climate layer:
+
+```
+ERA5-Land hourly (one point per area, raw)
+   │  covariates at each acquisition minute
+   ▼
+Landsat, 5 years ──► overpass model (§2) ──► lst_model_season ─┐ fine predictor
+MODIS, 5 years ────► 1 km pass models (§3.2) ──────────────────┼─► sharpening (§3.3)
+NDVI (200 m), cadastral built fraction (200 m) ────────────────┘        │
+                                                                        ▼
+                                          lst_{afternoon,evening,night}_* at 10 m
+                                                                        │ lst_night_season
+                                                                        ▼
+                     microclimate.night_lst_excess: night LST over the same place
+                     without buildings (100 m regression on footprint share, NDVI,
+                     height, coast index, trend)  ──►  rs__lst_night_excess
+                                                                        │ × 0.5, ≥ 0
+                                                                        ▼
+                     night air heat island × daily weather factor (Theeuwes 2017)
+                                                                        │
+                                                                        ▼
+                     weather.join_weather: every ERA5-Land point moved to the
+                     building (+ elevation, + sea) ──► we__* indicators,
+                     we__urban_heat_island_night_{year}
+```
+
+**Weather → LST.** Both models learn how much warmer than the air each surface
+runs, given the ERA5-Land air temperature, sun, wind and humidity at the
+acquisition minute (§2.1). The `heatwave` products use the weather layer's own
+heatwave definition (`weather.heat_stress_daily`). This weather is the raw
+ERA5-Land point nearest the area's centre, **not** the corrected one of the
+climate layer (§5): what changes across the area is in each pixel's
+coefficients.
+
+**Overpass model → fusion.** `lst_model_season` is one of the fine predictors of
+the sharpening (§3.3): the day-time thermal fabric of the surface, at 30 m.
+In Lleida it carries the afternoon map; the night maps follow the built
+fraction.
+
+**Night LST → air.** ERA5-Land has no towns, so its air is that of open land.
+Of the three products only the **night** one is used for the air, because at
+night the surface and the air are coupled and the heat island is nocturnal; by
+day the surface runs far hotter than the air (sunlit roofs, dry fields) and
+says little about it. `microclimate.night_lst_excess` turns `lst_night_season`
+into each building's excess over a no-buildings counterfactual at the same
+place, height and distance to the sea; half of it (the European night ratio of
+air to surface heat island, 0.47 / 0.90 °C) is the air's heat island, scaled
+day by day by the weather and added to the hourly ERA5-Land series before the
+degree days and heat-stress counts are computed. All of it is in
+[How the weather indicators are computed](microclimate.md#4-the-city-urban-heat-island-from-the-night-lst).
+
+**What that implies.**
+
+- The air heat island is only as fine as the sharpening: MODIS measures 1 km,
+  the 10 m pattern within a cell is the sharpening's regression. Villages
+  below that size show no urban signal and get no correction.
+- The night LST is a **summer** mean (the season of the satellite layer); the
+  same spatial pattern is used all year, its size scaled by each day's weather.
+- `merge()` joins the weather **after** the satellite layer for this, and a
+  bounding box joins it once, after the box's satellite raster
+  (`examples/buildings_without_inference_and_satellite_data_aggregated_from_boundary_box.py`).
+- Without `remote_sensing_lst_fusion`, the weather indicators keep only the
+  elevation and sea corrections.
+
+---
+
+## 5. Limits
 
 - **One weather point per area.** The covariates come from the ERA5-Land cell
   nearest the area's centre, without the elevation correction of the weather
@@ -291,7 +365,7 @@ relation with the built fraction holding at finer scale.
   thermal pixel is 100 m and MODIS's 1 km, so no 10 m value is a thermal
   measurement.
 
-## 5. Code and tests
+## 6. Code and tests
 
 | Step | Function |
 |---|---|
@@ -304,6 +378,7 @@ relation with the built fraction holding at finer scale.
 | 1 km pass models | `lst_fusion.pass_models` |
 | Sharpening, degrade test | `lst_fusion.Sharpener`, `built_fraction` |
 | End to end, fusion | `lst_fusion.lst_fusion_for_area` |
+| Night LST excess (→ weather) | `microclimate.night_lst_excess` |
 
 `tests/test_lst_model.py` (coefficients recovered on synthetic data, shrinkage
 and `min_obs`, covariate clipping, cross-validation beating the baselines,

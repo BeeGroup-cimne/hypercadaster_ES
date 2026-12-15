@@ -30,6 +30,16 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(skip_live)
 
 
+@pytest.fixture(autouse=True)
+def _no_station_downloads(monkeypatch):
+    """Offline tests never fetch weather-station data (``merge``'s station
+    correction is on by default); the live tests do."""
+    if os.environ.get("HC_RUN_LIVE") == "1":
+        return
+    from hypercadaster_ES import station_correction
+    monkeypatch.setattr(station_correction, "load_observations", lambda *a, **k: None)
+
+
 # --------------------------------------------------------------------------- #
 # Building-level GeoDataFrame (metric CRS) for aggregation tests
 # --------------------------------------------------------------------------- #

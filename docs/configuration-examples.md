@@ -139,6 +139,13 @@ gdf = hc.merge(
     weather_years=5,                  # or an explicit list, e.g. [2021, 2022, 2023]
     # weather_indicators=["HDD", "CDD", "precipitation"],  # subset (default: all 9)
     # weather_hdd_base=18.0, weather_cdd_base=21.0,        # degree-day bases (°C)
+    # Local corrections of each ERA5-Land point (all on by default):
+    # weather_elevation_correction=True,   # lapse rate from the grid (needs elevations_layer)
+    # weather_sea_correction=True,         # distance to the sea (coastline from the census tracts)
+    # weather_urban_correction=True,       # urban heat island from the night LST (needs
+    #                                      # remote_sensing_layer + remote_sensing_lst_fusion)
+    # weather_station_correction="auto",   # aligned to the weather stations: Meteocat's XEMA
+    #                                      # in Catalonia (no key) + AEMET with AEMET_API_KEY
 )
 
 # Predefined bounding box (e.g. when processing many municipalities at once):
@@ -193,18 +200,51 @@ nodes, edges = hc.mergers.aggregate_to_network(gdf, streets, max_distance_m=50)
 ### Aggregated grids + QGIS project (config-driven)
 
 `examples/buildings_without_inference_and_satellite_data_aggregated.py` merges a
-municipality without inference (with the satellite layer), aggregates it onto a
-100 m grid and H3 resolution 10 per `hypercadaster_ES/aggregation_config.yaml`
-and writes a GeoPackage and a ready-to-open QGIS project:
+municipality without inference (with the socioeconomic, satellite and climate
+layers), aggregates it onto the buildings, a 100 m grid and ~100 m H3 hexagons
+(or the aggregations you pass) per `hypercadaster_ES/aggregation_config.yaml` and writes a GeoPackage and a
+ready-to-open QGIS project:
 
 ```python
-from hypercadaster_ES import aggregation, remote_sensing
-raster = remote_sensing.surface_indicators_path(hc.utils.remote_sensing_dir_(wd), "25095", 2025)
-out = aggregation.aggregate_and_export(
-    gdf, out_dir=f"{wd}/aggregations/25095", name="25095",
-    config="my_aggregation_config.yaml",   # None = packaged default
-    rasters=[raster])
+gdf = hc.merge(wd, cadaster_codes=["25095"], neighborhood_layer=False, open_data_layers=False,
+               use_CAT_files=True, CAT_files_rel_dir="cadaster/CAT_files",
+               social_ES_layer=True, social_ES_years=1,
+               remote_sensing_layer=True, remote_sensing_lst_fusion=True,
+               weather_layer=True, weather_years=1)
+out = hc.aggregation.export_merged(gdf, wd)      # → {wd}/aggregations/25095/25095.gpkg + .qgz
 out["gpkg"], out["qgis"], out["skipped"]
+
+# Other geographical aggregations: one GeoPackage layer and QGIS group each.
+hc.aggregation.export_merged(gdf, wd, aggregations=["buildings", "grid_100m", "grid_500m", "h3_50m"])
+```
+
+| Aggregation | Meaning |
+|---|---|
+| `buildings` | The footprints themselves, with their indicators |
+| `grid_100m`, `grid_500m`, `grid_1km` | Square cells of that side (ids absolute in the metric CRS) |
+| `h3_50m`, `h3_100m`, `h3_500m` | H3 hexagons of the resolution closest to a square of that side: 11 (~46 m), 10 (~123 m), 9 (~325 m) |
+| `h3_r10` | An explicit H3 resolution |
+
+Default (`aggregations` in `aggregation_config.yaml`): `buildings`, `grid_100m`,
+`h3_100m`.
+
+`export_merged` finds what the merge cached in `wd` (the satellite rasters, the
+LST model and fusion products, the municipalities' outline) and calls
+`aggregation.aggregate_and_export`; pass `config="my_aggregation_config.yaml"`
+to change the variables and maps.
+
+For a **bounding box** (`..._from_boundary_box.py`), `hc.merge_bounding_box`
+takes every municipality touching the box whole, merges them in cached batches
+(Barcelona on its own) and joins the satellite and climate layers once over the
+whole area:
+
+```python
+bbox = [1.9, 41.2, 2.6, 41.6]                     # Barcelona metropolitan area
+gdf = hc.merge_bounding_box(wd, bbox, use_CAT_files=True, CAT_files_rel_dir="cadaster/CAT_files",
+                            social_ES_layer=True, social_ES_years=1,
+                            remote_sensing_layer=True, remote_sensing_lst_fusion=True,
+                            weather_layer=True, weather_years=1)
+hc.aggregation.export_merged(gdf, wd, bbox=bbox)
 ```
 
 ### CAT Files Integration

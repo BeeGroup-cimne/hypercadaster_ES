@@ -2,6 +2,129 @@
 
 All notable changes to hypercadaster_ES will be documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - 2026-12-15
+
+### 🌊🏙️ Weather indicators that see the sea and the city
+
+ERA5-Land is a 0.1° land reanalysis without towns. Besides the elevation, each
+grid point is now brought to the building's **distance to the sea** and its
+**urban heat island** before the indicators are computed (new module
+`hc.microclimate`):
+
+- **Sea**: the coastline is the outline of the census tracts within 20 km of an
+  ERA5-Land sea cell (`microclimate.coastline`; inland borders left out), and
+  every point and building gets a coast index `exp(-d / L)`. The grid's air
+  temperature and dew point are regressed on it hour by hour, together with
+  height, latitude and longitude (`weather.estimate_gradients`; `L` of 5, 10 or
+  20 km, the best fit), by month and local hour. Around Barcelona: −2.8 K on
+  summer afternoons and +2.1 K on winter nights on the shore, decaying over
+  20 km. `merge(weather_sea_correction=True)` (default), `join_weather(census_dir=)`.
+- **City**: `microclimate.night_lst_excess` regresses the MODIS night LST of the
+  fusion (100 m blocks) on footprint share, NDVI, height, coast index and a
+  trend; a building's excess is its night LST minus that fit without buildings
+  (`rs__lst_night_excess`). The air heat island is half of it (European summer
+  night average of air vs surface heat islands, IEEE J-STARS 2024), never
+  negative, scaled day by day with the weather factor of Theeuwes et al. (2017),
+  `(S·DTR³/U)^¼`, relative to its summer mean (calm clear nights up to 3x, windy
+  ones little), a tenth of it by day. Adds `we__urban_heat_island_night_{year}`.
+  Villages below MODIS' 1 km get none. `merge(weather_urban_correction=True)`
+  with `remote_sensing_lst_fusion=True`; `join_weather(lst_rasters=, uhi_alpha=)`.
+  Lleida: +0.65 K on a median building's night (up to 1.8 K), heating degree
+  days −5% on average and up to −11% in the centre; Barcelona box: +0.5 K
+  median, 1.2 K at the 99th percentile, heating degree days −5%.
+- `merge()` now joins the weather **after** the satellite layer; the bounding-box
+  example joins it once at the end, over the whole box.
+- **Faster**: `weather.variant_statistics` computes the indicators of many
+  shifted copies of a series at once (identical to `weather_statistics`, ~50x
+  faster); each grid point's indicators are computed on a lattice of (height,
+  coast, heat island) offsets and interpolated multilinearly. The heat index
+  table is looked up bilinearly without scipy's interpolator (same values).
+- Docs: new [How the weather indicators are computed](microclimate.md) (elevation,
+  sea and city in detail, with figures), and a section of the LST document on
+  how the night LST feeds the weather indicators.
+- The coastline only counts water connected to an ERA5-Land sea cell (no
+  reservoirs or gaps between census tracts inland).
+- Aggregation: `t_mean_{year}` and `urban_heat_island_night_{year}` on the grids,
+  the heat island and night LST excess on the buildings layer, with their maps.
+
+### 🧹 Simpler examples: `merge_bounding_box` and `export_merged`
+
+- `hc.merge_bounding_box(wd, bbox, **merge_kwargs)`: every municipality touching
+  the box (taken whole), merged in cached batches (Barcelona alone; resumes after
+  an interruption; new batches when the merge arguments change), with the
+  satellite and climate layers joined once over the whole area. Barcelona's box
+  from cached batches: 12 min, 24 GB peak (was 46 GB).
+- `hc.aggregation.export_merged(gdf, wd, bbox=None)`: `aggregate_and_export` with
+  the satellite rasters, LST products and municipal outline found in `wd`.
+- **Geographical aggregations as an input**: `aggregations=["buildings",
+  "grid_100m", "grid_500m", "h3_50m", ...]` in `export_merged` /
+  `aggregate_and_export` (and `aggregations:` in `aggregation_config.yaml`, which
+  replaces `tessellations`, still read). `h3_{size}m` picks the H3 resolution
+  closest to that size (50 m → 11, 100 m → 10, 500 m → 9). Default: buildings,
+  `grid_100m`, `h3_100m` (the H3 layer is now named `h3_100m`, was `h3_r10`).
+- The two aggregation examples shrink to `download` / `merge` (or
+  `merge_bounding_box`) + `export_merged`, with the layers explained in their
+  docstrings.
+- `microclimate.night_lst_excess(footprints=)` / `join_weather(lst_footprints=)`:
+  the heat island at points that are not buildings (weather stations).
+
+### 📍 Climate aligned to the weather stations of the area
+
+- New `hc.station_correction`, on by default (`merge(weather_station_correction="auto")`,
+  `join_weather(stations=...)`): the weather stations of the area of analysis
+  (the bbox or the buildings' extent + 10 km, `station_margin_km`) — Meteocat's
+  XEMA in Catalonia (no key), AEMET where `AEMET_API_KEY` is set — are modelled
+  as buildings; each day, their daily max / min errors split into the network's
+  mean and anomalies kriged to every ERA5-Land grid point (exponential
+  variogram fitted on the year, simple kriging with the nugget as noise), and
+  each point's day is stretched (min and max moved by their corrections). What
+  each station still differs by is added to the buildings within ~1.5 km
+  (`station_local_range_m`), two more lattice axes.
+- It removes ERA5-Land's flat day: across the 234 XEMA and AEMET stations of
+  Catalonia (2025), cross-validated (5 folds, a station never corrects itself)
+  the hot-day bias goes from −23 to −2.5 and the tropical-night bias from +16
+  to −1, the pattern error of the hot days falls by a fifth and of the tropical
+  nights and annual extremes by a quarter; in-sample the mean daily max / min
+  are within 0.1 K of the stations. Barcelona box: +2.5 minutes.
+- Both networks at once where both apply (`"auto"`: XEMA + AEMET in Catalonia
+  with `AEMET_API_KEY`). A station is used when an ERA5-Land grid point with
+  data is within 1.5 grid steps (capes and beaches past the last land point,
+  such as Cap de Creus, were left out).
+- `validate_weather` scores it (`stations_cv`, `stations` variants);
+  `weather.join_weather` lattice generalised to any number of offset axes.
+
+### ✅ Validation against weather stations
+
+- New `hc.validation`: two station networks, AEMET OpenData (all of Spain;
+  `AEMET_API_KEY`, cached under `{wd}/weather/aemet`) and the Servei Meteorològic
+  de Catalunya's XEMA automatic stations from the Generalitat's open data portal
+  (no key; half-hourly maxima / minima reduced to daily values on the portal,
+  cached under `{wd}/weather/xema`); the station indicators of a year, the same
+  indicators modelled at the stations with the corrections added one at a time
+  (`validate_weather(source="aemet" | "xema" | ["xema", "aemet"])`) and their
+  bias / centred RMSE / correlation (`validation_summary`);
+  `examples/validate_weather_with_stations.py` (both networks by default). With
+  both, a held-out station's twin of the other network (within 1 km,
+  `cv_exclusion_m`) is left out of its training too.
+- Against the 234 XEMA and AEMET stations of Catalonia (2025) the elevation
+  correction cuts the pattern error of the mean daily max from 1.82 to 1.25 K;
+  the sea and city terms improve the urban stations' nights (tropical nights
+  cRMSE 17.7 → 16.3). ERA5-Land's narrow daily range (afternoons −1.7 K,
+  nights +1.1 K) is left to the station correction. AEMET's stations are
+  ~0.8 K warmer at night than XEMA's relative to the model, though co-sited
+  pairs agree within 0.3 K (docs/microclimate.md §7).
+- **ERA5-Land cache fix**: the analysis-ready (ARCO) path cached only the first
+  area asked for under a whole-degree file name, so a later, larger area with
+  the same name got a cut grid (Lleida's Pyrenees above 42.4°N, the south of
+  the Costa Brava). It now fetches the whole-degree box, as the CDS path
+  does, and records it (`.bounds.json`); an older file that falls short of the
+  area asked for is gathered again.
+- The satellite and weather joins add their columns in one block
+  (`utils.add_columns`): no more fragmented-frame PerformanceWarnings.
+- `join_weather(indicators=[...])` also accepts the station-style
+  `STATION_INDICATORS`: mean daily max / min, tropical nights (min ≥ 20 °C),
+  frost days, hot days (AEMET's definitions).
+
 ## [1.5.0] - 2026-12-10
 
 ### 🛰️ Per-pixel land-surface-temperature model at the Landsat overpass

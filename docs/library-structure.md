@@ -19,6 +19,9 @@ hypercadaster_ES/
 ├── energy.py            # Per-space 3-D thermal model → EnergyPlus IDF
 ├── social.py            # INE socioeconomic indicators via social_ES (income, population, ...)
 ├── weather.py           # ERA5-Land → weather_layer indicators, climate stats + EPW files
+├── microclimate.py      # Local climate corrections: coastline / distance to the sea, night LST urban heat island
+├── station_correction.py # Climate aligned to weather stations: daily max/min errors kriged to the grid + local offsets
+├── validation.py       # Climate layer vs weather stations (XEMA, AEMET): bias, centred RMSE, r per correction
 ├── aggregation.py       # Config-driven grid/H3 aggregation (aggregation_config.yaml) → GeoPackage + QGIS project
 ├── lst_model.py         # Per-pixel LST model at the Landsat overpass, ERA5-Land driven (season / heatwave / hottest-day maps)
 ├── lst_fusion.py        # Afternoon / evening / night LST: MODIS day/night passes modelled at 1 km, sharpened to 10 m
@@ -50,6 +53,12 @@ The public API is what `import hypercadaster_ES as hc` exposes (see
   - `sociodemographic_layer`, `floor_height`, `ground_floor_height`, `num_workers`.
   - `verbose` — `"simple"` (default) hides the `[stage | RSS]` markers and
     per-municipality progress logs; `"full"` shows them.
+
+- **`merge_bounding_box(wd, bbox, batch_size=10, alone=("08900",), **merge_kwargs)`** —
+  `download` + `merge` of every municipality touching a box (taken whole), in
+  batches cached under `{wd}/results/{name}/` (an interrupted run resumes), with
+  the satellite layer (one raster, LST model and fusion) and then the climate
+  layer joined once over the whole area.
 
   Addresses (from CartoCiudad) are always compacted to one row per parcel, with
   the per-address columns collapsed into aligned lists; street types are
@@ -239,18 +248,86 @@ statistics and cached per-year EPW files:
 - **`municipality_epw(era5_dir, epw_dir, lat, lon, year, ...)`** — path to a
   cached EnergyPlus EPW file (built on demand).
 - **`join_weather(gdf, era5_dir, years=5, ...)`** — the `merge(weather_layer=True)`
-  orchestrator: snaps every building to its nearest ERA5-Land cell and adds annual
-  `we__{indicator}_{year}` columns (`WEATHER_INDICATORS`).
+  orchestrator: brings the four ERA5-Land points around every building to its
+  elevation (lapse rate), distance to the sea and urban heat island
+  (`microclimate.py`), hour by hour, and interpolates them bilinearly into annual
+  `we__{indicator}_{year}` columns (`WEATHER_INDICATORS`). Each point's indicators
+  are computed on a lattice of those three offsets and interpolated multilinearly.
+- **`estimate_gradients(df, dem_dir, coast_distance)`** — the lapse rate and the
+  coast effect (air temperature and dew point) of a loaded grid, by month and local
+  hour (`estimate_lapse_rate`: the lapse rate alone).
+- **`variant_statistics(df_station, dT, dTd)`** — `weather_statistics` of many
+  shifted copies of one series at once (identical results, ~50x faster).
 - **`load_ERA5Land(...)`** — gathers ERA5-Land with the **ARCO analysis-ready Zarr**
   stores first (`_load_ARD`, no CDS queue; `HC_ERA5_ARD=0` to disable) and the classic
   `cdsapi` retrieve (GRIB/CSV) as fallback; the grid extent adapts to the requested
   province.
 
+## 🌡️ microclimate.py — the sea and the city
+
+ERA5-Land (0.1°, no towns) seen from a building (explained in
+[How the weather indicators are computed](microclimate.md)):
+
+- **`sea_points(df)`**, **`coastline(census_dir, bounds, sea_lats, sea_lons, crs)`** —
+  the coast is the outline of the census tracts within 20 km of an ERA5-Land sea
+  cell (no inland borders); **`coast_distance`**, **`coast_index`** (`exp(-d/L)`).
+- **`night_lst_excess(geoms, fusion_path, dem_dir, coast, ...)`** — each building's
+  night LST (MODIS fusion) minus that of the same place without buildings: a 100 m
+  regression of the night LST on footprint share, NDVI, height, coast and a trend.
+- **`urban_profile(base, ...)`** — the hourly weight of the heat island: the daily
+  weather factor of Theeuwes et al. (2017) relative to its summer mean, full at
+  night, `UHI_DAY_SHARE` by day. The air heat island is `UHI_ALPHA` (0.5) times the
+  night LST excess.
+
+## 📍 station_correction.py — the climate aligned to weather stations
+
+([how and how well](microclimate.md#6-aligning-to-weather-stations))
+
+- **`load_observations(wd, years, bounds, source="auto")`** → `StationObservations`
+  (`stations`, `daily`): XEMA where the area touches Catalonia, AEMET with
+  `AEMET_API_KEY`, both together where both apply (`merge(weather_station_correction=...)`).
+- **`fit_daily(xy, rx, rn, months)`** → `DailyFit`: each day's network mean
+  error of the daily max / min + the stations' anomalies, with their
+  variograms (**`fit_variogram`**, exponential); **`daily_at(fit, xy)`**: the
+  corrections at any point (**`kriging_weights`**, simple kriging, nugget as
+  noise).
+- **`stretch(T, starts, counts, cx, cn)`** — a series with each day's max moved
+  by `cx` and min by `cn` (**`day_position`**, **`day_index`**, **`daily_extremes`**).
+- **`local_offsets(xy_st, dx, dn, xy)`** — what each station still differs by,
+  fading over `LOCAL_RANGE_M` (1.5 km).
+- Used by `weather.join_weather(stations=, station_local_range_m=, station_step_k=)`.
+
+## ✅ validation.py — the climate layer against weather stations
+
+([results](microclimate.md#7-validation-against-weather-stations))
+
+- **`station_inventory(wd, source)`**, **`station_daily(wd, source, year)`** — the
+  stations and a year of daily max / min of a network: `"xema"` (Servei
+  Meteorològic de Catalunya, open data portal, no key: `xema_stations`,
+  `xema_daily`) or `"aemet"` (AEMET OpenData, `AEMET_API_KEY`: `aemet_stations`,
+  `aemet_daily`); cached under `{wd}/weather/{source}`. `station_inventory` also
+  takes both (`["xema", "aemet"]`), with a `source` column.
+- **`station_indicators(daily)`** — per station: mean daily max / min, annual
+  extremes, tropical nights, frost and hot days.
+- **`validate_weather(wd, year, stations, source=, lst_rasters=, lst_footprints=)`** —
+  the same indicators from `join_weather` at the stations, ERA5-Land alone and
+  with each correction added (`VARIANTS`); `source=["xema", "aemet"]` scores both
+  networks with a correction from both (in the cross-validation a held-out
+  station's twin of the other network, within `cv_exclusion_m`, is left out
+  too); **`validation_summary(table)`** — bias, centred RMSE and r per indicator
+  and variant.
+
 ## 🧩 aggregation.py — config-driven grids, GeoPackage and QGIS project
+
+`export_merged(gdf, wd, bbox=None)` is the short form for a `merge` /
+`merge_bounding_box` output: it finds the cached satellite rasters and the
+municipalities' outline in `wd` and writes to `{wd}/aggregations/{name}`.
 
 `aggregate_and_export(gdf, out_dir, name, config=None, rasters=...)` aggregates a
 merged building frame onto the grids of `aggregation_config.yaml` (packaged
-default: a 100 m grid and H3 resolution 10) and writes `{name}.gpkg` (one layer
+default: the buildings, a 100 m grid and ~100 m H3 hexagons; any list of
+`buildings`, `grid_{size}m`, `h3_{size}m`, `h3_r{res}` with `aggregations=`,
+`parse_aggregations`) and writes `{name}.gpkg` (one layer
 per grid + an `aggregation_columns` provenance table), the gap-filled satellite
 raster and `{name}.qgz`, a styled QGIS project built by `_qgis_builder.py`
 under QGIS's own Python (`HC_QGIS_PYTHON` or `python3` with PyQGIS).

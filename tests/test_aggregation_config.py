@@ -44,7 +44,7 @@ def raster(tmp_path):
 
 def test_packaged_config_loads():
     cfg = agg.load_config()
-    assert {t["type"] for t in cfg["tessellations"]} == {"grid", "h3"}
+    assert {t["type"] for t in agg.parse_aggregations(cfg["aggregations"])} == {"buildings", "grid", "h3"}
     assert cfg["buildings"]["columns"] and cfg["satellite"]["statistics"]
 
 
@@ -116,10 +116,10 @@ def test_aggregate_and_export(frame, raster, tmp_path, monkeypatch):
     names = {n for n, _ in pyogrio.list_layers(out["gpkg"])}
     try:
         import h3  # noqa: F401
-        expected = {"grid_100m", "h3_r10", "aggregation_columns", "buildings"}
+        expected = {"grid_100m", "h3_100m", "aggregation_columns", "buildings"}
     except ImportError:                       # without the aggregation extra: no H3 layer
         expected = {"grid_100m", "aggregation_columns", "buildings"}
-        assert "h3_r10" not in names
+        assert "h3_100m" not in names
     assert expected <= names
     b = gpd.read_file(out["gpkg"], layer="buildings")
     assert len(b) == len(frame) and b.geom_type.eq("Polygon").all()
@@ -297,3 +297,27 @@ def test_jenks_keeps_its_classes_with_outliers():
     assert len(agg.class_breaks(years, "jenks", 9)) == 10
     ndvi = np.r_[-0.6, rng.uniform(0, 0.9, 3000)]
     assert len(agg.class_breaks(ndvi, "jenks", 9)) == 10
+
+
+def test_parse_aggregations():
+    h3 = pytest.importorskip("h3")  # noqa: F841
+    a = agg.parse_aggregations(["buildings", "grid_500m", "grid_1km", "h3_50m", "h3_r9",
+                                {"type": "grid", "cell_size_m": 250}])
+    assert [t["name"] for t in a] == ["buildings", "grid_500m", "grid_1km", "h3_50m", "h3_r9", "grid_250m"]
+    assert a[1]["cell_size_m"] == 500 and a[2]["cell_size_m"] == 1000 and a[4]["resolution"] == 9
+    assert [agg.h3_resolution_for(s) for s in (50, 100, 500, 1000)] == [11, 10, 9, 8]
+    with pytest.raises(ValueError, match="unknown aggregation"):
+        agg.parse_aggregations(["hexagons"])
+
+
+def test_aggregations_as_input(frame, raster, tmp_path, monkeypatch):
+    pytest.importorskip("h3")
+    monkeypatch.setattr(agg, "find_qgis_python", lambda *_: None)
+    out = agg.aggregate_and_export(frame, str(tmp_path / "out"), "t", rasters=[raster], verbose=False,
+                                   aggregations=["grid_50m", "h3_50m"])
+    import pyogrio
+    names = {n for n, _ in pyogrio.list_layers(out["gpkg"])}
+    assert {"grid_50m", "h3_50m"} <= names and "buildings" not in names and "grid_100m" not in names
+    grid = gpd.read_file(out["gpkg"], layer="grid_50m")
+    assert grid["cell_area_ha"].round(3).eq(0.25).all()          # 50 m squares
+    assert grid["n_buildings"].sum() >= len(frame)

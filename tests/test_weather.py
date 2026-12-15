@@ -68,6 +68,36 @@ def test_ard_helpers(monkeypatch):
     assert weather._ard_enabled() is False
 
 
+def test_grid_cache_holds_the_whole_degree_box(monkeypatch, tmp_path):
+    calls = []
+
+    def fake_ard(lat_range, lon_range, ym_range, mode="averaged"):
+        calls.append((list(lat_range), list(lon_range)))
+        la = np.round(np.arange(min(lat_range), max(lat_range) + 1e-9, 0.1), 1)
+        lo = np.round(np.arange(min(lon_range), max(lon_range) + 1e-9, 0.1), 1)
+        g = np.array([(a, b) for a in la for b in lo])
+        return pl.DataFrame({"latitude": g[:, 0], "longitude": g[:, 1],
+                             "time": [dt.datetime(2025, 1, 1, tzinfo=dt.timezone.utc)] * len(g),
+                             "airTemperature": 10.0, "sunAzimuth": 180.0, "sunElevation": -5.0})
+    monkeypatch.setattr(weather, "_ard_enabled", lambda: True)
+    monkeypatch.setattr(weather, "_load_ARD", fake_ard)
+    ym = [dt.datetime(2025, 1, 1), dt.datetime(2025, 1, 1)]
+    kw = dict(ym_range=ym, tz_local="Europe/Madrid", update=False, use_point_location=False)
+    # A small area fetches (and caches) its whole-degree box...
+    df = weather.load_ERA5Land(str(tmp_path), [41.32, 41.47], [1.98, 2.23], **kw)
+    assert calls == [([41.0, 42.0], [1.0, 3.0])]
+    assert df["latitude"].max() == pytest.approx(41.5) and df["longitude"].min() == pytest.approx(2.0)
+    # ... which a larger area with the same key reads whole, without a fetch.
+    df = weather.load_ERA5Land(str(tmp_path), [41.05, 41.95], [1.05, 2.95], **kw)
+    assert len(calls) == 1 and df["latitude"].max() == pytest.approx(42.0)
+    # An older cache file of the first area only (no .bounds.json) is gathered again.
+    f = next(tmp_path.glob("*_grid.parquet"))
+    pl.read_parquet(f).filter(pl.col("latitude") <= 41.5).write_parquet(f)
+    (tmp_path / f"{f.name}.bounds.json").unlink()
+    df = weather.load_ERA5Land(str(tmp_path), [41.05, 41.95], [1.05, 2.95], **kw)
+    assert len(calls) == 2 and df["latitude"].max() == pytest.approx(42.0)
+
+
 # --------------------------------------------------------------------------- #
 # join_weather (network mocked)
 # --------------------------------------------------------------------------- #

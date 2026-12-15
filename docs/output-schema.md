@@ -541,12 +541,13 @@ no-op or to the columns that can be computed.
 
 ## 🌦️ Weather Indicators (weather_layer=True)
 
-Annually-aggregated ERA5-Land climate indicators, joined (before the POI join):
-the indicators are computed at the ERA5-Land grid points (0.1° apart) and each
-building gets them interpolated bilinearly between the four points around its
-centroid, by its position between them (`join_weather(interpolation="bilinear")`,
-the default; counts such as heatwave days become fractional), after bringing
-each point to the building's ground elevation (below). Sea points without
+Annually-aggregated ERA5-Land climate indicators, joined after the satellite
+layer and before the POI join: the indicators are computed at the ERA5-Land grid
+points (0.1° apart) and each building gets them interpolated bilinearly between
+the four points around its centroid, by its position between them
+(`join_weather(interpolation="bilinear")`, the default; counts such as heatwave
+days become fractional), after bringing each point to the building's ground
+elevation, distance to the sea and urban heat island (below). Sea points without
 data drop out and the others are re-weighted; a building with none around takes
 the closest point with data. `interpolation="nearest"` snaps each building to
 the nearest point instead. Column names follow
@@ -566,6 +567,8 @@ recent complete calendar years).
 | `we__heatwave_days_{year}` | days | Days closing a run of ≥ 3 days whose daylight heat-index maximum exceeds 33 °C |
 | `we__tropical_nights_{year}` / `we__torrid_nights_{year}` / `we__infernal_nights_{year}` | days | Days whose night-time (21–08 h local) minimum heat index exceeds 20 / 25 / 30 °C |
 | `we__hi_max_{band}_days_{year}` / `we__hi_mean_{band}_days_{year}` | days | Days whose daylight (09–20 h) max / mean heat index is in each NWS band: `safe` < 27, `caution` 27–33, `extreme_caution` 33–41, `hazardous` 41–52, `extreme_hazardous` 52–92, `beyond_human_limit` ≥ 92 °C |
+| `we__urban_heat_island_night_{year}` | K | Mean night-time (sun below the horizon) warming of the air by the city that went into the indicators (with the urban correction; 0 in the open) |
+| `rs__lst_night_excess` | K | Night LST (MODIS fusion, summer season) of the footprint minus that of the same place without buildings (with the urban correction) |
 
 The heat-stress counts follow CR_BCN_meteo's `calculator_heat_kpis`: the hourly
 heat index is the Lu & Romps (2022) extended heat index of air temperature and
@@ -577,6 +580,10 @@ with no resolvable cell (e.g. invalid geometry) get `NaN`. Source: Copernicus
 Climate Data Store ERA5-Land (see [Data Sources](data-sources-coverage.md)).
 
 ### How the weather indicators are computed, and how to read them
+
+In short below; the full explanation, with the estimated lapse rates, sea
+effects and heat islands, is in
+[How the weather indicators are computed](microclimate.md).
 
 1. **Data.** ERA5-Land (ECMWF reanalysis), hourly, on a 0.1° grid (~8 × 11 km
    at 41° N), from the ARCO analysis-ready store (CDS fallback): 2 m air and dew
@@ -611,6 +618,54 @@ Climate Data Store ERA5-Land (see [Data Sources](data-sources-coverage.md)).
    bilinearly by the building's position between the points, so counts become
    fractional. (`merge(weather_elevation_correction=False)` /
    `join_weather(dem_dir=None)`: no elevation correction.)
+   - **Distance to the sea** (`merge(weather_sea_correction=True)`, the
+     default; `join_weather(census_dir=...)`): the coastline is the outline of
+     the census tracts along the water that holds an ERA5-Land sea cell, within
+     20 km of it (so not
+     the borders with France or Portugal). Every point and building gets a
+     coast index `exp(-d / L)` (1 on the shore, 0 inland). In the same hourly
+     regression as the lapse rate, the grid's temperature and dew point are
+     regressed on it too (`hc.weather.estimate_gradients`; `L` of 5, 10 or
+     20 km, whichever fits best: 20 km around Barcelona), giving by month and local hour the
+     difference between the shore and inland: around Barcelona
+     about −2.8 K on summer afternoons (sea breeze) and +2.1 K on winter nights.
+     Each point is shifted by that times the building's coast index minus its
+     own, so a building on the seafront is not given the climate of a point
+     5 km inland.
+   - **Urban heat island** (`merge(weather_urban_correction=True)` with
+     `remote_sensing_lst_fusion=True`; `join_weather(lst_rasters=...)`):
+     ERA5-Land has no towns, so its air is that of open land. The city's
+     warming comes from the MODIS night LST (~04:50, summer, sharpened to
+     10 m): `hc.microclimate.night_lst_excess` regresses it, over 100 m
+     blocks, on the footprint share, NDVI, terrain height, coast index and a
+     smooth trend, and each building's excess is its night LST minus that fit
+     without buildings and with the NDVI of open land (`rs__lst_night_excess`).
+     The air heat island is half of it (over 91 European cities the summer
+     night air heat island averaged 0.47 °C against a surface one of 0.90 °C:
+     IEEE J-STARS 2024), never negative, and varies with the weather: each
+     day's factor of Theeuwes et al. (2017), `(S · DTR³ / U)^¼` (mean solar
+     radiation, temperature range and wind of the day), relative to its summer
+     mean, from noon to noon — calm clear nights carry up to 3 times the mean,
+     windy or cloudy ones little. By day a tenth of it. Places too small for
+     MODIS' 1 km to see (villages: no warming with the footprint share in the
+     regression) get none.
+
+   - **Weather stations** (`merge(weather_station_correction="auto")`, the
+     default; `join_weather(stations=...)`): where there are stations (the
+     Servei Meteorològic de Catalunya's XEMA in Catalonia, no key; AEMET with
+     `AEMET_API_KEY`), each station is modelled as a building there would be
+     and its daily max / min errors are kriged, day by day, into a correction
+     of every grid point that stretches its day (ERA5-Land's days are too
+     flat: afternoons ~1 K too cool, nights ~1.5 K too warm); what a station
+     still differs by is added to the buildings within ~1.5 km of it
+     (`hc.station_correction`).
+
+   The offsets move each point's hourly series before the indicators
+   are computed. To keep it cheap, every point's indicators are computed on a
+   lattice of (height 50 m, coast index 0.1, heat island 0.25 K, station
+   offsets 0.25 K) steps over the
+   combinations its buildings need, all at once (`hc.weather.variant_statistics`),
+   and interpolated multilinearly in between.
 4. **Per grid / H3 cell** (aggregation): the mean of its buildings; cells
    without buildings are interpolated linearly between the built cells.
 
@@ -629,6 +684,11 @@ Climate Data Store ERA5-Land (see [Data Sources](data-sources-coverage.md)).
   18–34 heatwave days, correlation with elevation −0.96).
 - *One year is one year.* `weather_years=1` is the latest complete year (2025,
   a very hot summer); several years give `we__*_{year}` per year to compare.
+- *The urban heat island is a model.* It is calibrated on the satellite's
+  night surface temperature, not on air temperature stations; its size (half
+  the surface excess) is a European average (`join_weather(uhi_alpha=...)`).
+  Near a station the station correction adjusts it; elsewhere it stays as
+  modelled.
 - Use them to compare places and years with each other, not as absolute local
   observations; the degree days and means are more robust than the counts.
 

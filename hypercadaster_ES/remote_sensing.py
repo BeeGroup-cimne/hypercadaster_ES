@@ -118,6 +118,23 @@ def surface_indicators_path(rs_dir, name, year, months=DEFAULT_MONTHS):
     return f"{rs_dir}/{name}_{year}_m{int(months[0]):02d}-{int(months[1]):02d}.tif"
 
 
+def bbox_name(bbox, name=None):
+    """Cache name of the single raster of a bounding box (``bbox_{bbox}``)."""
+    return name or "bbox_" + "_".join(f"{float(v):g}" for v in bbox).replace(".", "p")
+
+
+def lst_fusion_paths(rs_dir, cadaster_codes=(), year=None, months=DEFAULT_MONTHS, bbox=None,
+                     name=None):
+    """The ``*_lstfusion.tif`` rasters :func:`join_remote_sensing` writes for
+    these municipalities (one each), or for the box ``bbox`` / area ``name``
+    (one), whether they exist yet or not."""
+    year = resolve_year(year, months)
+    names = ([bbox_name(bbox, name)] if bbox is not None else [name] if name
+             else [str(c) for c in cadaster_codes])
+    return [surface_indicators_path(rs_dir, n, year, months).replace(".tif", "_lstfusion.tif")
+            for n in names]
+
+
 # --------------------------------------------------------------------------- #
 # The raster
 # --------------------------------------------------------------------------- #
@@ -878,7 +895,7 @@ def join_remote_sensing(gdf, rs_dir, year=None, months=DEFAULT_MONTHS, buffers=(
             if bbox is not None:
                 bounds = gpd.GeoSeries([shapely.box(*map(float, bbox))], crs="EPSG:4326") \
                     .to_crs(work_crs).total_bounds
-                area_name = name or "bbox_" + "_".join(f"{float(v):g}" for v in bbox).replace(".", "p")
+                area_name = bbox_name(bbox, name)
             else:
                 area_name = name or "area_" + "_".join(f"{v:.0f}" for v in bounds)
         # The municipalities' outline (cadastral zoning): the raster covers all
@@ -936,7 +953,4 @@ def join_remote_sensing(gdf, rs_dir, year=None, months=DEFAULT_MONTHS, buffers=(
 
     if not out:
         return gdf
-    gdf = gdf.copy(deep=False)
-    for c, v in out.items():
-        gdf[c] = v
-    return gdf
+    return utils.add_columns(gdf, out)

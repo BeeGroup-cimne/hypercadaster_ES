@@ -6,6 +6,7 @@ import numpy as np
 import warnings
 import pvlib
 import os
+import json
 from tqdm import tqdm
 import random
 import functools as ft
@@ -235,6 +236,27 @@ def _grid_bounds(lat_range, lon_range, pad_deg=0.0):
     }
 
 
+def _write_grid_bounds(file, bounds):
+    """Record the whole-degree box a cached grid file holds (``.bounds.json``)."""
+    with open(f"{file}.bounds.json", "w") as f:
+        json.dump(bounds, f)
+
+
+def _grid_cache_covers(file, lat_range, lon_range, tol=0.15):
+    """Whether a cached grid file can serve the area: it records its
+    whole-degree box (written since the ARD path fetched only the first
+    area asked for), or its grid points reach the requested area's edges
+    within ``tol`` degrees (an older file; a shore with no land point beyond
+    it may make one gathered again once)."""
+    if os.path.exists(f"{file}.bounds.json"):
+        return True
+    ext = pl.scan_parquet(file).select(
+        pl.col("latitude").min().alias("la0"), pl.col("latitude").max().alias("la1"),
+        pl.col("longitude").min().alias("lo0"), pl.col("longitude").max().alias("lo1")).collect().row(0)
+    return (ext[0] <= min(lat_range) + tol and ext[1] >= max(lat_range) - tol
+            and ext[2] <= min(lon_range) + tol and ext[3] >= max(lon_range) - tol)
+
+
 def _bounds_str(bounds):
     """Filename-safe bounds key (``lat_max_lon_min_lat_min_lon_max``), matching
     the order used in the GRIB filenames written by :func:`download_ERA5Land`."""
@@ -365,7 +387,10 @@ def load_ERA5Land(data_dir, lat_range, lon_range, ym_range, tz_local, update=Tru
     :func:`download_ERA5Land` (GRIB grid / CSV timeseries). Either way the result
     is run through :func:`cleaning_pipe` / :func:`transformation_pipe` and cached
     as a Parquet keyed by the (province-scale, whole-degree) grid bounds and time
-    range. Returns the cached frame on repeat calls unless ``update`` is set.
+    range; a grid file holds that whole-degree box (a ``.bounds.json`` sidecar
+    records it). Returns the cached frame on repeat calls unless ``update`` is
+    set; an older grid file without the sidecar that falls short of the
+    requested area is gathered again.
 
     Parameters
     ----------
@@ -397,6 +422,11 @@ def load_ERA5Land(data_dir, lat_range, lon_range, ym_range, tz_local, update=Tru
     grid_bounds = _grid_bounds(lat_range, lon_range)
     bounds_str = _bounds_str(grid_bounds)
     file = f"{data_dir}/weather_{'~'.join([str(i) for i in ym_range])}_{bounds_str}_{"ts" if use_point_location else "grid"}.parquet"
+    if not use_point_location and os.path.exists(file) and not update \
+            and not _grid_cache_covers(file, lat_range, lon_range):
+        utils.log_detail(f"ERA5-Land: cached {os.path.basename(file)} covers less than its "
+                         "whole-degree box; gathering it again")
+        update = True
 
     ard_df = None
     if ((not os.path.exists(file)) or update) and _ard_enabled():
@@ -404,7 +434,12 @@ def load_ERA5Land(data_dir, lat_range, lon_range, ym_range, tz_local, update=Tru
         # (missing deps, no access, beta outage, out-of-memory) falls back to
         # the classic cdsapi retrieve below.
         try:
-            ard_df = _load_ARD(lat_range, lon_range, ym_range, mode=mode)
+            # The whole-degree box of the cache key (as download_ERA5Land's
+            # grid), so the file serves any later area with the same key.
+            ard_df = (_load_ARD(lat_range, lon_range, ym_range, mode=mode) if use_point_location
+                      else _load_ARD([grid_bounds["lat_min"], grid_bounds["lat_max"]],
+                                     [grid_bounds["lon_min"], grid_bounds["lon_max"]],
+                                     ym_range, mode=mode))
             utils.log_detail(
                 "ERA5-Land: gathered via ARCO analysis-ready Zarr "
                 "(priority path, no queue)")
@@ -418,6 +453,8 @@ def load_ERA5Land(data_dir, lat_range, lon_range, ym_range, tz_local, update=Tru
         df = ard_df.unique(subset=["latitude", "longitude", "time"]).sort(
             ["latitude", "longitude", "time"])
         df.write_parquet(file)
+        if not use_point_location:
+            _write_grid_bounds(file, grid_bounds)
 
     elif (not os.path.exists(file)) or update:
 
@@ -567,6 +604,8 @@ def load_ERA5Land(data_dir, lat_range, lon_range, ym_range, tz_local, update=Tru
         if df is not None:
             df = df.unique(subset=["latitude", "longitude", "time"]).sort(["latitude", "longitude", "time"])
             df.write_parquet(file)
+            if not use_point_location:
+                _write_grid_bounds(file, grid_bounds)
         else:
             raise RuntimeError("No data was loaded from GRIB/CSV files")
 
@@ -1160,30 +1199,40 @@ _DAY_HOURS = set(range(9, 21))
 _HEAT_INDEX_INTERPOLATOR = None
 
 
-def heat_index(tdb, rh):
-    """Heat index (°C) of air temperature ``tdb`` (°C) and relative humidity
-    ``rh`` (%), vectorised.
-
-    Lu & Romps (2022) extended heat index (``pythermalcomfort.models.heat_index_lu``),
-    tabulated once per process on a 1 °C x 1 % grid (-20..60 °C, 0..100 %) and
-    interpolated, as CR_BCN_meteo does; values outside the grid are extrapolated.
-    """
+def _heat_index_table():
+    """Lu & Romps (2022) heat index on a 1 °C x 1 % grid (-20..60 °C, 0..100 %)."""
     global _HEAT_INDEX_INTERPOLATOR
     if _HEAT_INDEX_INTERPOLATOR is None:
         from pythermalcomfort.models import heat_index_lu
-        from scipy.interpolate import RegularGridInterpolator
         t_grid, rh_grid = np.arange(-20, 61, dtype=float), np.arange(0, 101, dtype=float)
         T, R = np.meshgrid(t_grid, rh_grid, indexing="ij")
-        hi = np.asarray(heat_index_lu(tdb=T.ravel(), rh=R.ravel(), round_output=False).hi,
-                        dtype=float).reshape(T.shape)
-        _HEAT_INDEX_INTERPOLATOR = RegularGridInterpolator(
-            (t_grid, rh_grid), hi, bounds_error=False, fill_value=None)
+        _HEAT_INDEX_INTERPOLATOR = np.asarray(
+            heat_index_lu(tdb=T.ravel(), rh=R.ravel(), round_output=False).hi,
+            dtype=float).reshape(T.shape)
+    return _HEAT_INDEX_INTERPOLATOR
+
+
+def heat_index(tdb, rh):
+    """Heat index (°C) of air temperature ``tdb`` (°C) and relative humidity
+    ``rh`` (%), vectorised (any shape).
+
+    Lu & Romps (2022) extended heat index (``pythermalcomfort.models.heat_index_lu``),
+    tabulated once per process on a 1 °C x 1 % grid (-20..60 °C, 0..100 %) and
+    interpolated bilinearly, as CR_BCN_meteo does; values outside the grid are
+    extrapolated linearly from its edge cells.
+    """
+    tab = _heat_index_table()
     tdb = np.asarray(tdb, dtype=float)
     rh = np.clip(np.asarray(rh, dtype=float), 0.0, 100.0)
     out = np.full(tdb.shape, np.nan)
     ok = np.isfinite(tdb) & np.isfinite(rh)
     if ok.any():
-        out[ok] = _HEAT_INDEX_INTERPOLATOR(np.column_stack([tdb[ok], rh[ok]]))
+        t, r = tdb[ok] + 20.0, rh[ok]
+        i = np.clip(np.floor(t), 0, tab.shape[0] - 2).astype(np.int64)
+        j = np.clip(np.floor(r), 0, tab.shape[1] - 2).astype(np.int64)
+        ft, fr = t - i, r - j
+        out[ok] = ((tab[i, j] * (1 - fr) + tab[i, j + 1] * fr) * (1 - ft)
+                   + (tab[i + 1, j] * (1 - fr) + tab[i + 1, j + 1] * fr) * ft)
     return out
 
 
@@ -1250,6 +1299,25 @@ def heat_stress_statistics(df_station, tz_local="Europe/Madrid",
     return out
 
 
+#: Thresholds (°C) of the station-style day counts (AEMET's definitions, on the
+#: daily maximum / minimum air temperature).
+STATION_DAY_COUNTS = (("tropical_nights_air", "tn", ">=", 20.0), ("frost_days", "tn", "<", 0.0),
+                      ("hot_days", "tx", ">=", 30.0))
+
+
+def _station_statistics(tx, tn):
+    """Statistics a weather station reports, from the daily maxima ``tx`` and
+    minima ``tn`` of the whole local days (arrays, last axis = days)."""
+    tx, tn = np.asarray(tx, float), np.asarray(tn, float)
+    out = {"tx_mean": np.round(tx.mean(axis=-1), 2), "tn_mean": np.round(tn.mean(axis=-1), 2)}
+    for name, col, op, thr in STATION_DAY_COUNTS:
+        v = tx if col == "tx" else tn
+        out[name] = (v >= thr if op == ">=" else v < thr).sum(axis=-1)
+    if np.ndim(out["tx_mean"]) == 0:
+        out = {k: (int(v) if k not in ("tx_mean", "tn_mean") else float(v)) for k, v in out.items()}
+    return out
+
+
 def weather_statistics(df_station, hdd_base=18.0, cdd_base=21.0, by_month=False,
                        tz_local="Europe/Madrid"):
     """Aggregated annual (and optionally monthly) climate statistics for one
@@ -1271,7 +1339,9 @@ def weather_statistics(df_station, hdd_base=18.0, cdd_base=21.0, by_month=False,
     # the (nearly) whole local days count.
     daily = (
         d.group_by(local_date)
-         .agg(pl.col("airTemperature").mean().alias("tmean"), pl.len().alias("_hours"))
+         .agg(pl.col("airTemperature").mean().alias("tmean"),
+              pl.col("airTemperature").max().alias("tx"),
+              pl.col("airTemperature").min().alias("tn"), pl.len().alias("_hours"))
          .filter(pl.col("_hours") >= 20)
          .drop("_hours")
          .sort("date")
@@ -1314,6 +1384,8 @@ def weather_statistics(df_station, hdd_base=18.0, cdd_base=21.0, by_month=False,
         "ghi_total_kwh_m2": round(float(agg["ghi_total_kwh_m2"]), 1),
         "precip_total_mm": round(float(agg["precip_total_mm"]), 1),
     }
+    stats.update(_station_statistics(daily["tx"].to_numpy().astype(float),
+                                     daily["tn"].to_numpy().astype(float)))
     stats.update(heat_stress_statistics(d, tz_local=tz_local))
 
     if by_month:
@@ -1335,6 +1407,107 @@ def weather_statistics(df_station, hdd_base=18.0, cdd_base=21.0, by_month=False,
         stats["monthly"] = monthly.join(dmonth, on="month", how="left").sort("month")
 
     return stats
+
+
+#: Statistics of :func:`weather_statistics` that move with the air temperature
+#: and humidity (the others - wind, radiation, precipitation - do not).
+_THERMAL_STATS = ("HDD", "CDD", "t_mean", "t_min", "t_max", "rh_mean", "heatwave_days",
+                  "tx_mean", "tn_mean", *(name for name, _, _, _ in STATION_DAY_COUNTS),
+                  *(name for name, _ in NIGHT_THRESHOLDS),
+                  *(f"hi_{s}_{band}_days" for s in ("max", "mean") for band, _, _ in HEAT_INDEX_CATEGORIES))
+
+
+def _magnus(t):
+    return np.exp(17.67 * t / (t + 243.5))
+
+
+def offset_humidity(t0, td0, rh0, dt, dtd):
+    """Relative humidity (%) after the air temperature moves by ``dt`` and the
+    dew point by ``dtd`` (Magnus saturation ratios, as the pipeline derives
+    it), clipped to 0-100 where it changed."""
+    ratio = (_magnus(td0 + dtd) / _magnus(td0)) / (_magnus(t0 + dt) / _magnus(t0))
+    return np.where(ratio == 1.0, rh0, np.clip(rh0 * ratio, 0.0, 100.0))
+
+
+def variant_statistics(df_station, dT, dTd, hdd_base=18.0, cdd_base=21.0,
+                       tz_local="Europe/Madrid", heatwave_threshold=HEATWAVE_THRESHOLD,
+                       chunk=256):
+    """:func:`weather_statistics` of many variants of one grid point's series
+    at once: variant ``k`` has its air temperature moved by ``dT[k]`` and its
+    dew point by ``dTd[k]`` (K, one value per row of ``df_station`` sorted by
+    ``time``), its relative humidity following (:func:`offset_humidity`).
+
+    Returns ``{stat: array(k)}`` for every statistic (the non-thermal ones
+    repeated), identical to calling :func:`weather_statistics` on each shifted
+    series; ``None`` when the series has gaps in temperature, dew point or
+    humidity (then shift and call it one by one).
+    """
+    d = df_station.sort("time")
+    T0 = d["airTemperature"].cast(pl.Float64).to_numpy()
+    Td0 = d["dewAirTemperature"].cast(pl.Float64).to_numpy() if "dewAirTemperature" in d.columns else None
+    RH0 = d["relativeHumidity"].cast(pl.Float64).to_numpy()
+    if Td0 is None or not (np.isfinite(T0).all() and np.isfinite(Td0).all() and np.isfinite(RH0).all()):
+        return None
+    dT, dTd = np.atleast_2d(np.asarray(dT, float)), np.atleast_2d(np.asarray(dTd, float))
+    base = weather_statistics(d, hdd_base=hdd_base, cdd_base=cdd_base, tz_local=tz_local)
+    t = d["time"]
+    if t.dtype.time_zone is None:
+        t = t.dt.replace_time_zone("UTC")
+    lt = t.dt.convert_time_zone(tz_local)
+    date = np.array(lt.dt.date().to_list(), dtype="datetime64[D]")
+    hour = lt.dt.hour().to_numpy()
+    # Local days (contiguous: the series is sorted).
+    days, start, count = np.unique(date, return_index=True, return_counts=True)
+    whole = count >= 20
+    day_rows = np.isin(hour, sorted(_DAY_HOURS))
+    night_rows = np.isin(hour, sorted(_NIGHT_HOURS))
+    dd, ds, dc = np.unique(date[day_rows], return_index=True, return_counts=True)
+    nd, ns = np.unique(date[night_rows], return_index=True)
+    table = np.union1d(dd, nd)                      # the full join of heat_stress_daily
+    at_d, at_n = np.searchsorted(table, dd), np.searchsorted(table, nd)
+
+    k = dT.shape[0]
+    out = {key: np.empty(k) for key in _THERMAL_STATS}
+    for a in range(0, k, chunk):
+        b = min(a + chunk, k)
+        T = T0 + dT[a:b]
+        RH = offset_humidity(T0, Td0, RH0, dT[a:b], dTd[a:b])
+        tmean = np.add.reduceat(T, start, axis=1)[:, whole] / count[whole]
+        for key, v in _station_statistics(np.maximum.reduceat(T, start, axis=1)[:, whole],
+                                          np.minimum.reduceat(T, start, axis=1)[:, whole]).items():
+            out[key][a:b] = v
+        out["HDD"][a:b] = np.round(np.maximum(hdd_base - tmean, 0.0).sum(axis=1), 1)
+        out["CDD"][a:b] = np.round(np.maximum(tmean - cdd_base, 0.0).sum(axis=1), 1)
+        out["t_mean"][a:b] = np.round(T.mean(axis=1), 2)
+        out["t_min"][a:b] = np.round(T.min(axis=1), 2)
+        out["t_max"][a:b] = np.round(T.max(axis=1), 2)
+        out["rh_mean"][a:b] = np.round(RH.mean(axis=1), 1)
+        HI = heat_index(T, RH)
+        day_max = np.full((b - a, len(table)), np.nan)
+        day_mean = np.full((b - a, len(table)), np.nan)
+        night_min = np.full((b - a, len(table)), np.nan)
+        if len(dd):
+            Hd = HI[:, day_rows]
+            day_max[:, at_d] = np.maximum.reduceat(Hd, ds, axis=1)
+            day_mean[:, at_d] = np.add.reduceat(Hd, ds, axis=1) / dc
+        if len(nd):
+            night_min[:, at_n] = np.minimum.reduceat(HI[:, night_rows], ns, axis=1)
+        # rolling_min(3, min_samples=1) over the days, nulls skipped.
+        pad = np.concatenate([np.full((b - a, 2), np.nan), day_max], axis=1)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            roll = np.nanmin(np.stack([pad[:, 2:], pad[:, 1:-1], pad[:, :-2]]), axis=0)
+        with np.errstate(invalid="ignore"):
+            out["heatwave_days"][a:b] = (roll > heatwave_threshold).sum(axis=1)
+            for name, thr in NIGHT_THRESHOLDS:
+                out[name][a:b] = (night_min > thr).sum(axis=1)
+            for stat, col in (("max", day_max), ("mean", day_mean)):
+                for band, lo, hi_ in HEAT_INDEX_CATEGORIES:
+                    out[f"hi_{stat}_{band}_days"][a:b] = ((col >= lo) & (col < hi_)).sum(axis=1)
+    for key, v in base.items():
+        if key not in out and isinstance(v, (int, float)):
+            out[key] = np.full(k, float(v))
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -1511,6 +1684,18 @@ WEATHER_INDICATORS = {
 }
 
 
+#: More indicators, on request (``join_weather(indicators=[...])``): what a
+#: weather station reports (AEMET's definitions, on the daily maximum and
+#: minimum air temperature), e.g. to validate the layer against stations.
+STATION_INDICATORS = {
+    "tx_mean": "air_temperature_daily_max_mean",    # mean daily maximum (C)
+    "tn_mean": "air_temperature_daily_min_mean",    # mean daily minimum (C)
+    "tropical_nights_air": "tropical_nights_air",   # days with a minimum >= 20 C
+    "frost_days": "frost_days",                     # days with a minimum < 0 C
+    "hot_days": "hot_days",                         # days with a maximum >= 30 C
+}
+
+
 def _resolve_weather_years(years):
     """Normalise the ``years`` selector to a sorted list of calendar years.
 
@@ -1581,68 +1766,158 @@ def grid_point_elevations(dem_dir, lats, lons, half_deg=0.05, min_coverage=0.5):
     return out
 
 
-def estimate_lapse_rate(df, dem_dir, tz_local="Europe/Madrid", min_points=8, min_spread_m=100.0,
-                        clip=(-10.0, 10.0)):
-    """The air temperature's change with height (K/km) in a loaded ERA5-Land
-    grid, by month and local hour.
+def estimate_gradients(df, dem_dir=None, coast_distance=None, tz_local="Europe/Madrid",
+                       min_points=8, min_spread_m=100.0, clip=(-10.0, 10.0),
+                       coast_lengths_km=None, coast_clip=(-5.0, 5.0)):
+    """The air temperature's change with height (K/km) and with the distance to
+    the sea in a loaded ERA5-Land grid, by month and local hour.
 
     Every hour, the temperature of the grid points is regressed on their
-    terrain height (:func:`grid_point_elevations`) together with latitude and
-    longitude (so a coast-to-inland gradient is not read as height); the slope
-    is the hour's lapse rate. The median per (month, local hour) smooths it
-    while keeping its daily cycle: steep in the afternoon, weak or inverted
-    (positive) on clear nights when cold air settles in the valleys.
+    terrain height (:func:`grid_point_elevations`, with ``dem_dir``), their
+    coast index ``exp(-d / L)`` (with ``coast_distance``, a function of
+    ``(lats, lons)`` giving each point's distance to the coast in metres;
+    :mod:`hypercadaster_ES.microclimate`) and latitude and longitude (so a
+    large-scale gradient is not read as either). ``L`` is the one of
+    ``coast_lengths_km`` that fits best. The slopes are the hour's lapse rate
+    and coast effect (K between the shore and far inland); the dew point is
+    regressed the same way for its coast effect. The median per (month, local
+    hour) smooths them while keeping their daily cycle: a steep lapse rate in
+    the afternoon, weak or inverted on clear nights when cold air settles in
+    the valleys; cooler afternoons (sea breeze) and milder nights by the sea.
 
     Returns ``(table, info)``: ``table`` a polars frame ``time`` (as ``df``) ->
-    ``lapse_rate`` (K/km, clipped to ``clip``) and ``info`` a summary dict, or
-    ``(None, reason)`` when fewer than ``min_points`` points have a height or
-    their heights span less than ``min_spread_m``.
+    ``lapse_rate`` (K/km, clipped to ``clip``; :data:`LAPSE_RATE_K_PER_KM` without
+    usable heights), ``coast_t`` and ``coast_td`` (K, clipped to
+    ``coast_clip``; 0 without a coast), and ``info`` a summary dict; or
+    ``(None, reason)`` when neither term can be estimated (fewer than
+    ``min_points`` points, heights spanning less than ``min_spread_m``, and no
+    coast nearby).
     """
+    from hypercadaster_ES import microclimate as mc
     pts = (df.filter(pl.col("airTemperature").is_not_null())
              .select(pl.col("latitude").round(1).alias("lat"), pl.col("longitude").round(1).alias("lon"))
              .unique().sort(["lat", "lon"]))
     if pts.height < min_points:
         return None, f"{pts.height} grid points"
-    z = grid_point_elevations(dem_dir, pts["lat"].to_numpy(), pts["lon"].to_numpy())
-    ok = np.isfinite(z)
-    if ok.sum() < min_points or np.ptp(z[ok]) < min_spread_m:
-        return None, f"{int(ok.sum())} grid points with a height, spanning {np.ptp(z[ok]) if ok.any() else 0:.0f} m"
-    pts = pts.with_columns(pl.Series("z", z)).filter(pl.col("z").is_not_nan())
-    wide = (df.select(pl.col("time"), pl.col("latitude").round(1).alias("lat"),
-                      pl.col("longitude").round(1).alias("lon"), "airTemperature")
-              .join(pts, on=["lat", "lon"], how="inner")
-              .with_columns((pl.col("lat").cast(pl.Utf8) + "_" + pl.col("lon").cast(pl.Utf8)).alias("k"))
-              .pivot(on="k", index="time", values="airTemperature").sort("time"))
-    keys = [c for c in wide.columns if c != "time"]
-    T = wide.select(keys).to_numpy().astype(float)
+    lats, lons = pts["lat"].to_numpy(), pts["lon"].to_numpy()
+    z = (grid_point_elevations(dem_dir, lats, lons) if dem_dir else np.full(len(lats), np.nan))
+    use_z = np.isfinite(z).sum() >= min_points and np.ptp(z[np.isfinite(z)]) >= min_spread_m
+    dist = (np.asarray(coast_distance(lats, lons), float) if coast_distance is not None
+            else np.full(len(lats), np.inf))
+    lengths = tuple(coast_lengths_km or mc.COAST_LENGTHS_KM)
+    use_c = any(np.ptp(mc.coast_index(dist, L)) >= 0.05 for L in lengths)
+    if not (use_z or use_c):
+        return None, (f"{int(np.isfinite(z).sum())} grid points with a height, spanning "
+                      f"{np.ptp(z[np.isfinite(z)]) if np.isfinite(z).any() else 0:.0f} m; no coast")
+    keep = np.isfinite(z) if use_z else np.ones(len(lats), bool)
+    keys = [f"{a}_{b}" for a, b in zip(lats.tolist(), lons.tolist())]
+
+    def _wide(col):
+        return (df.select(pl.col("time"), pl.col("latitude").round(1).alias("lat"),
+                          pl.col("longitude").round(1).alias("lon"), col)
+                  .with_columns((pl.col("lat").cast(pl.Utf8) + "_" + pl.col("lon").cast(pl.Utf8)).alias("k"))
+                  .filter(pl.col("k").is_in([k for k, ok in zip(keys, keep) if ok]))
+                  .pivot(on="k", index="time", values=col).sort("time"))
+    wide = _wide("airTemperature")
+    cols = [k for k, ok in zip(keys, keep) if ok and k in wide.columns]
+    pos = {k: i for i, k in enumerate(keys)}
+    sel = np.array([pos[k] for k in cols])
+    T = wide.select(cols).to_numpy().astype(float)
     good = np.isfinite(T).all(axis=0)
-    zmap = {f"{a}_{b}": zz for a, b, zz in zip(pts["lat"].to_list(), pts["lon"].to_list(), pts["z"].to_list())}
-    latlon = np.array([[float(k.split("_")[0]), float(k.split("_")[1])] for k in keys])
-    zz = np.array([zmap[k] for k in keys])
-    X = np.column_stack([np.ones(len(keys)), zz / 1000.0, latlon[:, 0] - latlon[:, 0].mean(),
-                         latlon[:, 1] - latlon[:, 1].mean()])[good]
-    rows = np.isfinite(T[:, good]).all(axis=1)
-    beta = np.full(len(T), np.nan)
-    beta[rows] = np.linalg.lstsq(X, T[rows][:, good].T, rcond=None)[0][1]
+    sel, T = sel[good], T[:, good]
+    rows = np.isfinite(T).all(axis=1)
+
+    def _design(L):
+        X = [np.ones(len(sel))]
+        if use_z:
+            X.append(z[sel] / 1000.0)
+        if L is not None:
+            X.append(mc.coast_index(dist[sel], L))
+        return np.column_stack(X + [lats[sel] - lats[sel].mean(), lons[sel] - lons[sel].mean()])
+
+    best = None
+    for L in (lengths if use_c else (None,)):
+        X = _design(L)
+        if np.linalg.matrix_rank(X) < X.shape[1]:
+            continue
+        beta = np.linalg.lstsq(X, T[rows].T, rcond=None)[0]
+        sse = float(((T[rows].T - X @ beta) ** 2).sum())
+        if best is None or sse < best[0]:
+            best = (sse, L, X, beta)
+    if best is None:
+        return None, "collinear grid"
+    _, L, X, beta = best
+    n = len(T)
+
+    def _slopes(b, j):
+        v = np.full(n, np.nan)
+        v[rows] = b[j]
+        return v
+    lapse = _slopes(beta, 1) if use_z else np.full(n, np.nan)
+    jc = 2 if use_z else 1
+    coast_t = _slopes(beta, jc) if L is not None else np.full(n, np.nan)
+    coast_td = np.full(n, np.nan)
+    if L is not None and "dewAirTemperature" in df.columns:
+        Dw = _wide("dewAirTemperature")
+        D = Dw.select([keys[i] for i in sel]).to_numpy().astype(float)
+        drows = np.isfinite(D).all(axis=1)
+        bd = np.linalg.lstsq(X, D[drows].T, rcond=None)[0]
+        td = np.full(len(D), np.nan)
+        td[drows] = bd[jc]
+        coast_td = (pl.DataFrame({"time": Dw["time"], "v": td})
+                      .join(wide.select("time"), on="time", how="right")["v"].to_numpy())
     t = wide["time"]
     if t.dtype.time_zone is None:
         t = t.dt.replace_time_zone("UTC")
     lt = t.dt.convert_time_zone(tz_local)
     hourly = pl.DataFrame({"time": wide["time"], "month": lt.dt.month(), "hour": lt.dt.hour(),
-                           "slope": beta})
-    clim = (hourly.drop_nulls("slope").filter(pl.col("slope").is_not_nan())
-                  .group_by(["month", "hour"]).agg(pl.col("slope").median().alias("lapse_rate")))
-    table = (hourly.join(clim, on=["month", "hour"], how="left")
-                   .with_columns(pl.col("lapse_rate").fill_null(LAPSE_RATE_K_PER_KM)
-                                 .clip(clip[0], clip[1]))
-                   .select("time", "lapse_rate"))
-    night = clim.filter(pl.col("hour").is_in([0, 1, 2, 3, 4, 5, 6]))["lapse_rate"]
-    noon = clim.filter(pl.col("hour").is_in([12, 13, 14, 15, 16, 17]))["lapse_rate"]
-    info = {"points": int(good.sum()), "z_min": float(zz[good].min()), "z_max": float(zz[good].max()),
-            "night": float(night.median()) if night.len() else float("nan"),
-            "afternoon": float(noon.median()) if noon.len() else float("nan"),
-            "mean": float(np.nanmean(beta))}
+                           "lapse": lapse, "ct": coast_t, "ctd": coast_td}).fill_nan(None)
+    clim = hourly.group_by(["month", "hour"]).agg(
+        pl.col("lapse").median().alias("lapse_rate"), pl.col("ct").median().alias("coast_t"),
+        pl.col("ctd").median().alias("coast_td"))
+    table = (hourly.select("time", "month", "hour").join(clim, on=["month", "hour"], how="left")
+                   .with_columns(pl.col("lapse_rate").fill_null(LAPSE_RATE_K_PER_KM).clip(clip[0], clip[1]),
+                                 pl.col("coast_t").fill_null(0.0).clip(coast_clip[0], coast_clip[1]),
+                                 pl.col("coast_td").fill_null(0.0).clip(coast_clip[0], coast_clip[1]))
+                   .select("time", "lapse_rate", "coast_t", "coast_td"))
+
+    def _part(col, hours, months=None):
+        q = clim.filter(pl.col("hour").is_in(hours))
+        if months:
+            q = q.filter(pl.col("month").is_in(months))
+        v = q[col].drop_nulls()
+        return float(v.median()) if v.len() else float("nan")
+    night, noon = [0, 1, 2, 3, 4, 5, 6], [12, 13, 14, 15, 16, 17]
+    info = {"points": int(len(sel)), "lapse": use_z, "coast_length_km": L,
+            "z_min": float(z[sel].min()) if use_z else float("nan"),
+            "z_max": float(z[sel].max()) if use_z else float("nan"),
+            "night": _part("lapse_rate", night), "afternoon": _part("lapse_rate", noon),
+            "mean": float(np.nanmean(lapse)) if use_z else float("nan"),
+            "coast_summer_afternoon": _part("coast_t", noon, [6, 7, 8]),
+            "coast_winter_night": _part("coast_t", night, [12, 1, 2])}
     return table, info
+
+
+def estimate_lapse_rate(df, dem_dir, tz_local="Europe/Madrid", min_points=8, min_spread_m=100.0,
+                        clip=(-10.0, 10.0)):
+    """The air temperature's change with height (K/km) in a loaded ERA5-Land
+    grid, by month and local hour (:func:`estimate_gradients` without the
+    coast): ``(table, info)`` with ``table`` ``time`` -> ``lapse_rate``, or
+    ``(None, reason)`` when fewer than ``min_points`` points have a height or
+    their heights span less than ``min_spread_m``."""
+    pts = (df.filter(pl.col("airTemperature").is_not_null())
+             .select(pl.col("latitude").round(1), pl.col("longitude").round(1)).unique())
+    if pts.height < min_points:
+        return None, f"{pts.height} grid points"
+    z = grid_point_elevations(dem_dir, pts["latitude"].to_numpy(), pts["longitude"].to_numpy())
+    ok = np.isfinite(z)
+    if ok.sum() < min_points or np.ptp(z[ok]) < min_spread_m:
+        return None, f"{int(ok.sum())} grid points with a height, spanning {np.ptp(z[ok]) if ok.any() else 0:.0f} m"
+    table, info = estimate_gradients(df, dem_dir, tz_local=tz_local, min_points=min_points,
+                                     min_spread_m=min_spread_m, clip=clip)
+    if table is None:
+        return None, info
+    return table.select("time", "lapse_rate"), info
 
 
 def shift_to_elevation(df_station, dz_m, lapse_rate=LAPSE_RATE_K_PER_KM,
@@ -1678,12 +1953,269 @@ def shift_to_elevation(df_station, dz_m, lapse_rate=LAPSE_RATE_K_PER_KM,
     return out.drop("_lapse") if "_lapse" in out.columns else out
 
 
+def apply_offsets(df_station, dT, dTd):
+    """A grid point's hourly series (sorted by ``time``) with its air
+    temperature moved by ``dT`` and its dew point by ``dTd`` (K, one value per
+    row), relative humidity following (:func:`offset_humidity`; unchanged
+    without a dew point)."""
+    d = df_station.sort("time")
+    dT = np.asarray(dT, float)
+    if not np.any(dT) and not np.any(dTd):
+        return d
+    t0 = d["airTemperature"].cast(pl.Float64).to_numpy()
+    cols = [pl.Series("airTemperature", t0 + dT).fill_nan(None)]
+    if "dewAirTemperature" in d.columns:
+        td0 = d["dewAirTemperature"].cast(pl.Float64).to_numpy()
+        cols.append(pl.Series("dewAirTemperature", td0 + np.asarray(dTd, float)).fill_nan(None))
+        if "relativeHumidity" in d.columns:
+            rh0 = d["relativeHumidity"].cast(pl.Float64).to_numpy()
+            with np.errstate(invalid="ignore"):
+                rh = offset_humidity(t0, td0, rh0, dT, np.asarray(dTd, float))
+            cols.append(pl.Series("relativeHumidity", rh).fill_nan(None))
+    return d.with_columns(cols)
+
+
+def _node_offsets_profiles(times, gradients, lapse_const):
+    """Hourly lapse rate (K/km), coast effect on T and Td aligned with ``times``."""
+    hours = pl.DataFrame({"time": times}) if not isinstance(times, pl.Series) else times.to_frame("time")
+    if gradients is None:
+        z = np.zeros(len(times))
+        return np.full(len(times), lapse_const), z, z
+    g = hours.join(gradients, on="time", how="left")
+    return (g["lapse_rate"].fill_null(lapse_const).to_numpy(),
+            g["coast_t"].fill_null(0.0).to_numpy(), g["coast_td"].fill_null(0.0).to_numpy())
+
+
+def _station_stretch(base, scorr, j):
+    """Grid point ``j``'s series (sorted by time) with each UTC day stretched
+    by its station correction (dew point kept at or below the air,
+    humidity following); also where each hour sits in its new day's range."""
+    from hypercadaster_ES import station_correction as sc
+    T0 = base["airTemperature"].cast(pl.Float64).to_numpy()
+    days, starts, counts = sc.day_index(base["time"].to_numpy())
+    at = np.clip(np.searchsorted(scorr["days"], days), 0, len(scorr["days"]) - 1)
+    known = scorr["days"][at] == days
+    cx = np.where(known, scorr["cx"][j][at], 0.0)
+    cn = np.where(known, scorr["cn"][j][at], 0.0)
+    filled = np.where(np.isfinite(T0), T0, np.nanmean(T0))
+    T = np.where(np.isfinite(T0), sc.stretch(filled, starts, counts, cx, cn), np.nan)
+    pos = sc.day_position(np.nan_to_num(T, nan=np.nanmean(T)), starts, counts)
+    cols = [pl.Series("airTemperature", T).fill_nan(None)]
+    if "dewAirTemperature" in base.columns:
+        td0 = base["dewAirTemperature"].cast(pl.Float64).to_numpy()
+        td = np.minimum(td0, T)
+        cols.append(pl.Series("dewAirTemperature", td).fill_nan(None))
+        if "relativeHumidity" in base.columns:
+            rh0 = base["relativeHumidity"].cast(pl.Float64).to_numpy()
+            with np.errstate(invalid="ignore"):
+                rh = offset_humidity(T0, td0, rh0, T - T0, td - td0)
+            cols.append(pl.Series("relativeHumidity", rh).fill_nan(None))
+    return base.with_columns(cols), pos
+
+
+def _station_correction(df, obs, year, node_lat, node_lon, bxy, proj_crs, area, *,
+                        margin_km=None, dem_dir=None,
+                        gradients=None, lapse_const=LAPSE_RATE_K_PER_KM, coast=None,
+                        coast_len=None, lst_rasters=(), lst_footprints=None, uhi_alpha=0.5,
+                        uhi_day_share=0.1, uhi_months=(6, 8), tz_local="Europe/Madrid",
+                        local_range_m=None, neighbourhood_m=300.0, excess_cache=None):
+    """The station correction of one year (:mod:`hypercadaster_ES.station_correction`).
+
+    The stations of ``obs`` within ``margin_km`` of the area of analysis
+    ``area`` (WGS84 ``[min_lon, min_lat, max_lon, max_lat]``; default
+    :data:`~hypercadaster_ES.station_correction.AREA_MARGIN_KM`) with a grid
+    point of ``df`` within 1.5 grid steps are modelled as the buildings are
+    (bilinear between their grid points, each brought to the station's
+    height, coast index and heat island); their daily max / min
+    errors give the daily correction kriged to the grid points
+    ``node_lat`` / ``node_lon``, and what is left at each station, on average,
+    the local offsets at the buildings ``bxy`` (m, ``proj_crs``).
+
+    Returns ``(result, note)``: ``result`` is ``None`` when there are no usable
+    stations, else a dict with ``days`` (UTC), ``cx`` / ``cn`` (nodes x days)
+    and ``dx`` / ``dn`` (per building).
+    """
+    import geopandas as gpd
+    from hypercadaster_ES import microclimate as mc
+    from hypercadaster_ES import station_correction as sc
+    local_range_m = sc.LOCAL_RANGE_M if local_range_m is None else float(local_range_m)
+    # The stations of the area of analysis (and a margin), within the grid.
+    margin_km = sc.AREA_MARGIN_KM if margin_km is None else float(margin_km)
+    a_lon_lo, a_lat_lo, a_lon_hi, a_lat_hi = (float(v) for v in area)
+    dlat = margin_km / 111.0
+    dlon = margin_km / (111.0 * max(np.cos(np.radians(0.5 * (a_lat_lo + a_lat_hi))), 0.1))
+    st = obs.stations
+    inside = ((st.geometry.y >= a_lat_lo - dlat) & (st.geometry.y <= a_lat_hi + dlat)
+              & (st.geometry.x >= a_lon_lo - dlon) & (st.geometry.x <= a_lon_hi + dlon))
+    st = st[inside].reset_index(drop=True)
+    if st.empty:
+        return None, f"no station within {margin_km:g} km of the area"
+
+    # The grid on a common time axis: one row per data cell.
+    times_pl = df["time"].unique().sort()
+    times = times_pl.to_numpy()
+    days, starts, counts = sc.day_index(times)
+    whole = counts >= 20
+    cells = (df.filter(pl.col("airTemperature").is_not_null())
+               .select(pl.col("latitude").round(1).alias("la"),
+                       pl.col("longitude").round(1).alias("lo")).unique())
+    cla, clo = cells["la"].to_numpy(), cells["lo"].to_numpy()
+    # Stations with a grid point with data within 1.5 grid steps (a cape or a
+    # shore past the last land point is modelled from the points it has, as a
+    # building there is).
+    near = np.array([np.min(np.maximum(np.abs(cla - la), np.abs(clo - lo))) <= 0.15
+                     for la, lo in zip(st.geometry.y.to_numpy(), st.geometry.x.to_numpy())]) \
+        if len(cla) else np.zeros(len(st), bool)
+    st = st[near].reset_index(drop=True)
+    if st.empty:
+        return None, "no station on the loaded grid"
+    cell_key = {(round(a, 1), round(b, 1)): i for i, (a, b) in enumerate(zip(cla, clo))}
+    series = {}
+
+    def _series(i):
+        if i not in series:
+            d = station_timeseries(df, cla[i], clo[i])
+            t = pd.DataFrame({"time": d["time"].to_numpy(),
+                              "T": d["airTemperature"].cast(pl.Float64).to_numpy()})
+            T = t.set_index("time")["T"].reindex(times).to_numpy()
+            series[i] = (T, d)
+        return series[i]
+
+    # Observations of the year on the same days.
+    d = obs.daily[obs.daily["station"].isin(st["station"])].copy()
+    d["fecha"] = pd.to_datetime(d["fecha"]).values.astype("datetime64[D]")
+    d = d[(d["fecha"] >= days[0]) & (d["fecha"] <= days[-1])]
+    ox = d.pivot_table(index="station", columns="fecha", values="tmax").reindex(
+        index=st["station"], columns=days).to_numpy(float)
+    on = d.pivot_table(index="station", columns="fecha", values="tmin").reindex(
+        index=st["station"], columns=days).to_numpy(float)
+    ox[:, ~whole] = np.nan
+    on[:, ~whole] = np.nan
+    enough = (np.isfinite(ox).sum(axis=1) >= sc.MIN_STATION_DAYS) & \
+             (np.isfinite(on).sum(axis=1) >= sc.MIN_STATION_DAYS)
+    st, ox, on = st[enough].reset_index(drop=True), ox[enough], on[enough]
+    if st.empty:
+        return None, "no station with enough days"
+
+    # Each station's grid points and weights (as a building's).
+    slat, slon = st.geometry.y.to_numpy(), st.geometry.x.to_numpy()
+    corners, cw = [], []
+    for la, lo in zip(slat, slon):
+        i0, j0 = int(np.floor(round(la * 10, 6))), int(np.floor(round(lo * 10, 6)))
+        fy, fx = la * 10 - i0, lo * 10 - j0
+        ks, ws = [], []
+        for di, dj, w in ((0, 0, (1 - fy) * (1 - fx)), (0, 1, (1 - fy) * fx),
+                          (1, 0, fy * (1 - fx)), (1, 1, fy * fx)):
+            k = cell_key.get((round((i0 + di) / 10, 1), round((j0 + dj) / 10, 1)))
+            if k is not None and w > 0:
+                ks.append(k)
+                ws.append(w)
+        if not ks:
+            k = int(np.argmin(_haversine_km(la, lo, cla, clo)))
+            ks, ws = [k], [1.0]
+        ws = np.asarray(ws) / np.sum(ws)
+        corners.append(np.asarray(ks))
+        cw.append(ws)
+    used = np.unique(np.concatenate(corners))
+
+    # Offsets of each station from each of its grid points.
+    pts = gpd.GeoSeries(gpd.points_from_xy(slon, slat), crs="EPSG:4326").to_crs(proj_crs)
+    sxy = np.column_stack([pts.x.to_numpy(), pts.y.to_numpy()])
+    z_cell = np.full(len(cla), np.nan)
+    if dem_dir:
+        z_cell[used] = grid_point_elevations(dem_dir, cla[used], clo[used])
+    alt = pd.to_numeric(st["altitud"], errors="coerce").to_numpy(float)
+    c_cell = np.zeros(len(cla))
+    c_st = np.zeros(len(st))
+    if coast is not None and coast_len:
+        cp = gpd.GeoSeries(gpd.points_from_xy(clo[used], cla[used]), crs="EPSG:4326").to_crs(proj_crs)
+        c_cell[used] = mc.coast_index(mc.coast_distance(coast, cp.x.to_numpy(), cp.y.to_numpy()),
+                                      coast_len)
+        c_st = mc.coast_index(mc.coast_distance(coast, sxy[:, 0], sxy[:, 1]), coast_len)
+    u_st = np.zeros(len(st))
+    if lst_rasters:
+        cache = excess_cache if excess_cache is not None else {}
+        todo = [s for s in st["station"] if s not in cache]
+        if todo:
+            sub = st.set_index("station").loc[todo]
+            buf = gpd.GeoSeries(gpd.points_from_xy(sub.geometry.x, sub.geometry.y),
+                                crs="EPSG:4326").to_crs(proj_crs).buffer(neighbourhood_m)
+            exc = np.full(len(todo), np.nan)
+            for path in lst_rasters:
+                e, _ = mc.night_lst_excess(buf, path, dem_dir=dem_dir, coast=coast,
+                                           coast_length_km=coast_len or 10.0,
+                                           elevation=pd.to_numeric(sub["altitud"], errors="coerce").to_numpy(float),
+                                           footprints=lst_footprints)
+                if e is not None:
+                    take = ~np.isfinite(exc) & np.isfinite(e)
+                    exc[take] = e[take]
+            cache.update(dict(zip(todo, exc)))
+        u_st = uhi_alpha * np.clip(np.nan_to_num(np.array([cache[s] for s in st["station"]])), 0, None)
+    lap, ct, _ = _node_offsets_profiles(times_pl, gradients, lapse_const)
+    G = {}
+    for k in used:
+        T, dser = _series(k)
+        if np.any(u_st > 0):
+            g, _ = mc.urban_profile(dser, tz_local, months=uhi_months, day_share=uhi_day_share)
+            G[k] = pd.Series(g, index=dser["time"].to_numpy()).reindex(times).fillna(0.0).to_numpy()
+        else:
+            G[k] = np.zeros(len(times))
+
+    def _model(shifted):
+        out = np.zeros((len(st), len(times)))
+        for s, (ks, ws) in enumerate(zip(corners, cw)):
+            for k, w in zip(ks, ws):
+                dz = alt[s] - z_cell[k] if np.isfinite(alt[s]) and np.isfinite(z_cell[k]) else 0.0
+                out[s] += w * (shifted[k] + dz / 1000.0 * lap + (c_st[s] - c_cell[k]) * ct + u_st[s] * G[k])
+        return out
+
+    raw = {k: _series(k)[0] for k in used}
+    mx, mn = sc.daily_extremes(_model(raw), starts)
+    rx, rn = ox - mx, on - mn
+    months = pd.DatetimeIndex(days).month.to_numpy()
+    fit = sc.fit_daily(sxy, rx, rn, months)
+
+    # The daily corrections at the grid points (the buildings' and the stations').
+    def _xy(la, lo):
+        p = gpd.GeoSeries(gpd.points_from_xy(lo, la), crs="EPSG:4326").to_crs(proj_crs)
+        return np.column_stack([p.x.to_numpy(), p.y.to_numpy()])
+    cx_used, cn_used = sc.daily_at(fit, _xy(cla[used], clo[used]))
+    fixed = {}
+    for j, k in enumerate(used):
+        T = raw[k]
+        fixed[k] = sc.stretch(np.nan_to_num(T, nan=np.nanmean(T)), starts, counts, cx_used[j], cn_used[j])
+    fx_, fn_ = sc.daily_extremes(_model(fixed), starts)
+    ax, an = ox - fx_, on - fn_
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        dx_st = np.nanmean(np.where(np.abs(ax) <= sc.MAX_DAILY_ERROR_K, ax, np.nan), axis=1)
+        dn_st = np.nanmean(np.where(np.abs(an) <= sc.MAX_DAILY_ERROR_K, an, np.nan), axis=1)
+    dx_b, dn_b = sc.local_offsets(sxy, dx_st, dn_st, bxy, range_m=local_range_m)
+    cx, cn = sc.daily_at(fit, _xy(np.asarray(node_lat), np.asarray(node_lon)))
+
+    def _rmse(e):
+        e = e[np.isfinite(e) & (np.abs(e) <= sc.MAX_DAILY_ERROR_K)]
+        return float(np.sqrt(np.mean(e ** 2))) if len(e) else np.nan
+    srcs = ", ".join(f"{n} {s}" for s, n in st["source"].value_counts().items())
+    note = (f"stations: {len(st)} ({srcs}); daily max {np.mean(fit.mu_x):+.1f} K, min "
+            f"{np.mean(fit.mu_n):+.1f} K on average; anomalies kriged over "
+            f"{fit.vg_x['range_m'] / 1000:.0f} / {fit.vg_n['range_m'] / 1000:.0f} km (max / min); "
+            f"daily error at the stations {_rmse(rx):.1f} -> {_rmse(ax):.1f} K (max), "
+            f"{_rmse(rn):.1f} -> {_rmse(an):.1f} K (min); local offsets within "
+            f"{local_range_m / 1000:g} km up to {np.nanmax(np.abs(np.r_[dx_st, dn_st])):.1f} K")
+    return {"days": days, "cx": cx, "cn": cn, "dx": dx_b, "dn": dn_b, "fit": fit,
+            "stations": st["station"].to_numpy(), "local_x": dx_st, "local_n": dn_st}, note
+
+
 def join_weather(gdf, era5_dir, years=5, indicators=None, hdd_base=18.0,
                  cdd_base=21.0, search_deg=0.6, tz_local="Europe/Madrid",
                  update=False, mode="averaged", bbox=None,
                  use_point_location=False, interpolation="bilinear", dem_dir=None,
                  elevation_column="elevation", lapse_rate="grid",
-                 elevation_step_m=50.0, verbose=True):
+                 elevation_step_m=50.0, census_dir=None, sea=True, lst_rasters=None,
+                 uhi_alpha=None, uhi_day_share=None, uhi_months=(6, 8), lst_footprints=None,
+                 coast_step=0.1, uhi_step_k=0.25, stations=None, station_margin_km=None,
+                 station_local_range_m=None, station_step_k=0.25, verbose=True):
     """Join annually-aggregated ERA5-Land climate indicators onto every building.
 
     For each requested calendar year the ERA5-Land grid covering the buildings'
@@ -1714,9 +2246,41 @@ def join_weather(gdf, era5_dir, years=5, indicators=None, hdd_base=18.0,
     own orography; :func:`grid_point_elevations`), dew point and humidity
     accordingly (:func:`shift_to_elevation`), and the indicators recomputed from
     it — not shifted afterwards, as counts above a threshold do not move
-    linearly. To keep this cheap, each point's indicators are computed every
-    ``elevation_step_m`` over the height differences its buildings need, and
-    interpolated linearly in between. Without elevations or DEM, no correction.
+    linearly. Without elevations or DEM, no correction.
+
+    **Sea.** With ``census_dir`` (and ``sea``), the coastline of the area
+    (:func:`hypercadaster_ES.microclimate.coastline`) gives every point and
+    building a coast index ``exp(-d / L)``; the coast effect on the air
+    temperature and the dew point, by month and local hour, is estimated from
+    the grid in the same regression as the lapse rate
+    (:func:`estimate_gradients`), and each point is shifted by it times the
+    building's coast index minus its own.
+
+    **City.** With ``lst_rasters`` (the MODIS fusion rasters,
+    ``*_lstfusion.tif``), each building's night LST excess over the same place
+    without buildings (:func:`hypercadaster_ES.microclimate.night_lst_excess`,
+    added as ``rs__lst_night_excess``) times ``uhi_alpha`` is the night urban
+    heat island of its air (never negative), scaled day by day with the
+    Theeuwes et al. (2017) weather factor and kept at ``uhi_day_share`` by day
+    (:func:`hypercadaster_ES.microclimate.urban_profile`); its mean over the
+    nights is added as ``we__urban_heat_island_night_{year}``.
+
+    **Stations.** With ``stations`` (weather stations and their daily max / min,
+    :func:`hypercadaster_ES.station_correction.load_observations`), the model is
+    aligned to them (:mod:`hypercadaster_ES.station_correction`): the stations of
+    the area of analysis (and ``station_margin_km`` around it); each day, their
+    errors in the daily max and min (modelled at each station as a
+    building there would be) give a correction kriged to the grid points — the
+    day's network mean plus the kriged anomalies — that stretches each point's
+    day (its minimum moved by one, its maximum by the other); then what each
+    station still differs by on average is added to the buildings around it,
+    fading over ``station_local_range_m`` (default 1.5 km).
+
+    The three offsets move each point's hourly series before its indicators
+    are computed; to keep it cheap they are computed on a lattice of
+    ``elevation_step_m`` x ``coast_step`` x ``uhi_step_k`` over the
+    combinations the point's buildings need, all at once
+    (:func:`variant_statistics`), and interpolated multilinearly in between.
 
     The statistics are computed once per grid point, so the cost does not
     depend on the number of buildings and this scales to city-sized frames.
@@ -1733,7 +2297,8 @@ def join_weather(gdf, era5_dir, years=5, indicators=None, hdd_base=18.0,
         Number of most-recent complete calendar years, or an explicit list of
         years. See :func:`_resolve_weather_years`.
     indicators : sequence[str], optional
-        Subset of the indicator stems to keep (see :data:`WEATHER_INDICATORS`;
+        Subset of the indicator stems to keep (see :data:`WEATHER_INDICATORS`,
+        and :data:`STATION_INDICATORS` for the station-style ones, only on request;
         both stems and statistic keys are accepted). Default: all.
     hdd_base, cdd_base : float, default 18.0 / 21.0
         Base temperatures (C) for the heating/cooling degree-day sums.
@@ -1769,7 +2334,41 @@ def join_weather(gdf, era5_dir, years=5, indicators=None, hdd_base=18.0,
         :data:`LAPSE_RATE_K_PER_KM`); a number uses it for every hour. The dew
         point changes by :data:`DEW_POINT_LAPSE_RATE_K_PER_KM`.
     elevation_step_m : float, default 50
-        Height step of the per-point indicator tables (50 m = 0.33 K).
+        Height step of the per-point indicator lattice (50 m ~ 0.2-0.3 K).
+    census_dir : str, optional
+        Census tracts directory (``utils.census_tracts_dir_(wd)``), for the
+        coastline; ``None``: no sea correction.
+    sea : bool, default True
+        Apply the sea correction (with ``census_dir`` and a grid).
+    lst_rasters : str | sequence[str], optional
+        MODIS fusion rasters (``remote_sensing.lst_fusion_paths``) for the urban
+        heat island; a building takes the first one that covers it. ``None``:
+        no urban correction.
+    uhi_alpha : float, optional
+        Air heat island per kelvin of night LST excess
+        (default :data:`hypercadaster_ES.microclimate.UHI_ALPHA`, 0.5).
+    uhi_day_share : float, optional
+        Share of it while the sun is up (default ``UHI_DAY_SHARE``, 0.1).
+    uhi_months : (int, int), default (6, 8)
+        Months of the night LST (the season the weather factor is relative to).
+    lst_footprints : geopandas.GeoSeries, optional
+        Building footprints of the urban regression when ``gdf`` is not the
+        buildings themselves (e.g. weather stations' surroundings).
+    coast_step, uhi_step_k : float, default 0.1 / 0.25
+        Lattice steps of the coast index and the heat island (K).
+    stations : station_correction.StationObservations, optional
+        Weather stations to align the model to (above); only those of the area
+        of analysis are used (``bbox``, else the buildings' extent, widened by
+        ``station_margin_km``). ``None``: no station correction.
+    station_margin_km : float, optional
+        Margin around the area of analysis for its stations (default
+        :data:`hypercadaster_ES.station_correction.AREA_MARGIN_KM`, 10 km).
+    station_local_range_m : float, optional
+        Distance over which a station's remaining offset fades
+        (default :data:`hypercadaster_ES.station_correction.LOCAL_RANGE_M`); 0:
+        no local offsets.
+    station_step_k : float, default 0.25
+        Lattice step of the local offsets (K).
     use_point_location : bool, default False
         When ``True`` (recommended for a **single municipality**) download only
         the single ERA5-Land point nearest the municipality centroid via the
@@ -1810,7 +2409,7 @@ def join_weather(gdf, era5_dir, years=5, indicators=None, hdd_base=18.0,
         keep = list(WEATHER_INDICATORS.items())
     else:
         wanted = set(indicators)
-        keep = [(k, v) for k, v in WEATHER_INDICATORS.items()
+        keep = [(k, v) for k, v in {**WEATHER_INDICATORS, **STATION_INDICATORS}.items()
                 if v in wanted or k in wanted]
         if not keep:
             log(f"none of the requested indicators {sorted(wanted)} are known; "
@@ -1848,14 +2447,34 @@ def join_weather(gdf, era5_dir, years=5, indicators=None, hdd_base=18.0,
         load_lat = [float(np.nanmin(blat)) - search_deg, float(np.nanmax(blat)) + search_deg]
         load_lon = [float(np.nanmin(blon)) - search_deg, float(np.nanmax(blon)) + search_deg]
         point_mode = use_point_location
+    # The area of analysis (WGS84), for its weather stations.
+    if bbox is not None:
+        area = [min(lon_lo, lon_hi), min(lat_lo, lat_hi), max(lon_lo, lon_hi), max(lat_lo, lat_hi)]
+    else:
+        area = [float(np.nanmin(blon)), float(np.nanmin(blat)),
+                float(np.nanmax(blon)), float(np.nanmax(blat))]
 
-    gdf = gdf.copy()
+    from hypercadaster_ES import microclimate as mc
+    uhi_alpha = mc.UHI_ALPHA if uhi_alpha is None else float(uhi_alpha)
+    uhi_day_share = mc.UHI_DAY_SHARE if uhi_day_share is None else float(uhi_day_share)
+    gdf = gdf.copy(deep=False)
+    # Products of an earlier run, recomputed here (or no longer applicable).
+    gdf = gdf.drop(columns=[c for c in gdf.columns if c == "rs__lst_night_excess"
+                            or str(c).startswith(f"{WEATHER_PREFIX}urban_heat_island_night_")])
     # The buildings' ground elevation (m), for the lapse-rate correction.
     b_elev = None
     if dem_dir and elevation_column in gdf.columns:
         b_elev = pd.to_numeric(gdf[elevation_column], errors="coerce").to_numpy(dtype=float)
         if not np.isfinite(b_elev).any():
             b_elev = None
+    # Projected centroids, for the distance to the coast.
+    proj_crs = gdf.crs if (gdf.crs is not None and gdf.crs.is_projected) else cent.estimate_utm_crs()
+    pc = cent.to_crs(proj_crs)
+    bx, by = pc.x.to_numpy(), pc.y.to_numpy()
+    lst_rasters = [lst_rasters] if isinstance(lst_rasters, (str, os.PathLike)) else list(lst_rasters or [])
+    lst_rasters = [p for p in lst_rasters if p]
+    coast_cache, urban_excess, rs_prefix = {}, None, "rs__"
+    station_excess = {}
 
     for year in year_list:
         ym_range = [dt.datetime(int(year), 1, 1), dt.datetime(int(year), 12, 31)]
@@ -1959,75 +2578,215 @@ def join_weather(gdf, era5_dir, years=5, indicators=None, hdd_base=18.0,
         tot = weights.sum(axis=1, keepdims=True)
         weights = np.divide(weights, tot, out=np.zeros_like(weights), where=tot > 0)
 
-        # Statistics of every grid point in use, then the weighted sums.
+        # Grid points in use; each one brought to each of its buildings.
         used = weights > 0
         nodes = np.unique(codes[used])
         idx = np.searchsorted(nodes, codes)
         idx[~used] = 0
-        # Each point brought to each building's height (when known).
-        dz, lapse_used, lapse_note = None, LAPSE_RATE_K_PER_KM, ""
+        nlat, nlon = (zip(*[_decode(c) for c in nodes.tolist()]) if len(nodes) else ((), ()))
+        nlat, nlon = np.asarray(nlat, float), np.asarray(nlon, float)
+        grid = df.select(pl.col("latitude").round(1), pl.col("longitude").round(1)).unique().height > 1
+
+        # Elevation: building minus the point's cell-mean terrain.
+        dz = np.zeros(codes.shape)
         if dem_dir and b_elev is not None and len(nodes):
-            nlat, nlon = zip(*[_decode(c) for c in nodes.tolist()])
             z_node = grid_point_elevations(dem_dir, nlat, nlon)
             dz = b_elev[:, None] - z_node[idx]
             dz[~used | ~np.isfinite(dz)] = 0.0
-            if not np.any(dz != 0):
-                dz = None
-        if dz is not None:
-            if isinstance(lapse_rate, str) and lapse_rate == "grid":
-                table, info = estimate_lapse_rate(df, dem_dir, tz_local=tz_local)
-                if table is not None:
-                    lapse_used = table
-                    lapse_note = (f"; lapse rate from {info['points']} ERA5-Land grid points "
+
+        # Sea: the coastline of the loaded grid's extent.
+        coast = None
+        if sea and census_dir and grid:
+            bounds = [float(df["longitude"].min()), float(df["latitude"].min()),
+                      float(df["longitude"].max()), float(df["latitude"].max())]
+            key = tuple(round(v, 1) for v in bounds)
+            if key not in coast_cache:
+                try:
+                    coast_cache[key] = mc.coastline(census_dir, bounds, *mc.sea_points(df), crs=proj_crs)
+                except Exception as e:  # noqa: BLE001 - the sea term is an extra
+                    log(f"{year}: no coastline ({type(e).__name__}: {e})")
+                    coast_cache[key] = None
+            coast = coast_cache[key]
+
+        def _node_distance(la, lo):
+            p = gpd.GeoSeries(gpd.points_from_xy(lo, la), crs="EPSG:4326").to_crs(proj_crs)
+            return mc.coast_distance(coast, p.x.to_numpy(), p.y.to_numpy())
+
+        # Hourly gradients from the grid: lapse rate and coast effect.
+        gradients, info, lapse_note, sea_note = None, None, "", ""
+        want_lapse = bool(np.any(dz != 0))
+        if grid and (want_lapse or coast is not None):
+            gradients, info = estimate_gradients(
+                df, dem_dir if want_lapse else None,
+                coast_distance=_node_distance if coast is not None else None, tz_local=tz_local)
+            if gradients is None:
+                lapse_note = f"lapse rate {LAPSE_RATE_K_PER_KM} K/km (grid: {info})" if want_lapse else ""
+            else:
+                if want_lapse and info["lapse"]:
+                    lapse_note = (f"lapse rate from {info['points']} ERA5-Land grid points "
                                   f"({info['z_min']:.0f}-{info['z_max']:.0f} m): night "
                                   f"{info['night']:+.1f}, afternoon {info['afternoon']:+.1f} K/km")
-                else:
-                    lapse_note = f"; lapse rate {LAPSE_RATE_K_PER_KM} K/km (grid: {info})"
-            else:
-                lapse_used = float(lapse_rate)
-                lapse_note = f"; lapse rate {lapse_used:+.1f} K/km"
-        if dz is None:
-            node_stats = [_stats_for(*_decode(c)) for c in nodes.tolist()]
-            per_node = {stat_key: np.array([np.nan if st.get(stat_key) is None
-                                            else float(st.get(stat_key)) for st in node_stats]
-                                           or [np.nan])[idx]
-                        for stat_key, _ in keep}
-        else:
-            per_node = {stat_key: np.full(codes.shape, np.nan) for stat_key, _ in keep}
-            for j, c in enumerate(nodes.tolist()):
-                at = (idx == j) & used
-                if not at.any():
+                elif want_lapse:
+                    lapse_note = f"lapse rate {LAPSE_RATE_K_PER_KM} K/km (grid too flat)"
+                if info["coast_length_km"] is not None:
+                    sea_note = (f"sea effect decaying over {info['coast_length_km']:g} km, on the shore: "
+                                f"summer afternoons {info['coast_summer_afternoon']:+.1f} K, "
+                                f"winter nights {info['coast_winter_night']:+.1f} K")
+        elif want_lapse:
+            lapse_note = f"lapse rate {LAPSE_RATE_K_PER_KM} K/km"
+        lapse_const = LAPSE_RATE_K_PER_KM
+        if not (isinstance(lapse_rate, str) and lapse_rate == "grid"):
+            lapse_const = float(lapse_rate)
+            if gradients is not None:
+                gradients = gradients.with_columns(pl.lit(lapse_const).alias("lapse_rate"))
+            lapse_note = f"lapse rate {lapse_const:+.1f} K/km" if want_lapse else ""
+        coast_len = info["coast_length_km"] if gradients is not None else None
+        dc = np.zeros(codes.shape)
+        if coast_len is not None and len(nodes):
+            c_node = mc.coast_index(_node_distance(nlat, nlon), coast_len)
+            c_bldg = mc.coast_index(mc.coast_distance(coast, bx, by), coast_len)
+            dc = c_bldg[:, None] - c_node[idx]
+            dc[~used] = 0.0
+            if not np.any(np.abs(dc) >= 0.01):
+                sea_note = ""         # too far from the sea to matter here
+        notes = [lapse_note, sea_note]
+
+        # City: each building's night surface excess, once (all years).
+        if lst_rasters and urban_excess is None:
+            urban_excess = np.full(n, np.nan)
+            for path in lst_rasters:
+                exc, info_u = mc.night_lst_excess(
+                    gdf.geometry, path, dem_dir=dem_dir, coast=coast,
+                    coast_length_km=coast_len or 10.0, elevation=b_elev,
+                    footprints=lst_footprints)
+                if exc is None:
+                    log(f"urban heat island: {os.path.basename(path)} skipped ({info_u})")
                     continue
-                d = dz[at]
-                lo = np.floor(d.min() / elevation_step_m) * elevation_step_m
-                hi = np.ceil(d.max() / elevation_step_m) * elevation_step_m
-                levels = np.arange(lo, hi + elevation_step_m / 2, elevation_step_m)
-                if not len(levels):
-                    levels = np.array([0.0])
-                base = station_timeseries(df, *_decode(c))
-                tables = [weather_statistics(shift_to_elevation(base, lev, lapse_used),
-                                             hdd_base=hdd_base, cdd_base=cdd_base, tz_local=tz_local)
-                          for lev in levels]
+                take = ~np.isfinite(urban_excess) & np.isfinite(exc)
+                urban_excess[take] = exc[take]
+                log(f"urban heat island: {os.path.basename(path)}: night LST "
+                    f"{info_u['per_built_share']:+.1f} K per unit of footprint share, "
+                    f"{info_u['per_ndvi']:+.1f} K per unit of NDVI (R² {info_u['r2']:.2f}, "
+                    f"{info_u['blocks']} blocks of 100 m); dense blocks "
+                    f"{info_u['dense_blocks']:+.1f} K over open land")
+            if np.isfinite(urban_excess).any():
+                gdf[f"{rs_prefix}lst_night_excess"] = urban_excess
+        # ERA5-Land is the open-land reference: no building is cooler than it.
+        u_b = (uhi_alpha * np.clip(np.nan_to_num(urban_excess), 0.0, None)
+               if urban_excess is not None else np.zeros(n))
+        urban = bool(np.any(u_b != 0))
+        if urban:
+            notes.append(f"urban heat island {uhi_alpha:g} x the night LST excess "
+                         f"(buildings {np.percentile(u_b[finite], 50):.1f} K median, "
+                         f"{np.percentile(u_b[finite], 95):.1f} K at the 95th percentile)")
+
+        # Stations: a daily correction per point, local offsets per building.
+        scorr = None
+        if stations is not None and len(stations) and len(nodes):
+            try:
+                scorr, s_note = _station_correction(
+                    df, stations, int(year), nlat, nlon, np.column_stack([bx, by]), proj_crs,
+                    area, margin_km=station_margin_km, dem_dir=dem_dir, gradients=gradients, lapse_const=lapse_const, coast=coast,
+                    coast_len=coast_len, lst_rasters=lst_rasters,
+                    lst_footprints=lst_footprints if lst_footprints is not None else gdf.geometry,
+                    uhi_alpha=uhi_alpha, uhi_day_share=uhi_day_share, uhi_months=uhi_months,
+                    tz_local=tz_local, local_range_m=station_local_range_m,
+                    excess_cache=station_excess)
+            except Exception as e:  # noqa: BLE001 - the station correction is an extra
+                scorr, s_note = None, f"failed ({type(e).__name__}: {e})"
+            notes.append(s_note if scorr is not None else f"no station correction ({s_note})")
+        local = scorr is not None and bool(np.any(scorr["dx"] != 0) or np.any(scorr["dn"] != 0))
+
+        # Per point: the indicators of its buildings' (height, coast, city,
+        # station) offsets on a lattice, multilinear in between.
+        steps = np.array([elevation_step_m, coast_step, uhi_step_k]
+                         + ([station_step_k] * 2 if local else []), float)
+        per_node = {stat_key: np.full(codes.shape, np.nan) for stat_key, _ in keep}
+        uhi_night = np.zeros(codes.shape)
+        n_variants = 0
+        for j, c in enumerate(nodes.tolist()):
+            at = (idx == j) & used
+            if not at.any():
+                continue
+            rows_at = np.nonzero(at)[0]
+            P = np.column_stack([dz[at], dc[at], u_b[rows_at]]
+                                + ([scorr["dx"][rows_at], scorr["dn"][rows_at]] if local else []))
+            q = P / steps
+            i0 = np.floor(np.round(q, 9))
+            f = q - i0
+            corners, wts = [], []
+            for bits in np.ndindex(*([2] * len(steps))):
+                bit = np.array(bits)
+                corners.append(i0 + bit)
+                wts.append(np.prod(np.where(bit == 1, f, 1.0 - f), axis=1))
+            corners, wts = np.concatenate(corners), np.concatenate(wts)
+            m = len(P)
+            live = wts > 1e-12
+            lattice, inv = np.unique(corners[live], axis=0, return_inverse=True)
+            K = lattice * steps
+            base = station_timeseries(df, *_decode(c)).sort("time")
+            hours = base.select("time")
+            if urban:
+                G, night = mc.urban_profile(base, tz_local, months=uhi_months, day_share=uhi_day_share)
+            else:
+                G, night = np.zeros(base.height), np.zeros(base.height, bool)
+            pos = None
+            if scorr is not None:
+                base, pos = _station_stretch(base, scorr, j)
+            if gradients is not None:
+                g = hours.join(gradients, on="time", how="left")
+                lap = g["lapse_rate"].fill_null(lapse_const).to_numpy()
+                ct = g["coast_t"].fill_null(0.0).to_numpy()
+                ctd = g["coast_td"].fill_null(0.0).to_numpy()
+            else:
+                lap = np.full(base.height, lapse_const)
+                ct = ctd = np.zeros(base.height)
+            stats = {}
+            for a in range(0, len(K), 1024):
+                Kc = K[a:a + 1024]
+                dT = Kc[:, :1] / 1000.0 * lap + Kc[:, 1:2] * ct + Kc[:, 2:3] * G
+                if local:
+                    dT = dT + Kc[:, 3:4] * pos + Kc[:, 4:5] * (1.0 - pos)
+                dTd = Kc[:, :1] / 1000.0 * DEW_POINT_LAPSE_RATE_K_PER_KM + Kc[:, 1:2] * ctd
+                part = variant_statistics(base, dT, dTd, hdd_base=hdd_base, cdd_base=cdd_base,
+                                          tz_local=tz_local)
+                if part is None:      # gaps in the series: one variant at a time
+                    tabs = [weather_statistics(apply_offsets(base, dT[i], dTd[i]), hdd_base=hdd_base,
+                                               cdd_base=cdd_base, tz_local=tz_local)
+                            for i in range(len(Kc))]
+                    part = {stat_key: np.array([np.nan if t.get(stat_key) is None
+                                                else float(t.get(stat_key)) for t in tabs])
+                            for stat_key, _ in keep}
                 for stat_key, _ in keep:
-                    ys = np.array([np.nan if t.get(stat_key) is None else float(t.get(stat_key))
-                                   for t in tables])
-                    if len(levels) == 1 or not np.isfinite(ys).all():
-                        per_node[stat_key][at] = ys[0] if len(levels) == 1 else np.nan
-                    else:
-                        per_node[stat_key][at] = np.interp(d, levels, ys)
-        for stat_key, stem in keep:
-            vals = per_node[stat_key]
+                    stats.setdefault(stat_key, []).append(
+                        np.asarray(part.get(stat_key, np.full(len(Kc), np.nan)), float))
+            n_variants += len(K)
+            for stat_key, _ in keep:
+                v = np.concatenate(stats[stat_key])
+                vals = np.zeros(len(corners))
+                vals[live] = v[inv.ravel()]
+                w8 = np.where(live, wts, 0.0)
+                per_node[stat_key][at] = (vals * w8).reshape(-1, m).sum(axis=0)
+            if urban and night.any():
+                uhi_night[at] = u_b[rows_at] * float(G[night].mean())
+
+        def _blend(vals):
             w = np.where(used & np.isfinite(vals), weights, 0.0)
             wsum = w.sum(axis=1)
             out = np.full(n, np.nan)
             ok = wsum > 0
             out[ok] = (np.nan_to_num(vals[ok]) * w[ok]).sum(axis=1) / wsum[ok]
-            gdf[f"{WEATHER_PREFIX}{stem}_{year}"] = out
-        uniq = nodes
-        log(f"{year}: added {len(keep)} indicators ({len(uniq)} grid points, {interpolation}"
-            + (f", corrected to the buildings' elevation: height differences "
-               f"{np.nanmin(dz[used]):.0f} to {np.nanmax(dz[used]):.0f} m{lapse_note}"
-               if dz is not None else "")
-            + ")")
+            return out
+        added = {f"{WEATHER_PREFIX}{stem}_{year}": _blend(per_node[stat_key])
+                 for stat_key, stem in keep}
+        if urban:
+            added[f"{WEATHER_PREFIX}urban_heat_island_night_{year}"] = _blend(uhi_night)
+        gdf = utils.add_columns(gdf, added)
+        moved = used & (dz != 0)
+        log(f"{year}: added {len(keep)} indicators ({len(nodes)} grid points, {interpolation}"
+            + (f"; height differences {np.min(dz[moved]):.0f} to {np.max(dz[moved]):.0f} m"
+               if moved.any() else "")
+            + "".join(f"; {x}" for x in notes if x)
+            + f"; {n_variants} series)")
 
     return gdf

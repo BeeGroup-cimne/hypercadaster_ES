@@ -18,8 +18,10 @@ What is aggregated is set in a YAML file (default: the packaged
   **pixels**, not from the buildings, after interpolating the pixels with no
   clear observation (:func:`hypercadaster_ES.remote_sensing.fill_gaps`), so
   every cell gets a value, with or without buildings.
-- **tessellations**, **cells** and **qgis**: the grids, which cells to keep,
-  and the maps of the QGIS project.
+- **aggregations**, **cells** and **qgis**: the geographical aggregations
+  (``buildings``, square grids ``grid_{size}m``, H3 hexagons ``h3_{size}m`` /
+  ``h3_r{resolution}``; :func:`parse_aggregations`), which cells to keep, and
+  the maps of the QGIS project.
 
 Cell ids are absolute: ``"{floor(x/size)}_{floor(y/size)}"`` in the frame's
 metric CRS for the grid and the H3 index for hexagons, so the building and
@@ -454,9 +456,71 @@ def _interpolate_cells(x, y, values, known):
     return v
 
 
+#: The geographical aggregations when neither the call nor the config sets them.
+DEFAULT_AGGREGATIONS = ("buildings", "grid_100m", "h3_100m")
+
+
+def h3_resolution_for(size_m):
+    """The H3 resolution whose average hexagon is closest (in ratio) to a square
+    of side ``size_m``: 50 m -> 11 (~46 m), 100 m -> 10 (~123 m), 500 m -> 9
+    (~325 m), 1 km -> 8 (~859 m)."""
+    import h3
+    sides = {r: h3.average_hexagon_area(r, unit="m^2") ** 0.5 for r in range(0, 16)}
+    return min(sides, key=lambda r: abs(np.log(sides[r] / float(size_m))))
+
+
+def parse_aggregations(aggregations):
+    """Normalise the geographical aggregations to
+    ``[{"type": "buildings" | "grid" | "h3", "name", "cell_size_m" | "resolution"}]``.
+
+    Each item is a string or a dict:
+
+    - ``"buildings"``: the footprints themselves (the config's ``building_layer``);
+    - ``"grid_100m"``, ``"grid_500m"``, ``"grid_1km"``: square cells of that side;
+    - ``"h3_100m"``, ``"h3_50m"``: H3 hexagons of the resolution closest to that
+      size (:func:`h3_resolution_for`); ``"h3_r10"``: an explicit resolution;
+    - ``{"type": "grid", "cell_size_m": 250, "name": ...}`` /
+      ``{"type": "h3", "resolution": 9}``: as the config's entries.
+    """
+    out = []
+    for a in aggregations:
+        if isinstance(a, dict):
+            t = dict(a)
+            t.setdefault("type", "grid")
+            if t["type"] == "grid":
+                t.setdefault("name", f"grid_{float(t.get('cell_size_m', 100)):g}m")
+            elif t["type"] == "h3":
+                if "resolution" not in t and "size_m" in t:
+                    t["resolution"] = h3_resolution_for(t["size_m"])
+                t.setdefault("name", f"h3_r{int(t.get('resolution', 10))}")
+            else:
+                t.setdefault("name", t["type"])
+            out.append(t)
+            continue
+        a = str(a).strip().lower()
+        if a == "buildings":
+            out.append({"type": "buildings", "name": "buildings"})
+            continue
+        m = re.fullmatch(r"(grid|h3)_(\d+(?:\.\d+)?)(m|km)", a)
+        if m:
+            size = float(m.group(2)) * (1000.0 if m.group(3) == "km" else 1.0)
+            if m.group(1) == "grid":
+                out.append({"type": "grid", "name": a, "cell_size_m": size})
+            else:
+                out.append({"type": "h3", "name": a, "size_m": size})
+            continue
+        m = re.fullmatch(r"h3_r(\d+)", a)
+        if m:
+            out.append({"type": "h3", "name": a, "resolution": int(m.group(1))})
+            continue
+        raise ValueError(f"unknown aggregation {a!r}: use 'buildings', 'grid_<size>m', "
+                         f"'h3_<size>m' or 'h3_r<resolution>'")
+    return out
+
+
 def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
                          satellite_label=None, qgis_python=None, verbose=True,
-                         extra_rasters=None, area=None):
+                         extra_rasters=None, area=None, aggregations=None):
     """Aggregate ``gdf`` (and the satellite rasters) per the config onto the
     configured grids, write ``{out_dir}/{name}.gpkg`` and, when PyQGIS is
     available, ``{out_dir}/{name}.qgz``.
@@ -493,6 +557,11 @@ def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
         inside and the whole raster is kept.
     satellite_label : str, optional
         Text for the satellite group of the project (e.g. "summer 2025").
+    aggregations : sequence, optional
+        The geographical aggregations, e.g. ``["buildings", "grid_100m",
+        "grid_500m", "h3_50m"]`` (:func:`parse_aggregations`); default the
+        config's ``aggregations``, else :data:`DEFAULT_AGGREGATIONS`
+        (buildings, a 100 m grid and ~100 m H3 hexagons).
     qgis_python : str, optional
         Python interpreter with PyQGIS (default: ``$HC_QGIS_PYTHON`` or
         ``python3``).
@@ -567,8 +636,12 @@ def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
 
     layers = {}
     cells_mode = cfg.get("cells", "all")
-    for tcfg in cfg.get("tessellations") or []:
-        if not tcfg.get("enabled", True):
+    if aggregations is None:
+        aggregations = cfg.get("aggregations") or cfg.get("tessellations") or DEFAULT_AGGREGATIONS
+    wanted = parse_aggregations(aggregations)
+    with_buildings = any(t["type"] == "buildings" for t in wanted)
+    for tcfg in wanted:
+        if not tcfg.get("enabled", True) or tcfg["type"] == "buildings":
             continue
         kind = tcfg.get("type", "grid")
         if kind == "grid":
@@ -585,9 +658,14 @@ def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
                     utils.log_detail("aggregation: H3 layer skipped (h3 not installed: "
                                      "pip install 'hypercadaster_ES[aggregation]')")
                 continue
-            res = int(tcfg.get("resolution", 10))
+            res = int(tcfg["resolution"]) if "resolution" in tcfg else h3_resolution_for(tcfg["size_m"])
             layer_name = tcfg.get("name", f"h3_r{res}")
             id_col, arg = "h3_id", res
+            if "size_m" in tcfg and verbose:
+                import h3
+                utils.log_detail(f"{layer_name}: H3 resolution {res} (hexagons of "
+                                 f"~{h3.average_hexagon_area(res, unit='m^2'):,.0f} m², "
+                                 f"a ~{h3.average_hexagon_area(res, unit='m^2') ** 0.5:.0f} m square)")
         else:
             skipped.append((f"tessellation {kind}", "unknown type"))
             continue
@@ -668,7 +746,7 @@ def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
     # The footprints themselves, with their own indicators.
     lcfg = cfg.get("building_layer") or {}
     building_layer = None
-    if lcfg.get("enabled", True) and lcfg.get("columns"):
+    if with_buildings and lcfg.get("enabled", True) and lcfg.get("columns"):
         bname = lcfg.get("name", "buildings")
         cols = _building_layer_columns(frame, lcfg["columns"])
         blayer = gpd.GeoDataFrame(frame[cols].copy(), geometry=geoms.values[ok], crs=crs)
@@ -684,7 +762,7 @@ def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
 
     qgz = None
     qcfg = cfg.get("qgis") or {}
-    if qcfg.get("enabled", True) and layers:
+    if qcfg.get("enabled", True) and (layers or building_layer is not None):
         qgz = write_qgis_project(out_dir, name, layers, raster_out, crs, qcfg,
                                  satellite_label=satellite_label, qgis_python=qgis_python,
                                  building_columns={s["name"]: s["empty"] for s in specs},
@@ -898,6 +976,47 @@ def _map_specs(layer, layer_name, maps, gpkg, building_columns, defaults=None):
                                  "grouping": m.get("grouping", True),
                                  "alpha": m.get("alpha", 200)}})
     return specs
+
+
+def export_merged(gdf, wd, bbox=None, name=None, out_dir=None, config=None,
+                  remote_sensing_year=None, remote_sensing_months=(6, 8), aggregations=None):
+    """:func:`aggregate_and_export` of a frame from :func:`hypercadaster_ES.merge`
+    or :func:`hypercadaster_ES.merge_bounding_box`, with everything else found
+    in the working directory ``wd``:
+
+    - the satellite rasters that merge cached: one per municipality
+      (``cadaster_code``), or the box's one with ``bbox`` (the same ``bbox``
+      given to ``merge_bounding_box``), plus their LST model and MODIS fusion
+      products; missing ones just leave those columns out;
+    - the municipalities' outline (cadastral zoning,
+      :func:`hypercadaster_ES.utils.municipality_area`), so the cells and the
+      satellite follow it;
+    - ``name`` (default: the cadaster codes joined by ``_``, or
+      ``bbox_{bbox}``) and ``out_dir`` (default ``{wd}/aggregations/{name}``).
+
+    ``remote_sensing_year`` / ``remote_sensing_months`` as given to the merge;
+    ``aggregations`` as :func:`aggregate_and_export` (default: buildings,
+    ``grid_100m`` and ``h3_100m``). Returns what :func:`aggregate_and_export`
+    returns.
+    """
+    from hypercadaster_ES import remote_sensing as rs
+    codes = (sorted(gdf["cadaster_code"].dropna().astype(str).unique())
+             if "cadaster_code" in gdf.columns else [])
+    name = name or (rs.bbox_name(bbox) if bbox is not None else "_".join(codes) or "area")
+    out_dir = out_dir or os.path.join(wd, "aggregations", name)
+    year = rs.resolve_year(remote_sensing_year, remote_sensing_months)
+    rs_dir = utils.remote_sensing_dir_(wd)
+    rasters = [rs.surface_indicators_path(rs_dir, n, year, remote_sensing_months)
+               for n in ([rs.bbox_name(bbox)] if bbox is not None else codes)]
+    areas = [utils.municipality_area(utils.cadaster_dir_(wd), c, gdf.crs) for c in codes]
+    areas = [a for a in areas if a is not None]
+    m0, m1 = int(remote_sensing_months[0]), int(remote_sensing_months[1])
+    return aggregate_and_export(
+        gdf, out_dir=out_dir, name=name, config=config, rasters=rasters,
+        extra_rasters=[r.replace(".tif", f"_{k}.tif") for r in rasters
+                       for k in ("lstmodel", "lstfusion")],
+        satellite_label=f"months {m0}-{m1} of {year}",
+        area=shapely.union_all(areas) if areas else None, aggregations=aggregations)
 
 
 def write_qgis_project(out_dir, name, layers, raster_path, crs, qcfg,

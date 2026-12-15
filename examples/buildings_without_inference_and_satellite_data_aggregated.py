@@ -1,146 +1,55 @@
 #!/usr/bin/env python3
 """
-Buildings without inference + satellite NDVI / LST, aggregated to a 100 m grid
-and H3 hexagons, exported as a GeoPackage and a ready-to-open QGIS project.
+One municipality: buildings + socioeconomic, climate and satellite layers,
+aggregated to the buildings themselves, a 100 m grid and ~100 m H3 hexagons
+(or any other aggregations you list), as a GeoPackage and a ready-to-open QGIS
+project.
 
-Steps:
-1. Download and merge the cadastral, census, postal-code, elevation,
-   socioeconomic (social_ES), climate (ERA5-Land degree days and heat-stress
-   counts: heatwave days, tropical nights, heat-index bands) and satellite
-   layers of a municipality, with the
-   (memory-intensive) building-parts inference disabled. The satellite layer
-   (``remote_sensing_layer=True``) caches one 10 m NDVI + LST raster per
-   municipality under ``{wd}/remote_sensing`` (summer median; needs greenshadow:
-   ``pip install 'hypercadaster_ES[remote_sensing,aggregation]'``). The LST
-   model (``remote_sensing_lst_model``) predicts the overpass-time LST of the
-   season, its heatwave days and its hottest day from ERA5-Land, and the MODIS
-   fusion (``remote_sensing_lst_fusion``) the afternoon, evening and night LST.
-2. Aggregate onto the grids set in ``aggregation_config.yaml`` (default: the
-   packaged ``hypercadaster_ES/aggregation_config.yaml``; copy it and point
-   ``aggregation_config`` to your copy to tune it). Columns listed there that
-   the merged frame lacks are skipped and not stored. NDVI and LST per cell come
-   from the raster's pixels, after interpolating the pixels without a clear
-   observation, so cells without buildings (fields, parks) get values too.
-3. Write ``{out_dir}/{name}.gpkg`` (layers ``grid_100m``, ``h3_r10`` and the
-   ``aggregation_columns`` provenance table), the interpolated satellite raster
-   and ``{out_dir}/{name}.qgz``, a styled QGIS project (one map per configured
-   variable, OpenStreetMap basemap). The project is built with QGIS's own Python
-   (``python3`` with PyQGIS, or ``HC_QGIS_PYTHON``); paths are relative, so the
-   folder can be moved.
+What you get, per building (and averaged per cell):
 
-Author: hypercadaster_ES examples
+- cadastre (CAT files): use, floors, year, dwellings, floor areas, estimated
+  residents; census tract, postal code and ground elevation;
+- ``so__*``: INE socioeconomic indicators of its census tract (income,
+  foreign nationality, education...);
+- ``rs__*``: summer NDVI and land surface temperature (Sentinel-2, Landsat), the
+  modelled LST at the Landsat overpass and in the afternoon, evening and night
+  (MODIS fusion);
+- ``we__*``: ERA5-Land climate (degree days, heatwave days, tropical nights...),
+  brought to the building's elevation, distance to the sea and urban heat
+  island, and aligned to the weather stations of the area (Meteocat's XEMA in
+  Catalonia; AEMET with ``AEMET_API_KEY``) (docs/microclimate.md).
+
+Outputs in ``{wd}/aggregations/{code}/``: ``{code}.gpkg`` and ``{code}.qgz``
+(open the project in QGIS). The maps and variables come from the packaged
+``aggregation_config.yaml``; pass ``config=`` to ``export_merged`` with your own
+copy to change them.
+
+Needs ``pip install 'hypercadaster_ES[remote_sensing,aggregation]'``, CDS
+credentials (``~/.cdsapirc``), the CAT files of the province under
+``{wd}/cadaster/CAT_files`` and QGIS (for the ``.qgz``).
+For a whole bounding box, see ``..._from_boundary_box.py``.
 """
-
-import os
-
-import pandas as pd
-import shapely
-
 import hypercadaster_ES as hc
-from hypercadaster_ES import aggregation, remote_sensing
 
-# ----------------------------------------------------------------- settings
-wd = "/mnt/data2/hypercadaster_ES"          # working directory (downloads + caches)
-cadaster_codes = ["25095"]                  # municipality(ies) by cadaster code
-name = "_".join(cadaster_codes)             # base name of the outputs
-out_dir = f"{wd}/aggregations/{name}"       # GeoPackage + QGIS project folder
-aggregation_config = None                   # None = packaged aggregation_config.yaml
+wd = "/mnt/data2/hypercadaster_ES"   # working directory: downloads, caches, outputs
+codes = ["25095"]                    # cadaster code(s) of the municipality(ies)
 
-# Merge layers (inference disabled)
-neighborhood_layer = False         # Barcelona-only; must be False elsewhere
-open_data_layers = False           # Barcelona-only; must be False elsewhere
-postal_code_layer = True
-census_layer = True                # census tracts (needed by the social layer)
-elevations_layer = True
-use_CAT_files = True               # CAT files: uses per floor area, dwellings
-CAT_files_rel_dir = "cadaster/CAT_files"
-social_ES_layer = True             # INE socioeconomic indicators (so__*)
-social_ES_years = 1                # most recent year of each indicator
-weather_layer = True               # ERA5-Land climate + heat stress (we__*; needs ~/.cdsapirc)
-weather_years = 1                  # most recent complete year(s)
-remote_sensing_layer = True        # satellite NDVI + LST (rs__* + cached raster)
-remote_sensing_year = None         # None = latest published summer
-remote_sensing_months = (6, 8)     # June-August median
-remote_sensing_lst_model = True    # per-pixel LST model at the Landsat overpass, ERA5-Land driven
-remote_sensing_lst_model_years = 5 # training years (all clear Landsat dates, all seasons)
-remote_sensing_lst_fusion = True   # afternoon / evening / night LST from MODIS, sharpened to 10 m
-force_update = False               # re-merge (and re-download the satellite data)
+# 1. Download the cadastre and the other sources of the municipality.
+hc.download(wd, cadaster_codes=codes,
+            neighborhood_layer=False, open_data_layers=False)   # Barcelona-only layers
 
-merged_path = f"{out_dir}/{name}_merged.pkl"
-
-# ----------------------------------------------------------------- 1. merge
-if not os.path.exists(merged_path) or force_update:
-    hc.download(
-        wd=wd,
-        cadaster_codes=cadaster_codes,
-        neighborhood_layer=neighborhood_layer,
-        open_data_layers=open_data_layers,
-    )
-    gdf = hc.merge(
-        wd=wd,
-        cadaster_codes=cadaster_codes,
-        neighborhood_layer=neighborhood_layer,
-        open_data_layers=open_data_layers,
-        postal_code_layer=postal_code_layer,
-        census_layer=census_layer,
-        elevations_layer=elevations_layer,
-        building_parts_inference=False,
-        use_CAT_files=use_CAT_files,
-        CAT_files_rel_dir=CAT_files_rel_dir,
-        social_ES_layer=social_ES_layer,
-        social_ES_years=social_ES_years,
-        weather_layer=weather_layer,
-        weather_years=weather_years,
-        remote_sensing_layer=remote_sensing_layer,
-        remote_sensing_year=remote_sensing_year,
-        remote_sensing_months=remote_sensing_months,
-        remote_sensing_lst_model=remote_sensing_lst_model,
-        remote_sensing_lst_model_years=remote_sensing_lst_model_years,
-        remote_sensing_lst_fusion=remote_sensing_lst_fusion,
-        force_update=force_update,
-    )
-    os.makedirs(out_dir, exist_ok=True)
-    gdf.to_pickle(merged_path, compression="gzip")
-else:
-    gdf = pd.read_pickle(merged_path, compression="gzip")
-    hc.utils.log_step(f"Read {len(gdf)} merged buildings from {merged_path}")
-
-# ----------------------------------------------------------------- 2-3. aggregate + export
-# The satellite rasters the merge cached (one per municipality); missing ones
-# (e.g. greenshadow not installed) just leave the satellite columns out.
-year = remote_sensing.resolve_year(remote_sensing_year, remote_sensing_months)
-rasters = [remote_sensing.surface_indicators_path(hc.utils.remote_sensing_dir_(wd), code,
-                                                  year, remote_sensing_months)
-           for code in cadaster_codes]
-
-# LST model and MODIS fusion products (same grid as the rasters), when they ran.
-model_rasters = [r.replace(".tif", f"_{kind}.tif") for r in rasters
-                 for kind in ("lstmodel", "lstfusion")]
-
-# The municipalities' extent (cadastral zoning): cells without buildings inside
-# it get 0 dwellings / residents..., cells outside it (neighbours' land) NULL.
-areas = [hc.utils.municipality_area(hc.utils.cadaster_dir_(wd), code, gdf.crs)
-         for code in cadaster_codes]
-areas = [a for a in areas if a is not None]
-area = shapely.union_all(areas) if areas else None
-
-result = aggregation.aggregate_and_export(
-    gdf,
-    out_dir=out_dir,
-    name=name,
-    config=aggregation_config,
-    rasters=rasters,
-    extra_rasters=model_rasters,
-    area=area,
-    satellite_label=f"months {remote_sensing_months[0]}-{remote_sensing_months[1]} of {year}",
+# 2. Merge everything onto the buildings (each layer is cached in wd).
+gdf = hc.merge(
+    wd, cadaster_codes=codes,
+    neighborhood_layer=False, open_data_layers=False,
+    use_CAT_files=True, CAT_files_rel_dir="cadaster/CAT_files",  # dwellings, areas per use
+    social_ES_layer=True, social_ES_years=1,       # latest year of each INE indicator
+    remote_sensing_layer=True,                     # summer NDVI + LST (latest summer)
+    remote_sensing_lst_fusion=True,                # + LST models: overpass, afternoon, evening, night
+    weather_layer=True, weather_years=1,           # latest complete year of climate
 )
 
-hc.utils.log_step("Outputs")
-hc.utils.log_detail(f"GeoPackage:    {result['gpkg']}")
-hc.utils.log_detail(f"QGIS project:  {result['qgis'] or 'not written (no PyQGIS found)'}")
-hc.utils.log_detail(f"Satellite:     {result['raster'] or 'no raster'}")
-for layer_name, layer in result["layers"].items():
-    hc.utils.log_detail(f"{layer_name}: {len(layer)} cells, "
-                        f"{len(layer.columns) - 2} variables")
-hc.utils.log_detail(f"{len(result['skipped'])} config entries skipped "
-                    "(see the aggregation_columns table)")
+# 3. Aggregate and export: GeoPackage + QGIS project, one layer per aggregation:
+#    "buildings", square grids "grid_<size>m" / "grid_<size>km", H3 hexagons
+#    "h3_<size>m" (resolution closest to that size) or "h3_r<resolution>".
+hc.aggregation.export_merged(gdf, wd, aggregations=["buildings", "grid_100m", "h3_100m"])

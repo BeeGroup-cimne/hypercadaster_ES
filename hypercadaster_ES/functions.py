@@ -6,6 +6,8 @@ Spanish cadastral data with external geographic datasets.
 Main functions:
     - download(): Downloads cadastral and related geographic data
     - merge(): Merges all downloaded data into a unified GeoDataFrame
+    - merge_bounding_box(): download() + merge() of every municipality of a box,
+      in batches, with the satellite and climate layers joined once
 """
 
 import os
@@ -221,6 +223,19 @@ def download(wd, province_codes=None, ine_codes=None, cadaster_codes=None,
         #             "Warning: could not download barcelona_carrerer; "
         #             "open-data street register will be unavailable\n")
 
+
+def _weather_stations(wd, gdf, which, years, bbox=None):
+    """The station observations for ``merge``'s weather station correction
+    (``None`` when off or unavailable)."""
+    if which is False or which is None or gdf is None or len(gdf) == 0:
+        return None
+    from hypercadaster_ES import station_correction, weather
+    if bbox is None:
+        bbox = list(gpd.GeoSeries(gdf.geometry, crs=gdf.crs).to_crs(4326).total_bounds)
+    source = "auto" if which is True else which
+    return station_correction.load_observations(
+        wd, weather._resolve_weather_years(years), bounds=bbox, source=source)
+
 def merge(wd, province_codes=None, ine_codes=None, cadaster_codes=None,
           neighborhood_layer=True, postal_code_layer=True, census_layer=True, elevations_layer=True,
           open_data_layers=True, building_parts_inference=False, building_parts_plots=False,
@@ -231,7 +246,8 @@ def merge(wd, province_codes=None, ine_codes=None, cadaster_codes=None,
           census_tract_aggregations=True,
           weather_layer=False, weather_years=5, weather_indicators=None,
           weather_hdd_base=18.0, weather_cdd_base=21.0, weather_bbox=None,
-          weather_elevation_correction=True,
+          weather_elevation_correction=True, weather_sea_correction=True,
+          weather_urban_correction=True, weather_station_correction="auto",
           remote_sensing_layer=False, remote_sensing_year=None,
           remote_sensing_months=(6, 8), remote_sensing_buffers=(100,),
           remote_sensing_lst_model=False, remote_sensing_lst_model_years=5,
@@ -405,6 +421,31 @@ def merge(wd, province_codes=None, ine_codes=None, cadaster_codes=None,
         before the bilinear interpolation (temperature -6.5 K/km, dew point
         -2 K/km, indicators recomputed; ``weather.join_weather``). Needs the
         buildings' ``elevation`` (``elevations_layer=True``) and the DEM tiles.
+    weather_sea_correction : bool, default True
+        Correct each ERA5-Land grid point for the building's distance to the
+        sea: the coastline comes from the census tracts and ERA5-Land's sea
+        cells, and the effect on air temperature and dew point (cooler summer
+        afternoons, milder nights by the sea) is estimated from the grid itself,
+        by month and local hour (``weather.estimate_gradients``).
+    weather_urban_correction : bool, default True
+        Add the urban heat island, which ERA5-Land (no towns) lacks: each
+        building's night land surface temperature excess over the same place
+        without buildings (``microclimate.night_lst_excess``, from the MODIS
+        day/night fusion), scaled day by day with the weather factor of
+        Theeuwes et al. (2017) and kept at a tenth by day; adds
+        ``we__urban_heat_island_night_{year}`` and ``rs__lst_night_excess``.
+        Needs ``remote_sensing_lst_fusion=True`` (the weather is then joined
+        after the satellite layer).
+    weather_station_correction : {"auto", "xema", "aemet"}, a list of them, or bool, default "auto"
+        Align the climate to the weather stations of the area
+        (``station_correction``): their daily max / min errors are kriged into
+        a daily correction of every ERA5-Land grid point (which widens
+        ERA5-Land's too flat day), and what each station still differs by is
+        added to the buildings within ~1.5 km. ``"auto"``: the Servei
+        Meteorològic de Catalunya's XEMA stations in Catalonia (no key) plus
+        AEMET where ``AEMET_API_KEY`` is set, together where both apply;
+        ``False``: off. Station data are cached under
+        ``{wd}/weather/{xema|aemet}``.
     remote_sensing_layer : bool, default False
         Join satellite surface indicators onto every building: the season's
         median NDVI (Sentinel-2 L2A, 10 m) and land surface temperature (Landsat
@@ -665,26 +706,6 @@ def merge(wd, province_codes=None, ine_codes=None, cadaster_codes=None,
             gdf = mergers.join_census_tract_aggregations(
                 gdf=gdf, verbose=(verbose == "full"))
 
-    if weather_layer:
-        with utils.stage_timer("merge(): join_weather"):
-            from hypercadaster_ES import weather
-            gdf = weather.join_weather(
-                gdf=gdf,
-                era5_dir=utils.weather_era5_dir_(wd),
-                years=weather_years,
-                indicators=weather_indicators,
-                hdd_base=weather_hdd_base,
-                cdd_base=weather_cdd_base,
-                update=force_update,
-                bbox=weather_bbox,
-                # Single municipality: fetch only the nearest ERA5-Land point
-                # (timeseries endpoint) instead of the whole province grid. Ignored
-                # when weather_bbox is set (a box always uses the grid).
-                use_point_location=(len(cadaster_codes) == 1),
-                dem_dir=(utils.DEM_raster_dir_(wd) if weather_elevation_correction else None),
-                verbose=(verbose == "full"),
-            )
-
     if remote_sensing_layer:
         with utils.stage_timer("merge(): join_remote_sensing"):
             gdf = remote_sensing.join_remote_sensing(
@@ -703,6 +724,35 @@ def merge(wd, province_codes=None, ine_codes=None, cadaster_codes=None,
                 verbose=(verbose == "full"),
             )
 
+    # After the satellite layer: the urban heat island reads its night LST.
+    if weather_layer:
+        with utils.stage_timer("merge(): join_weather"):
+            from hypercadaster_ES import weather
+            gdf = weather.join_weather(
+                gdf=gdf,
+                era5_dir=utils.weather_era5_dir_(wd),
+                years=weather_years,
+                indicators=weather_indicators,
+                hdd_base=weather_hdd_base,
+                cdd_base=weather_cdd_base,
+                update=force_update,
+                bbox=weather_bbox,
+                # Single municipality: fetch only the nearest ERA5-Land point
+                # (timeseries endpoint) instead of the whole province grid. Ignored
+                # when weather_bbox is set (a box always uses the grid).
+                use_point_location=(len(cadaster_codes) == 1),
+                dem_dir=(utils.DEM_raster_dir_(wd) if weather_elevation_correction else None),
+                census_dir=(utils.census_tracts_dir_(wd) if weather_sea_correction else None),
+                lst_rasters=(remote_sensing.lst_fusion_paths(
+                    utils.remote_sensing_dir_(wd), cadaster_codes, remote_sensing_year,
+                    remote_sensing_months, bbox=remote_sensing_bbox)
+                    if (weather_urban_correction and remote_sensing_layer
+                        and remote_sensing_lst_fusion) else None),
+                stations=_weather_stations(wd, gdf, weather_station_correction, weather_years,
+                                           weather_bbox),
+                verbose=(verbose == "full"),
+            )
+
     if pois_layer:
         with utils.stage_timer("merge(): join_pois"):
             gdf = mergers.join_pois(
@@ -715,3 +765,118 @@ def merge(wd, province_codes=None, ine_codes=None, cadaster_codes=None,
     utils.stage_log(f"merge(): complete -> returning {len(gdf)} rows")
     return gdf
 
+
+
+def merge_bounding_box(wd, bbox, batch_size=10, alone=("08900",), force_update=False,
+                       **merge_kwargs):
+    """Download and merge every municipality touching a bounding box, with the
+    satellite and climate layers joined **once** over the whole area.
+
+    1. The municipalities touching ``bbox`` (WGS84 ``[min_lon, min_lat, max_lon,
+       max_lat]``) are found (:func:`utils.get_ine_codes_from_bounding_box`) and
+       the box is widened to their whole outline (:func:`utils.municipalities_bbox`).
+    2. They are downloaded and merged in batches of ``batch_size`` (those in
+       ``alone``, e.g. Barcelona ``"08900"``, on their own: the memory-hungry
+       ones). Each batch is cached under ``{wd}/results/{name}/`` (``name`` =
+       :func:`remote_sensing.bbox_name`), so an interrupted run resumes where it
+       stopped; a change of ``merge_kwargs`` starts new batches.
+    3. The satellite layer (``remote_sensing_*``) is joined once over the widened
+       box: one NDVI / LST raster, one LST model and one MODIS fusion, continuous
+       across municipal borders, cached as ``{name}_...tif``.
+    4. The climate layer (``weather_*``) is joined once, after the satellite (its
+       urban heat island reads the fusion's night LST), on one ERA5-Land grid.
+
+    Parameters
+    ----------
+    wd : str
+        Working directory (as :func:`merge`).
+    bbox : sequence[float]
+        ``[min_lon, min_lat, max_lon, max_lat]``.
+    batch_size : int, default 10
+        Municipalities per :func:`merge` call.
+    alone : sequence[str], default ("08900",)
+        Cadaster codes merged on their own.
+    force_update : bool, default False
+        Re-merge the cached batches and refresh the caches (as :func:`merge`).
+    **merge_kwargs
+        Any :func:`merge` argument (layers, years, corrections...). The
+        Barcelona-only ``neighborhood_layer`` / ``open_data_layers`` default to
+        ``False`` here.
+
+    Returns
+    -------
+    geopandas.GeoDataFrame
+        The buildings of every municipality, with every requested layer.
+    """
+    import hashlib
+    import pandas as pd
+    from hypercadaster_ES import weather
+
+    kw = {"neighborhood_layer": False, "open_data_layers": False, **merge_kwargs}
+    # The two layers joined once at the end, over the whole box.
+    rs = {k: kw.pop(k) for k in list(kw) if k.startswith("remote_sensing_")}
+    we = {k: kw.pop(k) for k in list(kw) if k.startswith("weather_")}
+    kw.pop("remote_sensing_layer", None)
+    kw.pop("weather_layer", None)
+
+    name = remote_sensing.bbox_name(bbox)
+    ine_codes = utils.get_ine_codes_from_bounding_box(wd, bbox)
+    cadaster_codes = utils.ine_to_cadaster_codes(ine_codes)
+    full_bbox = utils.municipalities_bbox(wd, ine_codes)
+    utils.log_step(f"{len(cadaster_codes)} municipalities touching {list(bbox)}; "
+                   f"their outline spans {full_bbox}")
+
+    # Batches, cached per (municipalities, merge arguments).
+    pairs = list(zip(cadaster_codes, ine_codes))
+    batches = [[p] for p in pairs if p[0] in set(alone)]
+    rest = [p for p in pairs if p[0] not in set(alone)]
+    batches += [rest[i:i + batch_size] for i in range(0, len(rest), batch_size)]
+    tag = hashlib.md5(repr(sorted(kw.items())).encode()).hexdigest()[:8]
+    cache = os.path.join(utils.results_dir_(wd), name)
+    os.makedirs(cache, exist_ok=True)
+    frames = []
+    for i, batch in enumerate(batches, start=1):
+        codes = [c for c, _ in batch]
+        path = os.path.join(cache, f"batch_{'_'.join(codes)}_{tag}.pkl")
+        if os.path.exists(path) and not force_update:
+            frames.append(pd.read_pickle(path, compression="gzip"))
+            utils.log_step(f"Batch {i}/{len(batches)} {codes}: cached ({len(frames[-1])} rows)")
+            continue
+        utils.log_step(f"Batch {i}/{len(batches)} {codes}")
+        download(wd=wd, cadaster_codes=codes, neighborhood_layer=kw["neighborhood_layer"],
+                 open_data_layers=kw["open_data_layers"])
+        gdf = merge(wd=wd, cadaster_codes=codes, ine_codes=[n for _, n in batch],
+                    force_update=force_update, **kw)
+        gdf.to_pickle(path, compression="gzip")
+        frames.append(gdf)
+    gdf = pd.concat(frames, ignore_index=True)
+    del frames
+
+    months = rs.get("remote_sensing_months", (6, 8))
+    fusion = rs.get("remote_sensing_lst_fusion", False)
+    if merge_kwargs.get("remote_sensing_layer", False):
+        gdf = remote_sensing.join_remote_sensing(
+            gdf, utils.remote_sensing_dir_(wd), year=rs.get("remote_sensing_year"),
+            months=months, buffers=rs.get("remote_sensing_buffers", (100,)),
+            lst_model=rs.get("remote_sensing_lst_model", False),
+            lst_model_years=rs.get("remote_sensing_lst_model_years", 5), lst_fusion=fusion,
+            bbox=full_bbox, name=name, era5_dir=utils.weather_era5_dir_(wd),
+            cadaster_dir=utils.cadaster_dir_(wd), update=force_update)
+    if merge_kwargs.get("weather_layer", False):
+        urban = (we.get("weather_urban_correction", True) and fusion
+                 and merge_kwargs.get("remote_sensing_layer", False))
+        gdf = weather.join_weather(
+            gdf, utils.weather_era5_dir_(wd), years=we.get("weather_years", 5),
+            indicators=we.get("weather_indicators"),
+            hdd_base=we.get("weather_hdd_base", 18.0), cdd_base=we.get("weather_cdd_base", 21.0),
+            bbox=full_bbox, update=force_update,
+            dem_dir=(utils.DEM_raster_dir_(wd) if we.get("weather_elevation_correction", True)
+                     else None),
+            census_dir=(utils.census_tracts_dir_(wd) if we.get("weather_sea_correction", True)
+                        else None),
+            lst_rasters=(remote_sensing.lst_fusion_paths(
+                utils.remote_sensing_dir_(wd), year=rs.get("remote_sensing_year"),
+                months=months, name=name) if urban else None),
+            stations=_weather_stations(wd, gdf, we.get("weather_station_correction", "auto"),
+                                       we.get("weather_years", 5), full_bbox))
+    return gdf

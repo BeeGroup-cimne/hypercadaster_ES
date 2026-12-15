@@ -8,16 +8,19 @@
 # and NOT stored; the GeoPackage's `aggregation_columns` table lists what was
 # aggregated and what was skipped, and why.
 
-# ----------------------------------------------------------------- grids
+# ----------------------------------------------------------------- aggregations
+# The geographical aggregations (aggregate_and_export(aggregations=[...]) or
+# export_merged(aggregations=[...]) override this list):
+#   buildings          the footprints themselves (building_layer below)
+#   grid_100m          square cells of that side: grid_250m, grid_500m, grid_1km...
+#   h3_100m            H3 hexagons of the resolution closest to that size (as a
+#                      square of the same area): h3_50m -> resolution 11
+#                      (~2 100 m2), h3_100m -> 10 (~15 000 m2), h3_500m -> 9
+#                      (~105 000 m2), h3_1km -> 8
+#   h3_r10             an explicit H3 resolution
 # Cell ids are absolute (same cell -> same id across runs and municipalities):
 # grid "{floor(x/size)}_{floor(y/size)}" in the frame's metric CRS; H3 index.
-tessellations:
-  - type: grid
-    name: grid_100m
-    cell_size_m: 100
-  - type: h3
-    name: h3_r10
-    resolution: 10          # ~15 000 m2 hexagons (edge ~66 m); 9 ~ 105 000 m2, 11 ~ 2 100 m2
+aggregations: [buildings, grid_100m, h3_100m]
 
 # all            : every cell with buildings or satellite pixels (fields and
 #                  parks included)
@@ -130,10 +133,12 @@ buildings:
     - {column: "so__pct_main_dwellings_rented_{year}", agg: mean, weight: n_dwellings, name: "pct_rented_{year}"}
     - {column: ctagg__people_per_dwelling, agg: mean, weight: n_dwellings, name: people_per_dwelling}
 
-    # --- climate (weather_layer=True; ERA5-Land 0.1° grid, interpolated
-    #     bilinearly to each building and linearly between cells, so every
-    #     cell has a value). Heat-stress counts follow CR_BCN_meteo: hourly heat
+    # --- climate (weather_layer=True; ERA5-Land 0.1° grid, brought to each
+    #     building's elevation, distance to the sea and urban heat island and
+    #     interpolated bilinearly, then linearly between cells, so every cell
+    #     has a value). Heat-stress counts follow CR_BCN_meteo: hourly heat
     #     index, local night 21-08 h, daylight 09-20 h; days per year.
+    - {column: "we__air_temperature_mean_{year}", agg: mean, name: "t_mean_{year}", empty: interpolate}
     - {column: "we__hdd_{year}", agg: mean, name: "hdd_{year}", empty: interpolate}
     - {column: "we__cdd_{year}", agg: mean, name: "cdd_{year}", empty: interpolate}
     - {column: "we__heatwave_days_{year}", agg: mean, name: "heatwave_days_{year}", empty: interpolate}
@@ -144,6 +149,8 @@ buildings:
     - {column: "we__hi_max_extreme_caution_days_{year}", agg: mean, name: "hi_max_extreme_caution_days_{year}", empty: interpolate}
     - {column: "we__hi_max_hazardous_days_{year}", agg: mean, name: "hi_max_hazardous_days_{year}", empty: interpolate}
     - {column: "we__hi_max_extreme_hazardous_days_{year}", agg: mean, name: "hi_max_extreme_hazardous_days_{year}", empty: interpolate}
+    # Mean night-time warming of the air by the city (K; 0 without buildings).
+    - {column: "we__urban_heat_island_night_{year}", agg: mean, name: "urban_heat_island_night_{year}", empty: zero}
 
     # --- satellite at the buildings (remote_sensing_layer=True): the roofs
     #     themselves, next to the whole-cell pixel statistics below
@@ -181,6 +188,9 @@ building_layer:
     - "we__heatwave_days_{year}"
     - "we__tropical_nights_{year}"
     - "we__hi_max_hazardous_days_{year}"
+    - "we__air_temperature_mean_{year}"
+    - "we__urban_heat_island_night_{year}"
+    - rs__lst_night_excess
     - "rs__ndvi_{year}"
     - "rs__lst_{year}"
     - "rs__green_share_100m_{year}"
@@ -207,6 +217,8 @@ building_layer:
     - {column: "we__heatwave_days_{year}", title: "Heatwave days {year} (ERA5-Land)", ramp: ylorrd, decimals: 1}
     - {column: "we__tropical_nights_{year}", title: "Tropical nights {year} (ERA5-Land, heat index)", ramp: ylorrd, decimals: 1}
     - {column: "we__cdd_{year}", title: "Cooling degree days {year}", ramp: ylorrd}
+    - {column: "we__urban_heat_island_night_{year}", title: "Urban heat island, night mean {year} (K)", ramp: reds, decimals: 2}
+    - {column: rs__lst_night_excess, title: "Night LST excess over the same place without buildings (K)", ramp: inferno, decimals: 1}
 
 # ----------------------------------------------------------------- satellite
 # Cell statistics from the NDVI / LST PIXELS (the raster cached by
@@ -277,3 +289,5 @@ qgis:
     - {column: "hi_max_hazardous_days_{year}", title: "Hazardous heat-index days {year}", ramp: reds, decimals: 1}
     - {column: "cdd_{year}", title: "Cooling degree days {year}", ramp: ylorrd}
     - {column: "hdd_{year}", title: "Heating degree days {year}", ramp: blues}
+    - {column: "t_mean_{year}", title: "Mean air temperature {year} (°C)", ramp: ylorrd, decimals: 2}
+    - {column: "urban_heat_island_night_{year}", title: "Urban heat island, night mean {year} (K)", ramp: reds, decimals: 2}

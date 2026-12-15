@@ -242,6 +242,20 @@ def log_step(message):
     log(f"• {message}")
 
 
+def add_columns(gdf, columns):
+    """``gdf`` with the ``columns`` (name -> array, same length) added at once,
+    replacing those it already has: one block, instead of the fragmented frame
+    (and pandas' PerformanceWarning) that adding dozens of columns one by one
+    leaves."""
+    if not columns:
+        return gdf
+    new = pd.DataFrame(columns, index=gdf.index)
+    out = pd.concat([gdf.drop(columns=[c for c in new.columns if c in gdf.columns]), new], axis=1)
+    if isinstance(gdf, gpd.GeoDataFrame):
+        out = gpd.GeoDataFrame(out, geometry=gdf.geometry.name, crs=gdf.crs)
+    return out
+
+
 def log_detail(message):
     """Log a detail/warning line aligned under the text of the current step."""
     log(message, extra=1)
