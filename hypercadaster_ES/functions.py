@@ -525,7 +525,7 @@ def merge(wd, province_codes=None, ine_codes=None, cadaster_codes=None,
         instead of one per municipality. When a box is processed in several
         ``merge`` calls (batches), leave the layer off in them and run
         :func:`hypercadaster_ES.remote_sensing.join_remote_sensing` once on the
-        gathered frame with ``bbox=`` (see ``examples/buildings_batched_processing.py``).
+        gathered frame with ``bbox=``, as :func:`merge_bounding_box` does.
     floor_height : float, default 3.0
         Assumed above-ground storey height (m) used by the inference geometry.
     ground_floor_height : float, default 5.0
