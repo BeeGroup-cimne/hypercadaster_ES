@@ -25,6 +25,7 @@ import polars as pl
 # Geospatial libraries
 import geopandas as gpd
 from geopandas import sjoin
+import shapely
 from shapely.ops import unary_union, nearest_points, linemerge
 from shapely.geometry.polygon import orient
 from shapely.geometry import (box, Polygon, Point, LineString, MultiPolygon, MultiPoint,
@@ -647,7 +648,7 @@ def municipality_area(cadaster_dir, code, crs, closing_m=25.0):
     z = gpd.read_file(path, layer="CadastralZoning").to_crs(crs)
     if z.empty:
         return None
-    return z.geometry.union_all().buffer(closing_m).buffer(-closing_m)
+    return shapely.union_all(valid_geometries(z.geometry)).buffer(closing_m).buffer(-closing_m)
 
 
 def municipality_name(ine_codes):
@@ -769,17 +770,182 @@ def cat_building_counts(cat_dir, cadaster_codes=None):
     return out
 
 
+#: Peak memory (GB) of one :func:`hypercadaster_ES.merge_bounding_box` +
+#: export run, from what drives it: a base, the buildings (thousands) and the
+#: outline's area (km²: the 10 m Sentinel-2 summer composite and the Landsat
+#: and MODIS stacks cover the whole box). Fitted to the peak resident memory
+#: (:class:`peak_memory`) of the 18 groups of the all-Catalonia run (1 900 -
+#: 3 500 km², 12 - 166 k buildings, 27 - 44 GB): it falls short by 4 GB (10 %)
+#: at most, which the budget's 20 % margin covers; it also holds for the
+#: Barcelona box (3 860 km², 469 k buildings: 45 GB) and a 6 800 km² group that
+#: did not fit in 52 GB.
+MEMORY_MODEL = {"base_gb": 12.0, "gb_per_1000_buildings": 0.01, "gb_per_km2": 0.008}
+
+
+def _cgroup_dir():
+    """This process's cgroup v2 directory (``None`` outside one)."""
+    try:
+        with open("/proc/self/cgroup") as f:
+            rel = next(ln.split(":", 2)[2].strip() for ln in f if ln.startswith("0::"))
+    except (OSError, StopIteration):
+        return None
+    d = "/sys/fs/cgroup" + rel
+    return d if os.path.isdir(d) else None
+
+
+def memory_limit_gb():
+    """The memory this process may use (GB): the lowest ``memory.max`` of its
+    cgroup and their parents (e.g. a systemd ``MemoryMax``) and the RAM."""
+    limits = [os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")]
+    d = _cgroup_dir()
+    while d and d.startswith("/sys/fs/cgroup") and len(d) > len("/sys/fs/cgroup"):
+        try:
+            with open(os.path.join(d, "memory.max")) as f:
+                v = f.read().strip()
+            if v != "max":
+                limits.append(int(v))
+        except OSError:
+            pass
+        d = os.path.dirname(d)
+    return min(limits) / 1024 ** 3
+
+
+def memory_budget_gb(fraction=0.8, available=False):
+    """``fraction`` of the memory a run can count on (GB): of
+    :func:`memory_limit_gb` (the same on every start, so a split into groups
+    is too), or with ``available`` of the lower of it and the RAM available
+    now."""
+    if not available:
+        return float(fraction) * memory_limit_gb()
+    avail = None
+    try:
+        with open("/proc/meminfo") as f:
+            for ln in f:
+                if ln.startswith("MemAvailable:"):
+                    avail = int(ln.split()[1]) / 1024 ** 2
+    except OSError:
+        pass
+    lim = memory_limit_gb()
+    return float(fraction) * (min(lim, avail) if avail else lim)
+
+
+def estimate_memory_gb(n_buildings, area_km2, model=None):
+    """The peak memory (GB) :data:`MEMORY_MODEL` gives a run of
+    ``n_buildings`` buildings over an outline of ``area_km2``."""
+    m = {**MEMORY_MODEL, **(model or {})}
+    return m["base_gb"] + m["gb_per_1000_buildings"] * n_buildings / 1000.0 + m["gb_per_km2"] * area_km2
+
+
+def bbox_memory_gb(bbox, n_buildings, model=None):
+    """:func:`estimate_memory_gb` of a run over the WGS84 ``bbox`` with
+    ``n_buildings`` buildings."""
+    lo, hi = np.asarray(bbox[:2], float), np.asarray(bbox[2:], float)
+    return estimate_memory_gb(n_buildings, float(_bbox_km2(lo, hi)), model)
+
+
+def _bbox_km2(lo, hi):
+    """Area (km²) of WGS84 boxes ``lo`` / ``hi`` (``[..., 2]`` lon, lat)."""
+    lat = np.radians((lo[..., 1] + hi[..., 1]) / 2.0)
+    return (hi[..., 0] - lo[..., 0]) * 111.32 * np.cos(lat) * (hi[..., 1] - lo[..., 1]) * 110.57
+
+
+class peak_memory:
+    """The peak resident memory (GB) of this process during a block (Linux:
+    ``VmHWM`` of ``/proc/self/status``, reset on entry through
+    ``/proc/self/clear_refs``), else ``None``. Unlike a cgroup's
+    ``memory.peak`` it leaves out the file cache the kernel can reclaim::
+
+        with utils.peak_memory() as pm:
+            ...
+        pm.gb
+    """
+
+    def __enter__(self):
+        self.gb, self._ok = None, False
+        try:
+            with open("/proc/self/clear_refs", "w") as f:
+                f.write("5")
+            self._ok = True
+        except OSError:
+            pass
+        return self
+
+    def __exit__(self, *exc):
+        if self._ok:
+            try:
+                with open("/proc/self/status") as f:
+                    kb = next(int(ln.split()[1]) for ln in f if ln.startswith("VmHWM:"))
+                self.gb = kb / 1024 ** 2
+            except (OSError, StopIteration, ValueError):
+                self.gb = None
+        return False
+
+
+def kd_groups(lo, hi, x, y, w, own_km2, max_weight=None, max_extent_deg=None,
+              max_memory_gb=None, memory_model=None):
+    """The k-d split of :func:`split_municipalities` on arrays: per
+    municipality its WGS84 bounds ``lo`` / ``hi`` (``(n, 2)``, lon, lat), a
+    representative point ``x`` / ``y``, its weight ``w`` (buildings) and its
+    area ``own_km2``. Returns ``(groups, estimates, alone)``: index arrays
+    (the heaviest first), their :func:`estimate_memory_gb` and the
+    municipalities that alone exceed the limits."""
+    mm = {**MEMORY_MODEL, **(memory_model or {})}
+    # Each municipality's share of a group's memory: its buildings and area.
+    w_mem = mm["gb_per_1000_buildings"] * np.asarray(w, float) / 1000.0 \
+        + mm["gb_per_km2"] * np.asarray(own_km2, float)
+
+    def _estimate(g):
+        return estimate_memory_gb(w[g].sum(), float(_bbox_km2(lo[g].min(axis=0), hi[g].max(axis=0))), mm)
+
+    groups, todo, alone = [], [np.arange(len(w))], []
+    while todo:
+        g = todo.pop()
+        span = hi[g].max(axis=0) - lo[g].min(axis=0)
+        too_big = ((max_weight is not None and w[g].sum() > max_weight)
+                   or (max_extent_deg is not None
+                       and (span[0] > max_extent_deg[0] or span[1] > max_extent_deg[1]))
+                   or (max_memory_gb is not None and _estimate(g) > max_memory_gb))
+        if len(g) > 1 and too_big:
+            if max_extent_deg is not None:
+                km = span / np.asarray(max_extent_deg, float)
+            else:
+                km = span * np.array([111.32 * np.cos(np.radians(y[g].mean())), 110.57])
+            axis = 0 if km[0] >= km[1] else 1
+            order = g[np.argsort((x if axis == 0 else y)[g], kind="stable")]
+            cum = np.cumsum((w_mem if max_memory_gb is not None else w)[order])
+            k = int(np.clip(np.searchsorted(cum, cum[-1] / 2.0) + 1, 1, len(order) - 1))
+            todo += [order[:k], order[k:]]
+        else:
+            if too_big:
+                alone.append(int(g[0]))
+            groups.append(np.sort(g))
+    groups.sort(key=lambda g: (-w[g].max(), int(g.min())))
+    return groups, [_estimate(g) for g in groups], alone
+
+
 def split_municipalities(wd, ine_codes, weights=None, max_weight=None,
-                         max_extent_deg=(1.0, 0.55), year=2022):
+                         max_extent_deg=None, year=2022, max_memory_gb="auto",
+                         memory_model=None):
     """Split municipalities into groups of neighbours small enough for one
     :func:`hypercadaster_ES.merge_bounding_box` run.
 
-    A group is halved (k-d tree) across the longer side of its outline, at the
-    weighted median of its municipalities' centroids, until its outline (the
-    whole municipalities, WGS84) spans at most ``max_extent_deg`` (lon, lat)
-    and its total weight (e.g. :func:`cat_building_counts`) at most
-    ``max_weight``. Returns a list of ``(bbox, ine_codes)``, ``bbox`` the
-    group's outline (:func:`municipalities_bbox`).
+    A group is halved (k-d tree) across the longer side of its outline (km),
+    between its municipalities' centroids where the estimated memory of each
+    half is even, until it fits:
+
+    - ``max_memory_gb`` (default ``"auto"``: :func:`memory_budget_gb`, 80 %
+      of what this process may use, its cgroup's ``MemoryMax`` or the RAM;
+      the same on every start, so a resumed run finds its groups again):
+      the peak :func:`estimate_memory_gb` gives its buildings (``weights``,
+      e.g. :func:`cat_building_counts`) and its outline's area; ``None``: no
+      memory limit;
+    - ``max_weight``: its total weight; ``max_extent_deg``: its outline's span
+      (lon, lat).
+
+    A group is never smaller than one municipality: one that alone exceeds the
+    limits is its own group (logged). Returns a list of ``(bbox, ine_codes)``,
+    ``bbox`` the group's outline (:func:`municipalities_bbox`), the heaviest
+    first.
     """
     from hypercadaster_ES.mergers import get_census_gdf
     census = get_census_gdf(census_tracts_dir_(wd), year=year, crs="EPSG:4326")
@@ -792,21 +958,20 @@ def split_municipalities(wd, ine_codes, weights=None, max_weight=None,
     lo = b[["minx", "miny"]].to_numpy()
     hi = b[["maxx", "maxy"]].to_numpy()
     w = np.array([float((weights or {}).get(k, 1.0)) for k in codes]) if weights else np.ones(len(codes))
-    groups, todo = [], [np.arange(len(codes))]
-    while todo:
-        g = todo.pop()
-        span = hi[g].max(axis=0) - lo[g].min(axis=0)
-        heavy = max_weight is not None and w[g].sum() > max_weight
-        if len(g) > 1 and (heavy or span[0] > max_extent_deg[0] or span[1] > max_extent_deg[1]):
-            axis = 0 if span[0] / max_extent_deg[0] >= span[1] / max_extent_deg[1] else 1
-            order = g[np.argsort((x if axis == 0 else y)[g], kind="stable")]
-            cum = np.cumsum(w[order])
-            k = int(np.clip(np.searchsorted(cum, cum[-1] / 2.0) + 1, 1, len(order) - 1))
-            todo += [order[:k], order[k:]]
-        else:
-            groups.append(sorted(codes[g].tolist()))
-    groups.sort(key=lambda g: (-max(float((weights or {}).get(k, 1.0)) for k in g), g[0]))
-    return [(municipalities_bbox(wd, g, year=year), g) for g in groups]
+    if isinstance(max_memory_gb, str) and max_memory_gb == "auto":
+        max_memory_gb = memory_budget_gb()
+    own_km2 = m.geometry.to_crs(25830).area.to_numpy() / 1e6
+    groups, est, alone = kd_groups(lo, hi, x, y, w, own_km2, max_weight=max_weight,
+                                   max_extent_deg=max_extent_deg, max_memory_gb=max_memory_gb,
+                                   memory_model=memory_model)
+    if max_memory_gb is not None and est:
+        log_detail(f"{len(groups)} groups for a memory budget of {max_memory_gb:.0f} GB "
+                   f"(estimated peaks {min(est):.0f}-{max(est):.0f} GB)")
+    if alone:
+        log_detail(f"municipalities over the limits on their own (one group each): "
+                   f"{[str(codes[i]) for i in alone]}")
+    return [(municipalities_bbox(wd, sorted(codes[g].tolist()), year=year), sorted(codes[g].tolist()))
+            for g in groups]
 
 
 def get_administrative_divisions_naming(cadaster_codes):
@@ -933,6 +1098,18 @@ def make_valid(gdf):
     """Repair invalid geometries in ``gdf`` in place and return it."""
     gdf.geometry = gdf.geometry.make_valid()
     return gdf
+
+
+def valid_geometries(geoms):
+    """``geoms`` as an object array with the invalid ones repaired, the rest
+    untouched (the input is not modified). A few Catastro footprints and zones
+    cross themselves, and GEOS refuses to union or intersect them as they come."""
+    geoms = np.asarray(getattr(geoms, "values", geoms), dtype=object)
+    bad = ~shapely.is_valid(geoms) & ~shapely.is_missing(geoms)
+    if bad.any():
+        geoms = geoms.copy()
+        geoms[bad] = shapely.make_valid(geoms[bad])
+    return geoms
 
 def get_bbox(gdf):
     """Return the overall bounding box of ``gdf`` as ``[minx, miny, maxx, maxy]``."""

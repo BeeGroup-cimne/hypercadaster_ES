@@ -94,7 +94,7 @@ def coastline(census_dir, bounds_wgs84, sea_lats, sea_lons, crs, year=2022,
         land = land.geometry if isinstance(land, gpd.GeoDataFrame) else land
         cut = gpd.GeoSeries([box.buffer(0.2)], crs="EPSG:4326").to_crs(land.crs).iloc[0]
         land = land.clip(cut).to_crs(crs)
-        land = shapely.union_all(land.geometry.values) if len(land) else None
+        land = shapely.union_all(shapely.make_valid(land.geometry.values)) if len(land) else None
         if land is None or land.is_empty:
             return None
     else:

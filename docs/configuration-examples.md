@@ -292,8 +292,11 @@ or `weather_stations: enabled: false` in the config leave it out.
 
 For an area **too large for one run** (all of Catalonia: ~950 municipalities,
 ~1.6 M buildings), `..._aggregated_by_tiles.py` splits the municipalities into
-groups no larger than the Barcelona box (`utils.split_municipalities`, sizes
-from `utils.cat_building_counts`), runs each through `merge_bounding_box(...,
+groups that fit the computer's memory (`utils.split_municipalities`,
+`max_memory_gb="auto"`: 80 % of the process's `MemoryMax` or the RAM, against
+each group's estimated peak from its buildings, `utils.cat_building_counts`,
+and its outline's area, which the 10 m satellite composite covers; a group is
+at least one municipality; 18 groups for 52 GB), runs each through `merge_bounding_box(...,
 ine_codes=group)` and `export_merged`, and merges them with
 `hc.aggregation.export_tiles`: the buildings aggregated again together (the
 cells on the groups' borders hold all their buildings), the satellite cell

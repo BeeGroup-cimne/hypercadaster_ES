@@ -228,9 +228,9 @@ building_layer:
     - {group: Climate, column: "we__hdd_{year}", title: "Heating degree days {year}", ramp: blues}
     - {group: Climate, column: "we__urban_heat_island_night_{year}", title: "Urban heat island, night mean {year} (K)", ramp: reds, decimals: 2}
     - {group: Surface temperature (satellite), column: "rs__lst_{year}", title: "Roof LST, summer composite {year} (°C)", ramp: inferno, decimals: 1}
-    - {group: Surface temperature (satellite), column: "rs__lst_model_heatwave_{year}", title: "LST model, heatwave days {year} (°C, overpass)", ramp: inferno, decimals: 1}
-    - {group: Surface temperature (satellite), column: "rs__lst_afternoon_heatwave_{year}", title: "LST afternoon, heatwave days {year} (°C)", ramp: inferno, decimals: 1}
-    - {group: Surface temperature (satellite), column: "rs__lst_night_heatwave_{year}", title: "LST night, heatwave days {year} (°C)", ramp: inferno, decimals: 1}
+    - {group: Surface temperature (satellite), column: "rs__lst_model_heatwave_{year}", legend: lst_model_heatwave_mean, title: "LST model, heatwave days {year} (°C, overpass)", ramp: inferno, decimals: 1}
+    - {group: Surface temperature (satellite), column: "rs__lst_afternoon_heatwave_{year}", legend: lst_afternoon_heatwave_mean, title: "LST afternoon, heatwave days {year} (°C)", ramp: inferno, decimals: 1}
+    - {group: Surface temperature (satellite), column: "rs__lst_night_heatwave_{year}", legend: lst_night_heatwave_mean, title: "LST night, heatwave days {year} (°C)", ramp: inferno, decimals: 1}
     - {group: Surface temperature (satellite), column: rs__lst_night_excess, title: "Night LST excess over the same place without buildings (K)", ramp: inferno, decimals: 1}
     - {group: Vegetation (satellite), column: "rs__ndvi_{year}", title: "Roof NDVI {year}", ramp: rdylgn, decimals: 2}
     - {group: Vegetation (satellite), column: "rs__green_share_100m_{year}", title: "Green share within 100 m {year}", ramp: greens, percent: true}
@@ -312,7 +312,8 @@ satellite:
 # grouping: false drops the thousands separator (years); percent: true for 0-1 shares
 # One legend per indicator: the maps of an indicator share their classes on
 # every layer (cells, buildings via the cell output averaged from the column,
-# stations, satellite bands via `{band}_mean`); `legend: <key>` groups maps by hand.
+# stations, an observed `obs_X` with the model's `X`, satellite bands via
+# `{band}_mean`); `legend: <key>` groups maps by hand.
 # `{year}` in column/title: with one year, that year; with several (years: all
 # above), one map for all of them, drawn for the year of QGIS's temporal
 # controller (View > Panels > Temporal Controller; the latest year while it is

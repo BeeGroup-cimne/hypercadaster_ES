@@ -291,6 +291,22 @@ def test_footprint_overlaps_split_buildings():
     assert len(h) > 3 and h["area"].sum() == pytest.approx(120000, rel=1e-6)
 
 
+
+def test_invalid_footprints_are_repaired_before_the_overlap():
+    import shapely
+    from shapely.geometry import Polygon
+    # A bow tie (self-intersecting ring) across two cells and a ring that folds
+    # back on itself: GEOS refuses to intersect them as they come.
+    bow = Polygon([(80, 10), (120, 50), (120, 10), (80, 50)])
+    fold = Polygon([(10, 10), (60, 10), (60, 60), (30, 60), (30, 0), (10, 0)])
+    g = np.array([bow, fold], dtype=object)
+    assert not shapely.is_valid(g).any()
+    ov = agg.building_cell_overlaps(g, "grid", 100.0, "EPSG:25831")
+    assert ov.groupby("row")["frac"].sum().tolist() == pytest.approx([1, 1])
+    assert set(ov.loc[ov.row == 0, "cell"]) == {"0_0", "1_0"}
+    assert ov["area"].sum() == pytest.approx(shapely.area(shapely.make_valid(g)).sum())
+    assert not shapely.is_valid(g).any()                           # the input is left alone
+
 def test_jenks_keeps_its_classes_with_outliers():
     rng = np.random.default_rng(0)
     years = np.r_[1000, 1100, rng.normal(1965, 25, 5000).round()]
@@ -321,3 +337,16 @@ def test_aggregations_as_input(frame, raster, tmp_path, monkeypatch):
     grid = gpd.read_file(out["gpkg"], layer="grid_50m")
     assert grid["cell_area_ha"].round(3).eq(0.25).all()          # 50 m squares
     assert grid["n_buildings"].sum() >= len(frame)
+
+
+def test_municipality_outline_survives_a_self_crossing_zone(tmp_path):
+    import geopandas as gpd
+    from shapely.geometry import Polygon, box
+    from hypercadaster_ES import utils
+    d = tmp_path / "parcels" / "unzip"
+    d.mkdir(parents=True)
+    bow = Polygon([(0, 0), (100, 100), (100, 0), (0, 100)])          # crosses itself
+    z = gpd.GeoDataFrame({"label": ["a", "b"]}, geometry=[bow, box(100, 0, 200, 100)], crs="EPSG:25831")
+    z.to_file(d / "A.ES.SDGC.CP.99999.cadastralzoning.gml", layer="CadastralZoning", driver="GML")
+    a = utils.municipality_area(str(tmp_path), "99999", "EPSG:25831", closing_m=1.0)
+    assert a.is_valid and a.area > 10000

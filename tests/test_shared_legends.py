@@ -70,3 +70,15 @@ def test_a_map_can_name_its_legend():
     legends = agg.shared_legends([(a, [{"column": "x", "legend": "k"}], {}, None),
                                   (b, [{"column": "y", "legend": "k"}], {}, None)])
     assert legends["k"]["breaks"][-1] == 3.0
+
+
+def test_observed_values_share_the_model_legend():
+    cells = pd.DataFrame({"wind_mean_2025": np.linspace(1.2, 3.8, 200), "n_buildings": 1})
+    st = pd.DataFrame({"obs_wind_mean_2025": np.linspace(0.7, 7.3, 30),
+                       "err_wind_mean_2025": np.linspace(-5, 5, 30)})
+    legends = agg.shared_legends(
+        [(cells, [{"column": "wind_mean_{year}"}], {}, None),
+         (st, [{"column": "obs_wind_mean_{year}"}, {"column": "err_wind_mean_{year}"}], {}, None)])
+    br = legends["wind_mean_{year}"]["breaks"]
+    assert br[0] <= 0.7 + 1e-9 and br[-1] >= 7.3 - 1e-9
+    assert "err_wind_mean_{year}" not in legends            # the error keeps its own

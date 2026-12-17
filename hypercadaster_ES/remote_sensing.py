@@ -141,7 +141,7 @@ def lst_fusion_paths(rs_dir, cadaster_codes=(), year=None, months=DEFAULT_MONTHS
 def _aoi_wgs84(aoi, aoi_crs):
     if isinstance(aoi, (gpd.GeoDataFrame, gpd.GeoSeries)):
         geoms = aoi.geometry if isinstance(aoi, gpd.GeoDataFrame) else aoi
-        return geoms.to_crs("EPSG:4326").union_all()
+        return shapely.union_all(utils.valid_geometries(geoms.to_crs("EPSG:4326")))
     return gpd.GeoSeries([aoi], crs=aoi_crs).to_crs("EPSG:4326").iloc[0]
 
 

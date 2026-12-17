@@ -6,10 +6,14 @@ An area too large for one run (default: all of Catalonia, ~950 municipalities,
 for groups of neighbouring municipalities, then one GeoPackage and QGIS project
 for the whole.
 
-1. The municipalities of ``provinces`` are split into groups no larger than the
-   Barcelona box (``utils.split_municipalities``: at most ``max_buildings``
-   buildings, counted from the CAT files, and an outline of ``max_extent_deg``),
-   the Barcelona box itself (its caches) being the first.
+1. The municipalities of ``provinces`` are split into groups of neighbours
+   that fit in the computer's memory (``utils.split_municipalities``):
+   ``max_memory_gb`` (default: 80 % of what the process may use, its systemd
+   ``MemoryMax`` or the RAM) against each group's estimated peak, from its
+   buildings (counted from the CAT files) and its outline's area (the 10 m
+   satellite composite covers it whole; ``utils.MEMORY_MODEL``). A group is at
+   least one municipality. The Barcelona box itself (its caches) is the first.
+   Each group logs its estimated and measured peak.
 2. Each group goes through ``hc.merge_bounding_box`` and ``export_merged``
    (its own GeoPackage, QGIS project and satellite raster in
    ``{wd}/aggregations/{group}/``), and its merged frame is saved there
@@ -42,8 +46,7 @@ wd = "/mnt/data2/hypercadaster_ES"          # working directory: downloads, cach
 name = "catalonia"                          # the merged output
 provinces = ["08", "17", "25", "43"]        # INE province codes: Barcelona, Girona, Lleida, Tarragona
 first = [1.9, 41.2, 2.6, 41.6]              # a box run on its own first (its caches are reused)
-max_buildings = 470_000                     # per group (the Barcelona box: ~470 000)
-max_extent_deg = (1.1, 0.65)                # per group outline (lon, lat)
+max_memory_gb = "auto"                      # per group: 80 % of MemoryMax / RAM, or GB
 aggregations = ["buildings", "grid_100m", "h3_100m"]
 merge_kwargs = dict(
     use_CAT_files=True, CAT_files_rel_dir="cadaster/CAT_files",  # dwellings, areas per use
@@ -61,8 +64,7 @@ counts = utils.cat_building_counts(f"{wd}/cadaster/CAT_files", cad.values())
 weights = {k: counts.get(str(cad[k]), 0) for k in ine}
 head = [c for c in utils.get_ine_codes_from_bounding_box(wd, first) if c in set(ine)]
 groups = [(first, None)] + utils.split_municipalities(
-    wd, [c for c in ine if c not in set(head)], weights=weights,
-    max_weight=max_buildings, max_extent_deg=max_extent_deg)
+    wd, [c for c in ine if c not in set(head)], weights=weights, max_memory_gb=max_memory_gb)
 utils.log_step(f"{len(ine)} municipalities, ~{sum(weights.values())} buildings: "
                f"{len(groups)} groups")
 
@@ -76,12 +78,18 @@ for i, (bbox, codes) in enumerate(groups, start=1):
     if os.path.exists(done):
         utils.log_step(f"Group {i}/{len(groups)} {tile}: done")
         continue
+    n = sum(weights.get(c, 0) for c in (codes or head))
+    est = utils.bbox_memory_gb(bbox, n)
     utils.log_step(f"Group {i}/{len(groups)} {tile}: "
-                   + (f"{len(codes)} municipalities" if codes else f"the box {bbox}"))
-    gdf = hc.merge_bounding_box(wd, bbox, ine_codes=codes, **merge_kwargs)
-    hc.aggregation.export_merged(gdf, wd, bbox=bbox, aggregations=aggregations)
-    gdf.to_pickle(f"{out_dir}/{tile}_merged.pkl", compression="gzip")
-    del gdf
+                   + (f"{len(codes)} municipalities" if codes else f"the box {bbox}")
+                   + f", ~{n} buildings, estimated peak {est:.0f} GB")
+    with utils.peak_memory() as pm:
+        gdf = hc.merge_bounding_box(wd, bbox, ine_codes=codes, **merge_kwargs)
+        hc.aggregation.export_merged(gdf, wd, bbox=bbox, aggregations=aggregations)
+        gdf.to_pickle(f"{out_dir}/{tile}_merged.pkl", compression="gzip")
+        del gdf
+    if pm.gb is not None:
+        utils.log_detail(f"Group {i}: peak memory {pm.gb:.1f} GB (estimated {est:.0f} GB)")
     open(done, "w").close()
 
 # 3. One output for the whole.

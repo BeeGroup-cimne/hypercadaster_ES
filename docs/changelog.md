@@ -2,7 +2,27 @@
 
 All notable changes to hypercadaster_ES will be documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.7.1] - 2026-12-15
+## [1.7.1] - 2026-12-17
+
+### 🧮 Groups sized by the computer's memory
+
+- `utils.split_municipalities(max_memory_gb="auto")`: groups of neighbouring
+  municipalities whose estimated peak memory (`utils.MEMORY_MODEL`: a base, the
+  buildings and the outline's area, which the 10 m satellite composite covers
+  whole; `estimate_memory_gb`, `bbox_memory_gb`) fits 80 % of what the process
+  may use (its cgroup's `MemoryMax`, e.g. a systemd unit's, or the RAM:
+  `memory_limit_gb`, `memory_budget_gb`), never smaller than one municipality
+  (one over the budget runs alone). The split is the same on every start, so a
+  resumed run finds its groups. All of Catalonia: 19 groups for 52 GB, run
+  in 15 h 24 min; the model is fitted to their measured peaks (27 - 44 GB,
+  at most 4 GB above the estimate).
+- `utils.peak_memory()`: the peak resident memory of a block (`VmHWM`, reset
+  through `/proc/self/clear_refs`); the tiles example logs it per group with
+  its estimate.
+- Self-crossing Catastro footprints and zoning polygons are repaired
+  (`utils.valid_geometries`) before the building-to-cell overlaps and the
+  outlines of the area, the satellite search and the coastline are built; two
+  of them stopped the all-Catalonia run.
 
 ### 🌬️ Wind, irradiance, rain and humidity aligned to the weather stations
 
@@ -39,9 +59,10 @@ All notable changes to hypercadaster_ES will be documented in this file. The for
   polygons, not only Spain's census tracts.
 - One legend per indicator: the maps of an indicator share their classes on
   every layer that has it (grid, H3, the buildings through the cell output
-  averaged from their column, the weather stations, the satellite bands through
-  their cell means), computed over all their values (`aggregation.shared_legends`;
-  a map's `legend:` key groups maps by hand).
+  averaged from their column, the weather stations with their observed values
+  next to the model's, the satellite bands through their cell means), computed
+  over all their values (`aggregation.shared_legends`; a map's `legend:` key
+  groups maps by hand, as the buildings' heatwave LST with the cells').
 - QGIS's animation runs from 1 January of the first year every multi-year map
   has data to 31 December of the last one (`aggregation.temporal_range`; e.g.
   2023–2025 with the income atlas from 2021), not over every year any map has.

@@ -286,7 +286,7 @@ def building_cell_overlaps(geoms, kind, arg, crs):
         footprint without area (a point, a line) goes whole to the cell of its
         centroid, with ``area`` 0.
     """
-    geoms = np.asarray(geoms, dtype=object)
+    geoms = utils.valid_geometries(geoms)
     n = len(geoms)
     full = shapely.area(geoms)
     b = shapely.bounds(geoms)
@@ -624,7 +624,8 @@ def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
     area_geom = None
     if area is not None:
         if isinstance(area, (gpd.GeoSeries, gpd.GeoDataFrame)):
-            area_geom = area.to_crs(crs).geometry.union_all() if area.crs else area.geometry.union_all()
+            area_geom = shapely.union_all(utils.valid_geometries(
+                area.to_crs(crs).geometry if area.crs else area.geometry))
         else:
             area_geom = area
         shapely.prepare(area_geom)
@@ -1102,10 +1103,12 @@ def legend_key(m, aliases=None):
     """The indicator a map shows, shared by the maps of it on every layer
     (cells, buildings, stations, rasters), so they share their classes: its
     ``legend`` key, else its column, a building column being named as the
-    cell output averaged from it (``aliases``)."""
+    cell output averaged from it (``aliases``) and a station's observed
+    ``obs_X`` as the model's ``X``."""
     if m.get("legend"):
         return str(m["legend"])
     col = str(m.get("column", ""))
+    col = col[4:] if col.startswith("obs_") else col
     return (aliases or {}).get(col, col)
 
 
