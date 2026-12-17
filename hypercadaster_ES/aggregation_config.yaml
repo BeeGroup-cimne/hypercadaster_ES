@@ -174,9 +174,23 @@ buildings:
 # `derived` ones above, `{year}` = the years of `years` (default: buildings'
 # `years`), `*` / `?` wildcards; missing ones are left out. With the
 # municipalities' outline, only the buildings inside it.
+# The GeoPackages: split (default), one file per layer and group of maps,
+# {name}_{layer}_{group}.gpkg, with the ids and the columns of the group's maps
+# (every year; the columns no map draws in {name}_{layer}_other.gpkg), the
+# stations in {name}_weather_stations.gpkg, the column provenance in
+# {name}_columns.csv and the index in {name}_files.json. QGIS reads a narrow
+# table much faster than one with every column of every year
+# (aggregation.read_output joins a layer back). split: false writes it all
+# into {name}.gpkg.
+geopackage:
+  split: true
+
 building_layer:
   enabled: true
   name: buildings
+  # Drawn in QGIS from 1:100 000 in: zoomed out to a region, a million
+  # footprints are a few pixels each and only slow the map down (null: always).
+  max_scale: 100000
   columns:
     - building_reference
     - cadaster_code
@@ -320,6 +334,11 @@ satellite:
 # off), its classes over all the years.
 qgis:
   enabled: true
+  # Zoomed out beyond 1:scale, each grid / H3 map is drawn from coarser cells
+  # of ~size_m (the mean of the cells they hold, so on the same legend): a
+  # region's millions of 100 m cells are under a pixel each and slow to draw.
+  # From 1:scale in, the cells themselves. null: always the cells.
+  overview: {size_m: 1000, scale: 150000}
   # Legend of every map (vector and raster): classes and method, unless a map
   # sets its own `classes` / `method`. Amount maps whose cells are mostly 0
   # (dwellings in the fields) give 0 a grey class of its own, within these.

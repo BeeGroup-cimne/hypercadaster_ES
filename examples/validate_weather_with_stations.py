@@ -26,7 +26,6 @@ other network (within 1 km) is left out with it.
 Needs the ERA5-Land / DEM / census caches of a previous run in ``wd`` (missing
 ERA5-Land tiles are downloaded).
 """
-import geopandas as gpd
 import hypercadaster_ES as hc
 from hypercadaster_ES import validation
 
@@ -38,8 +37,8 @@ name = "bbox_1p9_41p2_2p6_41p6"               # the aggregation with night LST a
 
 stations = validation.station_inventory(wd, source)
 stations = stations[stations["provincia"].isin(provinces)]
-buildings = gpd.read_file(f"{wd}/aggregations/{name}/{name}.gpkg", layer="buildings",
-                          columns=["building_reference"]).geometry
+buildings = hc.aggregation.read_output(f"{wd}/aggregations/{name}", name, "buildings",
+                                       columns=["building_reference"]).geometry
 
 table = validation.validate_weather(
     wd, year, stations, source=source,

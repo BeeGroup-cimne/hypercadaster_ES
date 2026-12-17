@@ -20,7 +20,10 @@ Manifest (JSON)::
      "temporal": {"start": 2023, "end": 2025}}
 
 A layer's ``group`` puts it in a subgroup of its group (in the order they
-first appear); ``years`` makes it a temporal layer redrawn at every step of
+first appear); ``overview`` (``{"source", "layer", "scale", "label",
+"cells"}``) makes the map a group of two layers, the overview's coarser cells
+zoomed out beyond 1:``scale`` and the layer's own from there in;
+``max_scale`` draws a layer only from 1:``max_scale`` in; ``years`` makes it a temporal layer redrawn at every step of
 the temporal controller (its expression reads ``@map_start_time``), and
 ``temporal`` sets the project's time range (1 January of ``start`` to 31
 December of ``end``), a year per step.
@@ -201,6 +204,11 @@ def _make_layer(spec):
             style(layer, spec.get("params") or {})
         except Exception as exc:  # a style never stops the project
             print(f"warning: style {spec.get('style')} of {name!r}: {exc}", file=sys.stderr)
+    if spec.get("max_scale"):
+        # Drawn from this scale in (QGIS's "minimum" is the zoomed-out end).
+        layer.setScaleBasedVisibility(True)
+        layer.setMinimumScale(float(spec["max_scale"]))
+        layer.setMaximumScale(0.0)
     if spec.get("years") and kind == "vector":
         props = layer.temporalProperties()
         props.setIsActive(True)
@@ -230,6 +238,38 @@ def _set_time(project, temporal):
     ts.setFramesPerSecond(1)
     project.writeEntry("TemporalControllerWidget", "/NavigationMode",
                        int(Qgis.TemporalNavigationMode.Animated.value))
+
+
+def _add_with_overview(project, parent, spec, layer, counts):
+    """A map drawn from coarser cells zoomed out: a group named as the map with
+    the overview layer (beyond 1:``scale``) and the cells (from it in), both
+    checked, so the map is switched on and off as one."""
+    ov = spec["overview"]
+    scale = float(ov["scale"])
+    ospec = {k: v for k, v in spec.items() if k not in ("overview", "max_scale")}
+    ospec.update(source=ov["source"], layer=ov["layer"], name=f"{spec['name']} ({ov['label']})")
+    olayer = _make_layer(ospec)
+    layer.setName(f"{spec['name']} ({ov['cells']})")
+    # QGIS: "minimum" is the zoomed-out end, 0 no limit.
+    layer.setScaleBasedVisibility(True)
+    layer.setMinimumScale(scale)
+    layer.setMaximumScale(0.0)
+    node = parent.addGroup(spec["name"])
+    if olayer is not None:
+        olayer.setScaleBasedVisibility(True)
+        olayer.setMinimumScale(0.0)
+        olayer.setMaximumScale(scale)
+        project.addMapLayer(olayer, False)
+        on = node.addLayer(olayer)
+        on.setItemVisibilityChecked(True)
+        on.setExpanded(False)
+        counts["layers"] += 1
+    else:
+        counts["invalid"] += 1
+    fn = node.addLayer(layer)
+    fn.setItemVisibilityChecked(True)
+    fn.setExpanded(False)
+    return node
 
 
 def build(manifest):
@@ -264,7 +304,10 @@ def build(manifest):
                     parent.setExpanded(False)
                     parent.setIsMutuallyExclusive(bool(gspec.get("exclusive", False)))
                     parent.setItemVisibilityChecked(False)
-            node = parent.addLayer(layer)
+            if spec.get("overview"):
+                node = _add_with_overview(project, parent, spec, layer, counts)
+            else:
+                node = parent.addLayer(layer)
             node.setItemVisibilityChecked(spec.get("visible", False))
             node.setExpanded(False)
             if spec.get("visible") and parent is not group:

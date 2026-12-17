@@ -368,10 +368,26 @@ remaining offset) and a labelled group of point maps on top of the project.
 merged building frame onto the grids of `aggregation_config.yaml` (packaged
 default: the buildings, a 100 m grid and ~100 m H3 hexagons; any list of
 `buildings`, `grid_{size}m`, `h3_{size}m`, `h3_r{res}` with `aggregations=`,
-`parse_aggregations`) and writes `{name}.gpkg` (one layer
-per grid + an `aggregation_columns` provenance table), the gap-filled satellite
+`parse_aggregations`) and writes the GeoPackages, the gap-filled satellite
 raster and `{name}.qgz`, a styled QGIS project built by `_qgis_builder.py`
 under QGIS's own Python (`HC_QGIS_PYTHON` or `python3` with PyQGIS).
+
+- GeoPackages (`geopackage: split`, the default): one per layer and group of
+  maps, `{name}_{layer}_{group}.gpkg` (the ids and the group's columns for
+  every year; the columns no map draws in `{name}_{layer}_other.gpkg`; rows
+  with all of them empty left out), `{name}_weather_stations.gpkg`, the
+  provenance `{name}_columns.csv` and the index `{name}_files.json`.
+  `read_output(out_dir, name, layer, columns=None)` joins a layer back,
+  `output_files` / `output_columns` list them; `split: false` writes one
+  `{name}.gpkg` (a layer per grid + `aggregation_columns`). QGIS reads a narrow
+  table much faster than one with every column of every year.
+- Zoomed out, each grid / H3 map is drawn from ~1 km cells
+  (`overview_layer`: 10 × 10 grid cells, the H3 parent at resolution 8), each
+  the mean of the cells it holds, so on the same legend; from 1:150 000 in,
+  from the cells themselves (`qgis: overview: {size_m, scale}`). One entry of
+  the layer tree holds both. The building footprints draw from 1:100 000 in
+  (`building_layer: max_scale`). All of Catalonia: a zoomed-out redraw of the
+  100 m grid 21 s → 0.2 s.
 
 - The config lists the building columns and their aggregation (`sum`, `mean`,
   weighted mean, `sum_per_ha`, `share` of values, ...), `{year}` / wildcard

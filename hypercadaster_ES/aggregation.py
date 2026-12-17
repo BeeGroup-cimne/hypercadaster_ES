@@ -10,8 +10,8 @@ What is aggregated is set in a YAML file (default: the packaged
   ``share`` of buildings with some ``values``). Columns may carry a ``{year}``
   placeholder (``so__net_income_per_household_{year}``) and ``derived`` columns
   can be computed first from a pandas expression. **An entry whose column is
-  not in the frame is skipped** (and listed in the ``aggregation_columns``
-  table of the GeoPackage), so one file serves frames with and without the
+  not in the frame is skipped** (and listed in the provenance table,
+  ``{name}_columns.csv``), so one file serves frames with and without the
   optional layers.
 - **satellite**: which statistics of the NDVI / LST raster
   (:mod:`hypercadaster_ES.remote_sensing`) to keep. Cell values come from the
@@ -544,13 +544,194 @@ def parse_aggregations(aggregations):
     return out
 
 
+def _cell_label(kind, arg):
+    return f"{float(arg):g} m" if kind == "grid" else f"H3 r{int(arg)}"
+
+
+def overview_layer(layer, kind, arg, size_m, crs, columns=None):
+    """The cells of ``layer`` gathered into coarser ones of about ``size_m``
+    for the maps zoomed out (a region's millions of 100 m cells are under a
+    pixel each and slow to draw): square blocks of ``round(size_m / side)``
+    cells of a grid (``kind="grid"``, ``arg`` its side), the parent hexagons
+    of the resolution closest to ``size_m`` of H3 (``arg`` its resolution).
+    Each holds the mean of its cells' values (the ``columns``, numeric; NaN
+    left out), so it is on the cells' scale and legend, and ``n_buildings``
+    their mean too (> 0 where any has buildings). ``None`` when the cells are
+    not finer than ``size_m``. ``.attrs["label"]``: ``"1000 m"`` / ``"H3 r8"``."""
+    cols = [c for c in (layer.columns if columns is None else columns)
+            if c in layer.columns and c != layer.geometry.name
+            and pd.api.types.is_numeric_dtype(layer[c])]
+    cols = ["n_buildings"] + [c for c in cols if c != "n_buildings"]
+    if kind == "grid":
+        k = int(round(float(size_m) / float(arg)))
+        if k < 2:
+            return None
+        ij = layer["cell_id"].str.split("_", expand=True).astype(np.int64).to_numpy()
+        pi, pj = np.floor_divide(ij[:, 0], k), np.floor_divide(ij[:, 1], k)
+        parent = np.char.add(np.char.add(pi.astype(str), "_"), pj.astype(str))
+        key, side = "cell_id", float(arg) * k
+        label = f"{side:g} m"
+    else:
+        import h3
+        res = h3_resolution_for(size_m)
+        if res >= int(arg):
+            return None
+        parent = np.array([h3.cell_to_parent(h, res) for h in layer["h3_id"]], dtype=object)
+        key, label = "h3_id", f"H3 r{res}"
+    out = layer[cols].apply(pd.to_numeric, errors="coerce").groupby(parent).mean()
+    out.index.name = key
+    out = out.reset_index()
+    geoms = (grid_cell_geometries(out[key].to_numpy(), side) if kind == "grid"
+             else h3_cell_geometries(out[key].to_numpy(), crs))
+    out = gpd.GeoDataFrame(out, geometry=geoms, crs=crs)
+    out.attrs["label"] = label
+    return out
+
+
+#: The file of the columns no map draws, when the layers are split.
+OTHER_GROUP = "Other"
+
+
+def group_columns(columns, maps, base=()):
+    """``{group: columns}`` of a layer split by its maps' ``group``: each
+    group gets the columns its maps draw (every year of a ``{year}`` map),
+    :data:`OTHER_GROUP` the ones no map draws; ``base`` columns (ids) in none."""
+    base = set(base)
+    out = {}
+    for m in maps:
+        col = m.get("column")
+        if not col:
+            continue
+        cols = (list(_year_columns(columns, col).values()) if "{year}" in col
+                else [col] if col in columns else [])
+        g = out.setdefault(m.get("group") or "Maps", [])
+        g += [c for c in cols if c not in g and c not in base]
+    out = {g: c for g, c in out.items() if c}
+    used = {c for v in out.values() for c in v}
+    rest = [c for c in columns if c not in used and c not in base]
+    if rest:
+        out[OTHER_GROUP] = rest
+    return out
+
+
+def _write_layer(layer, layer_name, maps, out_dir, name, base, split, whole=False):
+    """Write ``layer``: in ``{name}.gpkg`` (not ``split``), whole in
+    ``{name}_{layer}.gpkg`` (``whole``) or one ``{name}_{layer}_{group}.gpkg``
+    per :func:`group_columns` group, holding ``base`` + the group's columns,
+    without the rows where they are all empty (QGIS reads a narrow table much
+    faster than one with every column). Returns ``{group: path}`` (``None``
+    for the group of a whole layer)."""
+    import pyogrio
+    if not split:
+        path = os.path.join(out_dir, f"{name}.gpkg")
+        pyogrio.write_dataframe(layer, path, layer=layer_name, driver="GPKG")
+        return {None: path}
+    if whole:
+        path = os.path.join(out_dir, f"{name}_{layer_name}.gpkg")
+        pyogrio.write_dataframe(layer, path, layer=layer_name, driver="GPKG")
+        return {None: path}
+    geom = layer.geometry.name
+    cols = [c for c in layer.columns if c != geom]
+    base = [c for c in base if c in layer.columns]
+    out = {}
+    for g, gc in group_columns(cols, maps, base).items():
+        keep = layer[gc].notna().any(axis=1).to_numpy()
+        path = os.path.join(out_dir, f"{name}_{layer_name}_{_slug(g)}.gpkg")
+        pyogrio.write_dataframe(layer.loc[keep, base + gc + [geom]], path, layer=layer_name,
+                                driver="GPKG")
+        out[g] = path
+    return out
+
+
+def _remove_outputs(out_dir, name):
+    """The GeoPackages of a previous export of ``name`` (the one file, or the
+    split ones its ``{name}_files.json`` lists)."""
+    index = os.path.join(out_dir, f"{name}_files.json")
+    paths = [os.path.join(out_dir, f"{name}.gpkg"), os.path.join(out_dir, f"{name}_columns.csv")]
+    if os.path.exists(index):
+        with open(index, encoding="utf-8") as fh:
+            paths += [os.path.join(out_dir, f) for v in json.load(fh).values() for f in v.values()]
+        paths.append(index)
+    for p in paths:
+        if os.path.exists(p):
+            os.remove(p)
+
+
+def output_files(out_dir, name):
+    """``{layer: [paths]}`` of an export: its split GeoPackages
+    (``{name}_files.json``), else every layer of ``{name}.gpkg``."""
+    index = os.path.join(out_dir, f"{name}_files.json")
+    if os.path.exists(index):
+        with open(index, encoding="utf-8") as fh:
+            return {lyr: list(dict.fromkeys(os.path.join(out_dir, f) for f in v.values()))
+                    for lyr, v in json.load(fh).items()}
+    import pyogrio
+    gpkg = os.path.join(out_dir, f"{name}.gpkg")
+    if not os.path.exists(gpkg):
+        return {}
+    return {str(lyr): [gpkg] for lyr, _ in pyogrio.list_layers(gpkg) if lyr != "aggregation_columns"}
+
+
+def read_output(out_dir, name, layer, columns=None, read_geometry=True):
+    """One layer of an export (``grid_100m``, ``h3_100m``, ``buildings``,
+    ``weather_stations``) as one frame, its split files joined back on the
+    layer's id (a row a file left out, all its columns empty, is NaN there).
+    ``columns``: only these (the ids always)."""
+    import pyogrio
+    paths = output_files(out_dir, name).get(layer)
+    if not paths:
+        raise FileNotFoundError(f"no layer {layer!r} in the export {name!r} of {out_dir}")
+    parts, key, crs = [], None, None
+    for p in paths:
+        info = pyogrio.read_info(p, layer=layer)
+        fields = info["fields"].tolist()
+        crs = crs or info.get("crs")
+        if key is None:
+            key = next((k for k in ("cell_id", "h3_id", "building_reference", "station")
+                        if k in fields), None)
+        want = [c for c in fields if columns is None or c in columns or c == key]
+        t = pyogrio.read_dataframe(p, layer=layer, columns=want, read_geometry=read_geometry)
+        if read_geometry:
+            t = pd.DataFrame(t).rename(columns={t.geometry.name: "geometry"})
+        parts.append(t)
+    if len(parts) == 1 or key is None:
+        out = parts[0]
+    else:
+        order = list(dict.fromkeys(c for t in parts for c in t.columns))
+        out = None
+        for t in parts:
+            t = t.set_index(key)
+            out = t if out is None else out.combine_first(t)
+        out = out.reset_index()[order]
+    if read_geometry:
+        out = gpd.GeoDataFrame(out, geometry="geometry", crs=crs)
+    return out
+
+
+def output_columns(out_dir, name):
+    """The provenance table of an export (``output``, ``source_column``,
+    ``aggregation``, ``status``)."""
+    csv = os.path.join(out_dir, f"{name}_columns.csv")
+    if os.path.exists(csv):
+        return pd.read_csv(csv, keep_default_na=False)
+    import pyogrio
+    return pyogrio.read_dataframe(os.path.join(out_dir, f"{name}.gpkg"), layer="aggregation_columns")
+
+
 def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
                          satellite_label=None, qgis_python=None, verbose=True,
                          extra_rasters=None, area=None, aggregations=None, stations=None,
                          satellite_cells=None, project_raster=None):
     """Aggregate ``gdf`` (and the satellite rasters) per the config onto the
-    configured grids, write ``{out_dir}/{name}.gpkg`` and, when PyQGIS is
-    available, ``{out_dir}/{name}.qgz``.
+    configured grids, write the GeoPackages and, when PyQGIS is available,
+    ``{out_dir}/{name}.qgz``. The GeoPackages (config ``geopackage: split``,
+    default): one per layer and group of maps, ``{name}_{layer}_{group}.gpkg``
+    (``grid_100m``, ``h3_100m``, ``buildings``; the ids and the group's columns
+    for every year; the columns no map draws in ``..._other.gpkg``),
+    ``{name}_weather_stations.gpkg``, the column provenance
+    ``{name}_columns.csv`` and the index ``{name}_files.json``
+    (:func:`read_output` joins a layer back); with ``split: false``, all in
+    ``{name}.gpkg``.
 
     Parameters
     ----------
@@ -610,7 +791,8 @@ def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
     Returns
     -------
     dict
-        ``{"gpkg": path, "qgis": path or None, "layers": {layer: GeoDataFrame},
+        ``{"gpkg": path (one file) or None (split), "files": {layer: {group:
+        path}}, "qgis": path or None, "layers": {layer: GeoDataFrame},
         "skipped": [(entry, reason)], "raster": path or None}``.
     """
     from hypercadaster_ES import remote_sensing as rs
@@ -676,7 +858,7 @@ def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
     if raster_out is None and project_raster and os.path.exists(project_raster):
         raster_out = project_raster
 
-    layers = {}
+    layers, cell_kinds = {}, {}
     cells_mode = cfg.get("cells", "all")
     if aggregations is None:
         aggregations = cfg.get("aggregations") or cfg.get("tessellations") or DEFAULT_AGGREGATIONS
@@ -752,6 +934,7 @@ def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
             if spec["agg"] == "sum_per_ha":
                 layer[spec["name"]] = layer[spec["name"]] / layer["cell_area_ha"]
         layers[layer_name] = layer
+        cell_kinds[layer_name] = (kind, arg)
         utils.log_detail(f"{layer_name}: {len(layer)} cells, "
                          f"{int(layer['n_buildings'].gt(0).sum())} with buildings"
                          + (f", {int(inside.sum())} inside the area" if area_geom is not None else ""))
@@ -770,11 +953,34 @@ def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
             if verbose:
                 utils.log_detail(f"aggregation: skipped {spec['name']} (no values)")
 
-    # GeoPackage: one layer per tessellation + the column provenance table.
-    if os.path.exists(gpkg):
-        os.remove(gpkg)
+    # Coarser cells for the maps zoomed out (the mean of the cells they hold).
+    qcfg = cfg.get("qgis") or {}
+    ocfg = qcfg.get("overview") or {}
+    overviews = {}
+    if ocfg.get("size_m") and qcfg.get("enabled", True):
+        for layer_name, layer in layers.items():
+            mapped = [c for g, cols in group_columns(layer.columns, qcfg.get("maps") or []).items()
+                      if g != OTHER_GROUP for c in cols]
+            ov = overview_layer(layer, *cell_kinds[layer_name], float(ocfg["size_m"]), crs,
+                                columns=mapped)
+            if ov is not None:
+                overviews[layer_name] = ov
+                utils.log_detail(f"{layer_name}: {len(ov)} overview cells of "
+                                 f"{ov.attrs['label']} for the maps zoomed out")
+
+    # GeoPackages: one layer per tessellation (split by the maps' groups, or
+    # all in one file) + the column provenance table.
+    split = bool((cfg.get("geopackage") or {}).get("split", True))
+    _remove_outputs(out_dir, name)
+    files = {}
     for layer_name, layer in layers.items():
-        layer.to_file(gpkg, layer=layer_name, driver="GPKG")
+        key = "cell_id" if "cell_id" in layer.columns else "h3_id"
+        files[layer_name] = _write_layer(layer, layer_name, qcfg.get("maps") or [], out_dir, name,
+                                         [key, "n_buildings", "cell_area_ha"], split)
+        if layer_name in overviews:
+            files[f"{layer_name}_overview"] = _write_layer(
+                overviews[layer_name], f"{layer_name}_overview", qcfg.get("maps") or [], out_dir,
+                name, [key, "n_buildings"], split)
     provenance = pd.DataFrame(
         [{"output": s["name"], "source_column": s["column"], "aggregation": s["agg"]
           + (f" weighted by {s['weight']}" if s.get("weight") else "")
@@ -786,8 +992,11 @@ def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
          for s in specs]
         + [{"output": "", "source_column": str(k), "aggregation": "", "status": f"skipped: {r}"}
            for k, r in skipped])
-    import pyogrio
-    pyogrio.write_dataframe(provenance, gpkg, layer="aggregation_columns", driver="GPKG")
+    if split:
+        provenance.to_csv(os.path.join(out_dir, f"{name}_columns.csv"), index=False)
+    else:
+        import pyogrio
+        pyogrio.write_dataframe(provenance, gpkg, layer="aggregation_columns", driver="GPKG")
 
     # The footprints themselves, with their own indicators.
     lcfg = cfg.get("building_layer") or {}
@@ -803,7 +1012,8 @@ def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
         if area_geom is not None:
             pts = shapely.centroid(blayer.geometry.values)
             blayer = blayer[shapely.contains_xy(area_geom, shapely.get_x(pts), shapely.get_y(pts))]
-        blayer.to_file(gpkg, layer=bname, driver="GPKG")
+        files[bname] = _write_layer(blayer, bname, lcfg.get("maps") or [], out_dir, name,
+                                    ["building_reference"], split)
         building_layer = (bname, blayer, lcfg.get("maps") or [])
         utils.log_detail(f"{bname}: {len(blayer)} footprints, {len(cols)} columns")
 
@@ -817,19 +1027,26 @@ def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
     if wcfg.get("enabled", True) and stations is not None and len(stations):
         sname = wcfg.get("name", "weather_stations")
         slayer = weather_station_layer(stations.to_crs(crs), specs)
-        slayer.to_file(gpkg, layer=sname, driver="GPKG")
+        files[sname] = _write_layer(slayer, sname, [], out_dir, name, [], split, whole=True)
         station_layer = (sname, slayer, wcfg.get("maps") or [])
         utils.log_detail(f"{sname}: {len(slayer)} stations, {slayer.shape[1] - 1} columns")
 
+    with open(os.path.join(out_dir, f"{name}_files.json"), "w", encoding="utf-8") as fh:
+        json.dump({lyr: {g: os.path.basename(f) for g, f in v.items()} for lyr, v in files.items()},
+                  fh, indent=1)
     qgz = None
-    qcfg = cfg.get("qgis") or {}
     if qcfg.get("enabled", True) and (layers or building_layer is not None):
         qgz = write_qgis_project(out_dir, name, layers, raster_out, crs, qcfg,
                                  satellite_label=satellite_label, qgis_python=qgis_python,
                                  building_columns={s["name"]: s["empty"] for s in specs},
                                  building_layer=building_layer, station_layer=station_layer,
-                                 building_aliases=building_aliases(bcfg.get("columns")))
-    return {"gpkg": gpkg, "qgis": qgz, "layers": layers, "skipped": skipped, "raster": raster_out}
+                                 building_aliases=building_aliases(bcfg.get("columns")),
+                                 files=files, building_max_scale=lcfg.get("max_scale"),
+                                 overviews={k: (v, ocfg.get("scale", 150000))
+                                            for k, v in overviews.items()},
+                                 cell_labels={k: _cell_label(*v) for k, v in cell_kinds.items()})
+    return {"gpkg": None if split else gpkg, "files": files, "qgis": qgz, "layers": layers,
+            "overviews": overviews, "skipped": skipped, "raster": raster_out}
 
 
 def weather_station_layer(stations, specs):
@@ -1160,7 +1377,8 @@ def shared_legends(sources, defaults=None):
 def _map_specs(layer, layer_name, maps, gpkg, building_columns, defaults=None, legends=None,
                aliases=None):
     """The configured ``maps`` of one GeoPackage ``layer`` as builder specs
-    (``defaults``: the project-wide ``classes`` / ``method``; ``legends``:
+    (``gpkg``: its file, or ``{group: file}`` of a split layer;
+    ``defaults``: the project-wide ``classes`` / ``method``; ``legends``:
     classes shared with other layers, :func:`shared_legends`, by
     :func:`legend_key`)."""
     defaults = defaults or {}
@@ -1174,7 +1392,11 @@ def _map_specs(layer, layer_name, maps, gpkg, building_columns, defaults=None, l
             r["values"], m, defaults, (r["kind"],))
         if leg is None:
             continue
-        specs.append({"name": r["title"], "type": "vector", "source": gpkg,
+        source = (gpkg.get(m.get("group") or "Maps", gpkg.get(None)) if isinstance(gpkg, dict)
+                  else gpkg)
+        if source is None:
+            continue
+        specs.append({"name": r["title"], "type": "vector", "source": source,
                       "layer": layer_name, "style": "graduated",
                       "visible": False, "group": m.get("group"),
                       "years": r["years"],
@@ -1299,9 +1521,10 @@ def export_tiles(wd, tiles, name, out_dir=None, config=None, aggregations=None,
     the parts' layers (:func:`_combine_satellite_cells`) and the project shows
     a VRT of their rasters; the weather stations of every part are kept once
     (the copy of the part whose municipalities hold the station, else the
-    first). Writes ``{out_dir}/{name}.gpkg`` / ``.qgz`` (default
-    ``{wd}/aggregations/{name}``); returns what :func:`aggregate_and_export`
-    returns.
+    first). Writes the GeoPackages and ``{name}.qgz`` of
+    :func:`aggregate_and_export` in ``out_dir`` (default
+    ``{wd}/aggregations/{name}``) and returns what it returns; the parts may
+    be in either layout (split or one file).
 
     Each part was modelled on its own: the satellite models, the urban heat
     island fit and the station correction (with the stations within 10 km of
@@ -1335,20 +1558,20 @@ def export_tiles(wd, tiles, name, out_dir=None, config=None, aggregations=None,
                              if a is not None else False)
             stations.append(st)
         frames.append(part)
-        gpkg = os.path.join(d, f"{tile}.gpkg")
-        if os.path.exists(gpkg):
-            prov = pyogrio.read_dataframe(gpkg, layer="aggregation_columns")
+        part_files = output_files(d, tile)
+        if part_files:
+            prov = output_columns(d, tile)
             built = set(prov.loc[prov["status"] == "aggregated", "output"])
-            for layer, _ in pyogrio.list_layers(gpkg):
+            for layer, paths in part_files.items():
                 if not (str(layer).startswith("grid_") or str(layer).startswith("h3_")):
                     continue
-                cols = pyogrio.read_info(gpkg, layer=layer)["fields"].tolist()
+                cols = list(dict.fromkeys(c for p in paths
+                                          for c in pyogrio.read_info(p, layer=layer)["fields"]))
                 key = "cell_id" if "cell_id" in cols else "h3_id"
                 sc = [c for c in cols if c not in built
                       and c not in (key, "n_buildings", "cell_area_ha")]
                 if sc:
-                    t = pyogrio.read_dataframe(gpkg, layer=layer, columns=[key] + sc,
-                                               read_geometry=False)
+                    t = read_output(d, tile, layer, columns=sc, read_geometry=False)
                     sat.setdefault(layer, []).append(t.set_index(key))
         r = os.path.join(d, f"{tile}_satellite.tif")
         if os.path.exists(r):
@@ -1437,7 +1660,8 @@ def building_aliases(entries):
 
 def write_qgis_project(out_dir, name, layers, raster_path, crs, qcfg,
                        satellite_label=None, qgis_python=None, building_columns=(),
-                       building_layer=None, station_layer=None, building_aliases=None):
+                       building_layer=None, station_layer=None, building_aliases=None,
+                       files=None, building_max_scale=None, overviews=None, cell_labels=None):
     """Write ``{out_dir}/{name}.qgz`` with one group per tessellation (a
     layer per configured map, the first one visible, in subgroups by the maps'
     ``group``), the satellite rasters and an OpenStreetMap basemap. A map of a
@@ -1454,7 +1678,16 @@ def write_qgis_project(out_dir, name, layers, raster_path, crs, qcfg,
     indicator share their classes on every layer that has it (the cells, the
     buildings: ``building_aliases`` names each building column as the cell
     output averaged from it, the stations, the satellite bands as their cell
-    means ``{band}_mean``; :func:`shared_legends`). Returns the path, or
+    means ``{band}_mean``; :func:`shared_legends`). ``files``: ``{layer:
+    {group: GeoPackage}}`` of split layers (default: all in
+    ``{out_dir}/{name}.gpkg``); ``building_max_scale``: the footprints are drawn
+    only from this scale in (e.g. 100000 for 1:100 000), as at a region's scale
+    their million polygons are a few pixels each. ``overviews``: ``{layer:
+    (coarser layer, scale)}`` (:func:`overview_layer`, written as
+    ``{layer}_overview`` in ``files``): each map of the layer is drawn from the
+    coarser cells when zoomed out beyond 1:``scale`` and from its own from
+    there in, one entry of the layer tree for both, with the same classes
+    (``cell_labels``: ``{layer: "100 m"}`` names the two). Returns the path, or
     ``None`` (with a log line) when no PyQGIS interpreter is found."""
     python = find_qgis_python(qgis_python)
     if python is None:
@@ -1511,7 +1744,20 @@ def write_qgis_project(out_dir, name, layers, raster_path, crs, qcfg,
                        "exclusive": True, "layers": sat_layers})
     first_group = True
     for layer_name, layer in layers.items():
-        specs = _map_specs(layer, layer_name, maps, gpkg, building_columns, qcfg, legends)
+        specs = _map_specs(layer, layer_name, maps, (files or {}).get(layer_name, gpkg),
+                           building_columns, qcfg, legends)
+        if overviews and layer_name in overviews:
+            ov, scale = overviews[layer_name]
+            ov_name = f"{layer_name}_overview"
+            ov_files = (files or {}).get(ov_name, gpkg)
+            for spec in specs:
+                grp = spec.get("group") or "Maps"
+                src = (ov_files.get(grp, ov_files.get(None)) if isinstance(ov_files, dict)
+                       else ov_files)
+                if src is not None:
+                    spec["overview"] = {"source": src, "layer": ov_name, "scale": float(scale),
+                                        "label": ov.attrs.get("label", "overview"),
+                                        "cells": (cell_labels or {}).get(layer_name, layer_name)}
         if specs:
             specs[0]["visible"] = True
         groups.append({"name": layer_name, "expanded": first_group, "visible": first_group,
@@ -1519,14 +1765,18 @@ def write_qgis_project(out_dir, name, layers, raster_path, crs, qcfg,
         first_group = False
     if building_layer is not None:
         bname, blayer, bmaps = building_layer
-        specs = _map_specs(blayer, bname, bmaps, gpkg, {}, qcfg, legends, building_aliases)
+        specs = _map_specs(blayer, bname, bmaps, (files or {}).get(bname, gpkg), {}, qcfg,
+                           legends, building_aliases)
+        if building_max_scale:
+            for spec in specs:
+                spec["max_scale"] = float(building_max_scale)
         if specs:
             specs[0]["visible"] = True
             groups.insert(0, {"name": f"Buildings ({len(blayer)})", "expanded": False,
                               "visible": False, "exclusive": True, "layers": specs})
     if station_layer is not None:
         sname, slayer, smaps = station_layer
-        specs = _map_specs(slayer, sname, smaps, gpkg, {}, qcfg, legends)
+        specs = _map_specs(slayer, sname, smaps, (files or {}).get(sname, gpkg), {}, qcfg, legends)
         for spec in specs:
             spec["params"]["label"] = "name"
         if specs:

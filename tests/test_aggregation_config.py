@@ -111,21 +111,21 @@ def test_aggregate_and_export(frame, raster, tmp_path, monkeypatch):
     cfg = agg.load_config()
     out = agg.aggregate_and_export(frame, str(tmp_path / "out"), "t", config=cfg,
                                    rasters=[raster], verbose=False)
-    assert out["qgis"] is None and os.path.exists(out["gpkg"]) and os.path.exists(out["raster"])
-    import pyogrio
-    names = {n for n, _ in pyogrio.list_layers(out["gpkg"])}
+    assert out["qgis"] is None and os.path.exists(out["raster"])
+    d = str(tmp_path / "out")
+    names = set(agg.output_files(d, "t"))
     try:
         import h3  # noqa: F401
-        expected = {"grid_100m", "h3_100m", "aggregation_columns", "buildings"}
+        expected = {"grid_100m", "h3_100m", "buildings"}
     except ImportError:                       # without the aggregation extra: no H3 layer
-        expected = {"grid_100m", "aggregation_columns", "buildings"}
+        expected = {"grid_100m", "buildings"}
         assert "h3_100m" not in names
     assert expected <= names
-    b = gpd.read_file(out["gpkg"], layer="buildings")
+    b = agg.read_output(d, "t", "buildings")
     assert len(b) == len(frame) and b.geom_type.eq("Polygon").all()
     assert {"building_reference", "n_dwellings", "so__net_income_per_household_2023"} <= set(b.columns)
     assert "so__net_income_per_household_2021" in b.columns         # every year (years: all)
-    grid = gpd.read_file(out["gpkg"], layer="grid_100m")
+    grid = agg.read_output(d, "t", "grid_100m")
     # Every raster cell is kept (cells: all), the buildings fall in two of them.
     assert len(grid) == 4 and grid["n_buildings"].sum() == len(frame)
     assert (grid.loc[grid["n_buildings"] == 0, "dwellings"] == 0).all()
@@ -138,7 +138,7 @@ def test_aggregate_and_export(frame, raster, tmp_path, monkeypatch):
     assert "people_per_dwelling" not in grid.columns
     assert "residents_est" not in grid.columns
     assert "roof_area_m2" not in grid.columns
-    prov = pyogrio.read_dataframe(out["gpkg"], layer="aggregation_columns")
+    prov = agg.output_columns(d, "t")
     assert prov["status"].str.startswith("skipped").any()
     assert set(prov.loc[prov["status"] == "aggregated", "output"]) >= {"dwellings", "built_area_m2"}
 
@@ -238,8 +238,7 @@ def test_empty_cell_rules(frame, raster, tmp_path, monkeypatch):
     # The climate everywhere (two known cells: the nearest one).
     assert g.loc[inside_empty, "heatwave_days_2025"] == 40
     assert g.loc[outside_empty, "heatwave_days_2025"] == 50
-    import pyogrio
-    prov = pyogrio.read_dataframe(out["gpkg"], layer="aggregation_columns").set_index("output")
+    prov = agg.output_columns(str(tmp_path / "e"), "t").set_index("output")
     assert "linear interpolation" in prov.loc["heatwave_days_2025", "aggregation"]
 
 
@@ -331,10 +330,9 @@ def test_aggregations_as_input(frame, raster, tmp_path, monkeypatch):
     monkeypatch.setattr(agg, "find_qgis_python", lambda *_: None)
     out = agg.aggregate_and_export(frame, str(tmp_path / "out"), "t", rasters=[raster], verbose=False,
                                    aggregations=["grid_50m", "h3_50m"])
-    import pyogrio
-    names = {n for n, _ in pyogrio.list_layers(out["gpkg"])}
+    names = set(out["files"])
     assert {"grid_50m", "h3_50m"} <= names and "buildings" not in names and "grid_100m" not in names
-    grid = gpd.read_file(out["gpkg"], layer="grid_50m")
+    grid = agg.read_output(str(tmp_path / "out"), "t", "grid_50m")
     assert grid["cell_area_ha"].round(3).eq(0.25).all()          # 50 m squares
     assert grid["n_buildings"].sum() >= len(frame)
 
@@ -350,3 +348,108 @@ def test_municipality_outline_survives_a_self_crossing_zone(tmp_path):
     z.to_file(d / "A.ES.SDGC.CP.99999.cadastralzoning.gml", layer="CadastralZoning", driver="GML")
     a = utils.municipality_area(str(tmp_path), "99999", "EPSG:25831", closing_m=1.0)
     assert a.is_valid and a.area > 10000
+
+
+
+def test_geopackages_split_by_layer_and_group(frame, raster, tmp_path, monkeypatch):
+    import pyogrio
+    monkeypatch.setattr(agg, "find_qgis_python", lambda *_: None)
+    frame["we__heatwave_days_2024"] = 30.0
+    frame["we__heatwave_days_2025"] = 40.0
+    d = str(tmp_path / "out")
+    out = agg.aggregate_and_export(frame, d, "t", rasters=[raster], verbose=False,
+                                   aggregations=["buildings", "grid_100m"])
+    assert out["gpkg"] is None and not os.path.exists(os.path.join(d, "t.gpkg"))
+    grid = out["files"]["grid_100m"]
+    assert {"Heat stress", "Building stock", "Surface temperature (satellite)"} <= set(grid)
+    # A file per group, holding the ids and its maps' columns of every year.
+    hs = pyogrio.read_info(grid["Heat stress"], layer="grid_100m")["fields"].tolist()
+    assert os.path.basename(grid["Heat stress"]) == "t_grid_100m_heat_stress.gpkg"
+    assert {"cell_id", "n_buildings", "heatwave_days_2024", "heatwave_days_2025"} <= set(hs)
+    assert "dwellings" not in hs and "lst_mean" not in hs
+    # Every column of the layer in exactly one group (or the ids).
+    layer = out["layers"]["grid_100m"]
+    cols = [c for f in grid.values()
+            for c in pyogrio.read_info(f, layer="grid_100m")["fields"].tolist()
+            if c not in ("cell_id", "n_buildings", "cell_area_ha")]
+    assert sorted(cols) == sorted(c for c in layer.columns
+                                  if c not in ("cell_id", "n_buildings", "cell_area_ha", "geometry"))
+    # Joined back: the layer as computed.
+    back = agg.read_output(d, "t", "grid_100m").set_index("cell_id").sort_index()
+    ref = layer.set_index("cell_id").sort_index()
+    assert list(back.index) == list(ref.index)
+    for c in ref.columns.drop("geometry"):
+        assert back[c].to_numpy() == pytest.approx(ref[c].to_numpy(), nan_ok=True), c
+    assert back.geometry.equals(gpd.GeoSeries(ref.geometry))
+    assert "building_reference" in agg.read_output(d, "t", "buildings", columns=["n_dwellings"])
+    # The project's maps read the file of their group.
+    specs = agg._map_specs(layer, "grid_100m", agg.load_config()["qgis"]["maps"], grid, {})
+    hw = next(s for s in specs if s["name"].startswith("Heatwave days"))
+    assert hw["source"] == grid["Heat stress"]
+    # Exported again: the previous files are replaced, not left behind.
+    cfg = agg.load_config()
+    cfg["geopackage"]["split"] = False
+    one = agg.aggregate_and_export(frame, d, "t", config=cfg, rasters=[raster], verbose=False,
+                                   aggregations=["buildings", "grid_100m"])
+    assert sorted(f for f in os.listdir(d) if f.endswith(".gpkg")) == ["t.gpkg"]
+    assert {n for n, _ in pyogrio.list_layers(one["gpkg"])} >= {"grid_100m", "buildings",
+                                                                  "aggregation_columns"}
+    assert len(agg.read_output(d, "t", "grid_100m")) == len(layer)
+
+
+def test_overview_cells_are_the_mean_of_the_cells_they_hold():
+    from shapely.geometry import box
+    # 20 x 10 cells of 100 m: two blocks of 1 km.
+    ix, iy = np.meshgrid(np.arange(4300, 4320), np.arange(45800, 45810))
+    ix, iy = ix.ravel(), iy.ravel()
+    layer = gpd.GeoDataFrame({
+        "cell_id": [f"{a}_{b}" for a, b in zip(ix, iy)],
+        "n_buildings": np.where(ix == 4300, 2, 0),
+        "dwellings": np.where(ix == 4300, 10.0, 0.0),              # 0 where no buildings
+        "heatwave_days_2025": np.where(ix < 4310, 40.0, 50.0),
+        "year_built_median": np.where(ix == 4300, 1970.0, np.nan),  # NULL where no buildings
+        "use": "x"},
+        geometry=[box(a * 100, b * 100, a * 100 + 100, b * 100 + 100) for a, b in zip(ix, iy)],
+        crs="EPSG:25831")
+    ov = agg.overview_layer(layer, "grid", 100.0, 1000, "EPSG:25831").set_index("cell_id")
+    assert list(ov.index) == ["430_4580", "431_4580"] and ov.attrs["label"] == "1000 m"
+    assert ov.loc["430_4580", "dwellings"] == pytest.approx(1.0)   # the mean cell: 10 of 100 with 10
+    assert ov.loc["430_4580", "heatwave_days_2025"] == 40 and ov.loc["431_4580", "heatwave_days_2025"] == 50
+    assert ov.loc["430_4580", "year_built_median"] == 1970          # NULLs left out
+    assert np.isnan(ov.loc["431_4580", "year_built_median"])
+    assert ov.loc["430_4580", "n_buildings"] > 0 and ov.loc["431_4580", "n_buildings"] == 0
+    assert "use" not in ov.columns
+    assert ov.geometry.area.round().eq(1e6).all()
+    assert ov.loc["430_4580"].geometry.bounds == (430000.0, 4580000.0, 431000.0, 4581000.0)
+    # Not finer than the overview: none.
+    assert agg.overview_layer(layer, "grid", 1000.0, 1000, "EPSG:25831") is None
+
+
+def test_maps_draw_the_overview_zoomed_out(frame, raster, tmp_path, monkeypatch):
+    monkeypatch.setattr(agg, "find_qgis_python", lambda *_: None)
+    seen = {}
+    monkeypatch.setattr(agg, "write_qgis_project",
+                        lambda *a, **k: seen.update(k) or None)
+    frame["we__heatwave_days_2025"] = np.where(frame.geometry.centroid.x < X0 + 100, 40.0, 50.0)
+    out = agg.aggregate_and_export(frame, str(tmp_path / "o"), "t", rasters=[raster],
+                                   verbose=False, aggregations=["grid_100m"])
+    assert "grid_100m_overview" in out["files"] and "grid_100m" in out["overviews"]
+    ov, scale = seen["overviews"]["grid_100m"]
+    assert scale == 150000 and seen["cell_labels"]["grid_100m"] == "100 m"
+    # Through the project writer: each map carries its overview's file of the same group.
+    monkeypatch.undo()
+    monkeypatch.setattr(agg, "find_qgis_python", lambda *_: "python")
+    manifest = {}
+    def fake_run(cmd, **kw):
+        import json
+        manifest.update(json.load(open(cmd[-1])))
+        class R: returncode, stderr = 1, ""
+        return R()
+    monkeypatch.setattr(agg.subprocess, "run", fake_run)
+    agg.aggregate_and_export(frame, str(tmp_path / "o"), "t", rasters=[raster], verbose=False,
+                             aggregations=["grid_100m"])
+    grid = next(g for g in manifest["groups"] if g["name"] == "grid_100m")
+    hw = next(s for s in grid["layers"] if s["name"].startswith("Heatwave days"))
+    assert hw["source"].endswith("t_grid_100m_heat_stress.gpkg")
+    assert hw["overview"]["source"].endswith("t_grid_100m_overview_heat_stress.gpkg")
+    assert hw["overview"]["layer"] == "grid_100m_overview" and hw["overview"]["label"] == "1000 m"

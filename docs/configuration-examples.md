@@ -211,10 +211,11 @@ gdf = hc.merge(wd, cadaster_codes=["25095"], neighborhood_layer=False, open_data
                social_ES_layer=True, social_ES_years=1,
                remote_sensing_layer=True, remote_sensing_lst_fusion=True,
                weather_layer=True, weather_years=1)
-out = hc.aggregation.export_merged(gdf, wd)      # → {wd}/aggregations/25095/25095.gpkg + .qgz
-out["gpkg"], out["qgis"], out["skipped"]
+out = hc.aggregation.export_merged(gdf, wd)      # → {wd}/aggregations/25095/25095_*.gpkg + .qgz
+out["files"], out["qgis"], out["skipped"]       # {layer: {group of maps: GeoPackage}}
+grid = hc.aggregation.read_output(f"{wd}/aggregations/25095", "25095", "grid_100m")  # one frame
 
-# Other geographical aggregations: one GeoPackage layer and QGIS group each.
+# Other geographical aggregations: one layer (its GeoPackages) and QGIS group each.
 hc.aggregation.export_merged(gdf, wd, aggregations=["buildings", "grid_100m", "grid_500m", "h3_50m"])
 ```
 
@@ -301,7 +302,8 @@ ine_codes=group)` and `export_merged`, and merges them with
 `hc.aggregation.export_tiles`: the buildings aggregated again together (the
 cells on the groups' borders hold all their buildings), the satellite cell
 statistics combined, one copy of each station and a VRT of the satellite
-rasters, in one GeoPackage and QGIS project:
+rasters, in one set of GeoPackages (split by layer and group of maps, with
+~1 km overview cells drawn zoomed out) and one QGIS project:
 
 ```python
 hc.aggregation.export_tiles(wd, ["bbox_1p9_41p2_2p6_41p6", "bbox_..."], "catalonia")

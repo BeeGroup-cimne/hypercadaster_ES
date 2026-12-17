@@ -99,9 +99,8 @@ def test_export_writes_the_station_layer(building_gdf, tmp_path, monkeypatch):
     frame["we__tropical_nights_2023"] = 45.0
     frame.attrs["weather_stations"] = validation.station_layer_to_attrs(_stations(frame.crs))
     out = agg.aggregate_and_export(frame, str(tmp_path / "o"), "t", verbose=False)
-    import pyogrio
-    assert "weather_stations" in {n for n, _ in pyogrio.list_layers(out["gpkg"])}
-    s = gpd.read_file(out["gpkg"], layer="weather_stations")
+    assert "weather_stations" in out["files"]
+    s = agg.read_output(str(tmp_path / "o"), "t", "weather_stations")
     assert list(s["name"]) == ["A", "B"] and s.geom_type.eq("Point").all()
     # The cells' climate outputs under the same names ...
     assert list(s["t_mean_2023"]) == [16.0, 17.0] and list(s["tropical_nights_2023"]) == [40.0, 55.0]
@@ -115,7 +114,7 @@ def test_export_writes_the_station_layer(building_gdf, tmp_path, monkeypatch):
     cfg = agg.load_config()
     cfg["weather_stations"]["enabled"] = False
     out = agg.aggregate_and_export(frame, str(tmp_path / "p"), "t", config=cfg, verbose=False)
-    assert "weather_stations" not in {n for n, _ in pyogrio.list_layers(out["gpkg"])}
+    assert "weather_stations" not in out["files"]
 
 
 def test_difference_maps_are_centred_on_zero():
@@ -198,8 +197,9 @@ def test_tiles_merged_match_one_export(building_gdf, tmp_path, monkeypatch):
         assert b[c].to_numpy() == pytest.approx(a[c].to_numpy(), rel=1e-6), c
     assert b["lst_std"].to_numpy() == pytest.approx(a["lst_std"].to_numpy(), rel=0.1)
     # Every building once, every station once (the copy of the part holding it).
-    assert len(gpd.read_file(out["gpkg"], layer="buildings")) == len(frame)
-    s = gpd.read_file(out["gpkg"], layer="weather_stations")
+    d = str(tmp_path / "aggregations" / "all")
+    assert len(agg.read_output(d, "all", "buildings")) == len(frame)
+    s = agg.read_output(d, "all", "weather_stations")
     assert sorted(s["station"]) == ["aemet:B", "xema:A"]
     assert os.path.exists(tmp_path / "aggregations" / "all" / "all_satellite.vrt")
     with rasterio.open(tmp_path / "aggregations" / "all" / "all_satellite.vrt") as v:

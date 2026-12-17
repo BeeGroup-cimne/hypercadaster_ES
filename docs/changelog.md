@@ -2,6 +2,30 @@
 
 All notable changes to hypercadaster_ES will be documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.2] - 2026-12-17
+
+### 🗂️ GeoPackages by layer and group of maps; maps fast zoomed out
+
+- The aggregation writes one GeoPackage per layer and group of maps,
+  `{name}_{layer}_{group}.gpkg` (grid, H3 and buildings x heat stress, climate,
+  surface temperature, vegetation, building stock, population and income; the
+  columns no map draws in `..._other.gpkg`), the stations in
+  `{name}_weather_stations.gpkg`, the provenance in `{name}_columns.csv` and
+  an index `{name}_files.json` (`geopackage: split: false`: one `{name}.gpkg`
+  as before). Each holds the ids and its maps' columns of every year, so QGIS
+  reads a narrow table instead of one with ~190 columns (all of Catalonia's
+  100 m grid: 21 → 14 s a full redraw). `aggregation.read_output` joins a
+  layer back; `output_files`, `output_columns`; `export_tiles` reads parts in
+  either layout.
+- Zoomed out beyond 1:150 000, each grid / H3 map is drawn from ~1 km cells
+  (`aggregation.overview_layer`: 10 x 10 grid cells, H3's parent at resolution
+  8), the mean of the cells they hold, on the same legend and years; from there
+  in, from the cells themselves; one entry of the layer tree for both (`qgis:
+  overview: {size_m: 1000, scale: 150000}`). All of Catalonia zoomed out: 0.2 s
+  a redraw instead of 21 s; zoomed in to 1:100 000, 0.4 s.
+- The building footprints are drawn from 1:100 000 in (`building_layer:
+  max_scale`).
+
 ## [1.7.1] - 2026-12-17
 
 ### 🧮 Groups sized by the computer's memory
