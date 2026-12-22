@@ -18,6 +18,7 @@ hypercadaster_ES/lst_fusion.py
 hypercadaster_ES/lst_model.py
 hypercadaster_ES/mergers.py
 hypercadaster_ES/microclimate.py
+hypercadaster_ES/outdoor_comfort.py
 hypercadaster_ES/remote_sensing.py
 hypercadaster_ES/reporting.py
 hypercadaster_ES/social.py
@@ -59,6 +60,7 @@ tests/test_lst_model.py
 tests/test_memory_groups.py
 tests/test_merge_bounding_box.py
 tests/test_microclimate.py
+tests/test_outdoor_comfort.py
 tests/test_remote_sensing.py
 tests/test_shadow_rules.py
 tests/test_shared_legends.py

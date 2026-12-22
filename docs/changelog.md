@@ -2,6 +2,62 @@
 
 All notable changes to hypercadaster_ES will be documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0] - 2026-12-22
+
+### 🌳 Pedestrian heat stress from the LiDAR (Tmrt and UTCI)
+
+- New `hypercadaster_ES.outdoor_comfort`: the mean radiant temperature and
+  UTCI a pedestrian feels in the street, at 1.1 m every 2 m, for the summer
+  hours of a year. greenshadow builds the 1 m surface, ground and
+  semi-transparent tree-crown models from the ICGC LiDAR (Catalonia,
+  `lidar_terrain`); rays from each point (113 sky directions, the sun in 3°
+  bins; `march_rays`, numba) give its sky, tree and wall view factors and the
+  sun that reaches it through the leaves (Beer-Lambert by month). The
+  radiation is SOLWEIG's six-direction scheme with its heated ground and walls
+  (Lindberg et al. 2008, written here), the weather `weather.point_weather` at
+  each 1 km tile's centre, the UTCI pythermalcomfort's.
+- `outdoor_comfort_for_area(wd, cadaster_code, year, months=(6, 8))` writes a
+  12-band raster per tile (sky and tree view factors, shade share, midday
+  Tmrt and UTCI, daily maximum UTCI, hours and days of strong / very strong /
+  extreme heat stress, and how much the trees lower Tmrt and UTCI) and a VRT
+  of them; resumable, in parallel. `join_outdoor_comfort` gives each building
+  `oc__{band}_{year}`: the mean of the street space within 20 m nearer to it
+  than to any other building.
+- Barcelona (154 tiles): 42 min on 6 workers after ~20 min of terrain. Tree-lined
+  Aribau against bare Balmes at midday: −12.8 °C Tmrt and −3.1 °C UTCI at the
+  median, in line with Segura-Barrero et al. (2026, Urban Climate 68:103086).
+  The air temperature is not yet lowered by the trees or raised by the urban
+  heat island in this layer. Extra: `pip install 'hypercadaster_ES[outdoor_comfort]'`.
+- The current ICGC LiDAR tile index carries no `crs` and greenshadow ≤ 1.4.0
+  then finds no tiles; it is reprojected on load until greenshadow handles it.
+
+### 🧮 Groups fitted to the memory free now; Barcelona first
+
+- `examples/..._aggregated_by_tiles.py`: before each group, its estimated peak
+  is checked against 80 % of the RAM available then (other programs' memory
+  left out) and the group split again when it does not fit
+  (`utils.fit_group_to_memory`), the part holding a `priority` municipality
+  (Barcelona) first. The groups are kept in `{wd}/aggregations/{name}_groups.json`,
+  so a resumed run finds the parts. The estimate of the first box is over the
+  municipalities' outline `merge_bounding_box` widens it to.
+- A group is done only when its `{group}.done` holds the run's settings
+  (`merge_kwargs`, `aggregations`; `utils.write_run_marker`,
+  `run_marker_matches`) with its estimated and measured peak memory: the empty
+  markers of a run with other settings (e.g. 3 years instead of 10) no longer
+  skip a group.
+
+### 🕰️ Temporal controller over the merge's years
+
+- `merge` and `merge_bounding_box` keep the years their climate and
+  socioeconomic layers cover in `gdf.attrs["temporal_range"]`
+  (`aggregation.temporal_window`: to the last complete calendar year, as many
+  years back as the longer of `weather_years` and `social_ES_years`, e.g.
+  2016-2025 in 2026); the QGIS project steps through them (`temporal=` of
+  `aggregate_and_export`, `export_merged`, `export_tiles` overrides; without
+  them, the maps' years as before).
+- The project's range ends on 1 January of the last year, the start of its
+  step: ending on 31 December, QGIS added a step for the year after.
+
 ## [1.7.2] - 2026-12-17
 
 ### 🗂️ GeoPackages by layer and group of maps; maps fast zoomed out

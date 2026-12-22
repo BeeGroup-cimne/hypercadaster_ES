@@ -26,10 +26,10 @@ from .functions import download, merge, merge_bounding_box
 from ._db import ResultsHandle
 from . import (mergers, utils, building_inference, downloaders, interoperability,
                energy, weather, social, topology, reporting, remote_sensing,
-               aggregation, lst_model, lst_fusion, microclimate, station_correction,
-               validation)
+               aggregation, lst_model, lst_fusion, microclimate, outdoor_comfort,
+               station_correction, validation)
 
-__version__ = "1.7.2"
+__version__ = "1.8.0"
 __author__ = "Jose Manuel Broto Vispe"
 __email__ = "jmbroto@cimne.upc.edu"
 
@@ -42,7 +42,7 @@ __all__ = [
     "download", "merge", "merge_bounding_box", "ResultsHandle",
     # Submodules (this order drives the API-docs index)
     "aggregation", "downloaders", "energy", "interoperability", "lst_fusion", "lst_model",
-    "mergers", "microclimate",
+    "mergers", "microclimate", "outdoor_comfort",
     "remote_sensing", "reporting",
     "social", "station_correction", "topology", "utils", "validation", "weather",
 ]

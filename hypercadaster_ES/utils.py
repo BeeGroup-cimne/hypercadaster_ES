@@ -490,6 +490,10 @@ def remote_sensing_dir_(wd):
     """Path to the satellite NDVI/LST raster cache subdirectory of ``wd``."""
     return f"{wd}/remote_sensing"
 
+def outdoor_comfort_dir_(wd):
+    """Path to the LiDAR terrain and pedestrian heat-stress rasters of ``wd``."""
+    return f"{wd}/outdoor_comfort"
+
 def create_dirs(data_dir):
     """Create the full working-directory tree used by :func:`hypercadaster_ES.download`.
 
@@ -972,6 +976,52 @@ def split_municipalities(wd, ine_codes, weights=None, max_weight=None,
                    f"{[str(codes[i]) for i in alone]}")
     return [(municipalities_bbox(wd, sorted(codes[g].tolist()), year=year), sorted(codes[g].tolist()))
             for g in groups]
+
+
+def fit_group_to_memory(wd, ine_codes, weights, estimate_gb, priority=(), fraction=0.8,
+                        memory_model=None, year=2022):
+    """A group of :func:`split_municipalities` split again to what is free
+    now: ``fraction`` of the RAM available (:func:`memory_budget_gb` with
+    ``available``: other programs' memory is left out), when its
+    ``estimate_gb`` exceeds it. Returns ``[(bbox, ine_codes)]``: ``None`` when
+    it fits (or is a single municipality, which cannot be split: logged), else
+    its parts, those holding a ``priority`` INE code first."""
+    budget = memory_budget_gb(fraction, available=True)
+    if estimate_gb <= budget:
+        return None
+    if len(ine_codes) < 2:
+        log_detail(f"{ine_codes}: estimated peak {estimate_gb:.0f} GB over the "
+                   f"{budget:.0f} GB free now, but a municipality is not split")
+        return None
+    parts = split_municipalities(wd, ine_codes, weights=weights, max_memory_gb=budget,
+                                 memory_model=memory_model, year=year)
+    first = {str(c) for c in priority}
+    parts.sort(key=lambda p: not first.intersection(p[1]))
+    log_detail(f"estimated peak {estimate_gb:.0f} GB over the {budget:.0f} GB free now "
+               f"({fraction:.0%} of the RAM available): split into {len(parts)}")
+    return parts
+
+
+def run_marker_matches(path, settings):
+    """Whether the marker :func:`write_run_marker` left at ``path`` was
+    written by a run with these ``settings`` (an empty or older marker, of
+    unknown settings, does not match)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            done = json.load(f)
+    except (OSError, ValueError):
+        return False
+    return done.get("settings") == json.loads(json.dumps(settings, default=str))
+
+
+def write_run_marker(path, settings, **info):
+    """Mark a run done at ``path``: its ``settings`` (what
+    :func:`run_marker_matches` compares) and ``info`` (e.g. its estimated
+    and measured peak memory, for refitting :data:`MEMORY_MODEL`)."""
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"settings": settings, **info,
+                   "finished": pd.Timestamp.now().isoformat(timespec="seconds")},
+                  f, indent=1, default=str)
 
 
 def get_administrative_divisions_naming(cadaster_codes):

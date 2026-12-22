@@ -561,7 +561,11 @@ def merge(wd, province_codes=None, ine_codes=None, cadaster_codes=None,
         set (minus the heavy BLOB columns). Addresses are always compacted to one
         row per parcel with list-valued address columns (e.g. ``street_name`` is a
         list of the parcel's addresses). The same data is also persisted to the
-        ``buildings`` table of the central DuckDB.
+        ``buildings`` table of the central DuckDB. ``gdf.attrs["temporal_range"]``
+        holds the years the climate and socioeconomic layers cover (``{"start",
+        "end"}``, :func:`hypercadaster_ES.aggregation.temporal_window` of
+        ``weather_years`` and ``social_ES_years``), which the aggregation's QGIS
+        temporal controller steps through.
 
     Raises
     ------
@@ -810,8 +814,18 @@ def merge(wd, province_codes=None, ine_codes=None, cadaster_codes=None,
                 cadaster_codes=cadaster_codes,
             )
 
+    gdf.attrs["temporal_range"] = _temporal_range(weather_layer, weather_years,
+                                                  social_ES_layer, social_ES_years)
     utils.stage_log(f"merge(): complete -> returning {len(gdf)} rows")
     return gdf
+
+
+def _temporal_range(weather_layer, weather_years, social_ES_layer, social_ES_years):
+    """The years a merge's climate and socioeconomic layers cover
+    (:func:`hypercadaster_ES.aggregation.temporal_window`)."""
+    from hypercadaster_ES import aggregation
+    return aggregation.temporal_window(weather_years if weather_layer else None,
+                                       social_ES_years if social_ES_layer else None)
 
 
 
@@ -946,4 +960,7 @@ def merge_bounding_box(wd, bbox, batch_size=10, alone=("08900",), force_update=F
                                    stations=stations, **wkw)
         if we.get("weather_station_layer", True):
             _join_station_layer(wd, gdf, stations, full_bbox, wkw)
+    gdf.attrs["temporal_range"] = _temporal_range(
+        merge_kwargs.get("weather_layer", False), we.get("weather_years", 5),
+        merge_kwargs.get("social_ES_layer", False), merge_kwargs.get("social_ES_years", 5))
     return gdf

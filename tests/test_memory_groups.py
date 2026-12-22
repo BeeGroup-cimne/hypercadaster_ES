@@ -46,3 +46,29 @@ def test_memory_helpers():
         a = np.ones(int(2e8))
         del a
     assert pm.gb is None or pm.gb >= 1.4
+
+
+def test_run_markers(tmp_path):
+    settings = {"merge_kwargs": {"weather_years": 10, "social_ES_layer": True}, "aggregations": ["buildings"]}
+    done = tmp_path / "t.done"
+    assert not utils.run_marker_matches(done, settings)          # none
+    done.write_text("")
+    assert not utils.run_marker_matches(done, settings)          # an older, empty marker
+    utils.write_run_marker(done, settings, peak_gb=30.5)
+    assert utils.run_marker_matches(done, settings)
+    assert not utils.run_marker_matches(done, {**settings, "merge_kwargs": {"weather_years": 3}})
+
+
+def test_group_split_to_the_memory_free_now(monkeypatch):
+    monkeypatch.setattr(utils, "memory_budget_gb", lambda fraction=0.8, available=False: 30.0)
+    calls = []
+
+    def fake_split(wd, codes, weights=None, max_memory_gb=None, **kw):
+        calls.append(max_memory_gb)
+        return [([0, 0, 1, 1], ["a", "b"]), ([1, 0, 2, 1], ["c", "08019"])]
+
+    monkeypatch.setattr(utils, "split_municipalities", fake_split)
+    assert utils.fit_group_to_memory("wd", ["a", "b", "c", "08019"], {}, 25.0) is None   # fits
+    assert utils.fit_group_to_memory("wd", ["08019"], {}, 45.0) is None                   # one: kept
+    parts = utils.fit_group_to_memory("wd", ["a", "b", "c", "08019"], {}, 45.0, priority=["08019"])
+    assert calls == [30.0] and [p[1] for p in parts] == [["c", "08019"], ["a", "b"]]

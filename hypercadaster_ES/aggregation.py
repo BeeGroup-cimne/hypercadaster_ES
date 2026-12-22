@@ -721,7 +721,7 @@ def output_columns(out_dir, name):
 def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
                          satellite_label=None, qgis_python=None, verbose=True,
                          extra_rasters=None, area=None, aggregations=None, stations=None,
-                         satellite_cells=None, project_raster=None):
+                         satellite_cells=None, project_raster=None, temporal=None):
     """Aggregate ``gdf`` (and the satellite rasters) per the config onto the
     configured grids, write the GeoPackages and, when PyQGIS is available,
     ``{out_dir}/{name}.qgz``. The GeoPackages (config ``geopackage: split``,
@@ -782,6 +782,12 @@ def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
     project_raster : str, optional
         Raster shown in the QGIS project when none is computed here (e.g. a
         VRT of several exports' rasters).
+    temporal : dict, optional
+        ``{"start": year, "end": year}``: the years QGIS's temporal controller
+        steps through; default the ones the merge covered,
+        ``gdf.attrs["temporal_range"]`` (:func:`temporal_window` of its
+        ``weather_years`` and ``social_ES_years``), else the maps' years
+        (:func:`temporal_range`).
     qgis_python : str, optional
         Python interpreter with PyQGIS (default: ``$HC_QGIS_PYTHON`` or
         ``python3``).
@@ -1044,7 +1050,8 @@ def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
                                  files=files, building_max_scale=lcfg.get("max_scale"),
                                  overviews={k: (v, ocfg.get("scale", 150000))
                                             for k, v in overviews.items()},
-                                 cell_labels={k: _cell_label(*v) for k, v in cell_kinds.items()})
+                                 cell_labels={k: _cell_label(*v) for k, v in cell_kinds.items()},
+                                 temporal=temporal or gdf.attrs.get("temporal_range"))
     return {"gpkg": None if split else gpkg, "files": files, "qgis": qgz, "layers": layers,
             "overviews": overviews, "skipped": skipped, "raster": raster_out}
 
@@ -1413,7 +1420,8 @@ def _map_specs(layer, layer_name, maps, gpkg, building_columns, defaults=None, l
 
 
 def export_merged(gdf, wd, bbox=None, name=None, out_dir=None, config=None,
-                  remote_sensing_year=None, remote_sensing_months=(6, 8), aggregations=None):
+                  remote_sensing_year=None, remote_sensing_months=(6, 8), aggregations=None,
+                  temporal=None):
     """:func:`aggregate_and_export` of a frame from :func:`hypercadaster_ES.merge`
     or :func:`hypercadaster_ES.merge_bounding_box`, with everything else found
     in the working directory ``wd``:
@@ -1429,9 +1437,9 @@ def export_merged(gdf, wd, bbox=None, name=None, out_dir=None, config=None,
       ``bbox_{bbox}``) and ``out_dir`` (default ``{wd}/aggregations/{name}``).
 
     ``remote_sensing_year`` / ``remote_sensing_months`` as given to the merge;
-    ``aggregations`` as :func:`aggregate_and_export` (default: buildings,
-    ``grid_100m`` and ``h3_100m``). Returns what :func:`aggregate_and_export`
-    returns.
+    ``aggregations`` and ``temporal`` as :func:`aggregate_and_export`
+    (default: buildings, ``grid_100m`` and ``h3_100m``; the years the merge
+    covered). Returns what :func:`aggregate_and_export` returns.
     """
     from hypercadaster_ES import remote_sensing as rs
     codes = (sorted(gdf["cadaster_code"].dropna().astype(str).unique())
@@ -1450,7 +1458,8 @@ def export_merged(gdf, wd, bbox=None, name=None, out_dir=None, config=None,
         extra_rasters=[r.replace(".tif", f"_{k}.tif") for r in rasters
                        for k in ("lstmodel", "lstfusion")],
         satellite_label=f"months {m0}-{m1} of {year}",
-        area=shapely.union_all(areas) if areas else None, aggregations=aggregations)
+        area=shapely.union_all(areas) if areas else None, aggregations=aggregations,
+        temporal=temporal)
 
 
 def _config_patterns(cfg):
@@ -1507,7 +1516,7 @@ def _combine_satellite_cells(parts):
 
 
 def export_tiles(wd, tiles, name, out_dir=None, config=None, aggregations=None,
-                 remote_sensing_year=None, remote_sensing_months=(6, 8)):
+                 remote_sensing_year=None, remote_sensing_months=(6, 8), temporal=None):
     """One GeoPackage and QGIS project from areas merged and exported apart
     (an area too large for one run, split with
     :func:`hypercadaster_ES.utils.split_municipalities`, each part through
@@ -1526,6 +1535,9 @@ def export_tiles(wd, tiles, name, out_dir=None, config=None, aggregations=None,
     ``{wd}/aggregations/{name}``) and returns what it returns; the parts may
     be in either layout (split or one file).
 
+    ``temporal`` as :func:`aggregate_and_export` (default: the years the
+    parts' merges covered, all of them).
+
     Each part was modelled on its own: the satellite models, the urban heat
     island fit and the station correction (with the stations within 10 km of
     the part) can differ slightly from one side of a border to the other.
@@ -1536,7 +1548,7 @@ def export_tiles(wd, tiles, name, out_dir=None, config=None, aggregations=None,
     patterns = _config_patterns(cfg)
     out_dir = out_dir or os.path.join(wd, "aggregations", name)
     os.makedirs(out_dir, exist_ok=True)
-    frames, stations, sat, rasters, areas = [], [], {}, [], []
+    frames, stations, sat, rasters, areas, windows = [], [], {}, [], [], []
     for tile in tiles:
         d = os.path.join(wd, "aggregations", tile)
         f = pd.read_pickle(os.path.join(d, f"{tile}_merged.pkl"), compression="gzip")
@@ -1544,6 +1556,8 @@ def export_tiles(wd, tiles, name, out_dir=None, config=None, aggregations=None,
                 or any(p.match(str(c)) for p in patterns)]
         part = f[keep].copy()
         st = validation.station_layer_from_attrs(f.attrs.get("weather_stations"))
+        if f.attrs.get("temporal_range"):
+            windows.append(f.attrs["temporal_range"])
         part.attrs = {}
         codes = (sorted(f["cadaster_code"].dropna().astype(str).unique())
                  if "cadaster_code" in f.columns else [])
@@ -1616,7 +1630,33 @@ def export_tiles(wd, tiles, name, out_dir=None, config=None, aggregations=None,
         gdf, out_dir=out_dir, name=name, config=cfg, rasters=None,
         satellite_label=f"months {m0}-{m1} of {year}",
         area=shapely.union_all(areas) if areas else None, aggregations=aggregations,
-        stations=st, satellite_cells=satellite_cells, project_raster=vrt)
+        stations=st, satellite_cells=satellite_cells, project_raster=vrt,
+        temporal=temporal or ({"start": min(w["start"] for w in windows),
+                               "end": max(w["end"] for w in windows)} if windows else None))
+
+
+def temporal_window(weather_years=None, social_ES_years=None, today=None):
+    """The years QGIS's temporal controller steps through for a
+    :func:`hypercadaster_ES.merge` with these ``weather_years`` and
+    ``social_ES_years`` (``None`` / 0 for a layer that is off): to the last
+    complete calendar year (the one before ``today``; or the last of an
+    explicit list of weather years, if later), from as many years back as the
+    longer of the two (2016-2025 for 10 years in 2026). ``{"start": year,
+    "end": year}``, or ``None`` with neither."""
+    import datetime as dt
+    last = (today or dt.date.today()).year - 1
+    spans = []
+    if weather_years:
+        if isinstance(weather_years, (list, tuple, set)):
+            ys = sorted(int(y) for y in weather_years)
+            spans.append((ys[0], ys[-1]))
+        elif int(weather_years) > 0:
+            spans.append((last - int(weather_years) + 1, last))
+    if social_ES_years and int(social_ES_years) > 0:
+        spans.append((last - int(social_ES_years) + 1, last))
+    if not spans:
+        return None
+    return {"start": int(min(a for a, _ in spans)), "end": int(max(b for _, b in spans))}
 
 
 def temporal_range(year_lists):
@@ -1661,14 +1701,18 @@ def building_aliases(entries):
 def write_qgis_project(out_dir, name, layers, raster_path, crs, qcfg,
                        satellite_label=None, qgis_python=None, building_columns=(),
                        building_layer=None, station_layer=None, building_aliases=None,
-                       files=None, building_max_scale=None, overviews=None, cell_labels=None):
+                       files=None, building_max_scale=None, overviews=None, cell_labels=None,
+                       temporal=None):
     """Write ``{out_dir}/{name}.qgz`` with one group per tessellation (a
     layer per configured map, the first one visible, in subgroups by the maps'
     ``group``), the satellite rasters and an OpenStreetMap basemap. A map of a
     ``{year}`` column with several years is one layer drawn for the year of
-    QGIS's temporal controller (the project's time range spans the years, a
-    year per step, from the first year all of them have data to the last one
-    (:func:`temporal_range`); the latest year while the controller is off). ``building_columns`` maps each building output to
+    QGIS's temporal controller (the project's time range, a year per step:
+    ``temporal`` ``{"start", "end"}``, e.g. :func:`temporal_window` of the
+    merge's years, else from the first year all the maps have data to the last
+    one, :func:`temporal_range`; a map shows its latest year up to the
+    controller's, nothing before its first; the latest year while the
+    controller is off). ``building_columns`` maps each building output to
     its ``empty`` rule: ``null`` ones are drawn on the cells with buildings
     only, ``zero`` ones everywhere with a class of their own for 0 (a set is
     read as all ``null``). ``building_layer`` = ``(gpkg layer name,
@@ -1792,9 +1836,10 @@ def write_qgis_project(out_dir, name, layers, raster_path, crs, qcfg,
                 "groups": groups}
     # Maps of several years: the temporal controller steps through them, a
     # year at a time.
-    temporal = temporal_range(spec.get("years") for g in groups for spec in g["layers"])
-    if temporal:
-        manifest["temporal"] = temporal
+    from_maps = temporal_range(spec.get("years") for g in groups for spec in g["layers"])
+    if from_maps:
+        manifest["temporal"] = ({"start": int(temporal["start"]), "end": int(temporal["end"])}
+                                if temporal else from_maps)
     man_path = os.path.join(out_dir, f".{name}_qgis_manifest.json")
     with open(man_path, "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, indent=1)

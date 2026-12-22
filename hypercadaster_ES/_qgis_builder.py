@@ -25,8 +25,9 @@ first appear); ``overview`` (``{"source", "layer", "scale", "label",
 zoomed out beyond 1:``scale`` and the layer's own from there in;
 ``max_scale`` draws a layer only from 1:``max_scale`` in; ``years`` makes it a temporal layer redrawn at every step of
 the temporal controller (its expression reads ``@map_start_time``), and
-``temporal`` sets the project's time range (1 January of ``start`` to 31
-December of ``end``), a year per step.
+``temporal`` sets the project's time range (1 January of ``start`` to 1
+January of ``end``: the start of each step, a year per step, so the last one
+is ``end``'s; to 31 December QGIS would add a step for the year after).
 
 Paths are stored relative to the project, so the output folder can be moved.
 """
@@ -222,17 +223,15 @@ def _year_start(year):
     return QDateTime(QDate(int(year), 1, 1), QTime(0, 0, 0), Qt.TimeSpec.UTC)
 
 
-def _year_end(year):
-    return QDateTime(QDate(int(year), 12, 31), QTime(23, 59, 59), Qt.TimeSpec.UTC)
-
-
 def _set_time(project, temporal):
-    """The project's time range over ``temporal`` ``{start, end}`` years (1
-    January of the first to 31 December of the last), a year per step, and
-    the temporal controller in animation mode."""
+    """The project's time range over ``temporal`` ``{start, end}`` years, a
+    year per step, and the temporal controller in animation mode. The range
+    runs from 1 January of the first year to 1 January of the last, the start
+    of its step: QGIS counts a step per started year, so ending on 31 December
+    would add a step for the year after the last."""
     ts = project.timeSettings()
     ts.setTemporalRange(QgsDateTimeRange(_year_start(temporal["start"]),
-                                         _year_end(temporal["end"]), True, True))
+                                         _year_start(temporal["end"]), True, True))
     ts.setTimeStep(1)
     ts.setTimeStepUnit(Qgis.TemporalUnit.Years)
     ts.setFramesPerSecond(1)

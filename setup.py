@@ -3,7 +3,7 @@ from setuptools import find_packages, setup
 
 HERE = pathlib.Path(__file__).parent
 
-VERSION = "1.7.2"
+VERSION = "1.8.0"
 PACKAGE_NAME = "hypercadaster_es"
 AUTHOR = "Jose Manuel Broto Vispe"
 AUTHOR_EMAIL = "jmbroto@cimne.upc.edu"
@@ -146,6 +146,9 @@ setup(
         # its satellite extra brings pystac-client, planetary-computer, odc-stac,
         # rioxarray: MIT/Apache-2.0).
         "remote_sensing": ["greenshadow[satellite]>=1.4.0"],
+        # Pedestrian heat stress from the ICGC LiDAR (Catalonia; greenshadow's
+        # terrain and tree crowns, EUPL-1.2, with laspy and numba).
+        "outdoor_comfort": ["greenshadow>=1.4.0"],
         # H3 and street-network aggregations (h3: Apache-2.0, city2graph: BSD-3).
         "aggregation": ["h3>=4.0", "city2graph>=1.2"],
         # "pdal": ["pdal>=3.0"],  # if/when you wire PDAL features

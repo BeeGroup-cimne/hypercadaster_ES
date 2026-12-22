@@ -67,6 +67,16 @@ def test_animation_spans_the_years_every_map_has():
     assert agg.temporal_range([None, []]) is None
 
 
+def test_animation_window_from_the_merge_years():
+    import datetime as dt
+    today = dt.date(2026, 12, 22)                  # last complete year: 2025
+    assert agg.temporal_window(10, 10, today=today) == {"start": 2016, "end": 2025}
+    assert agg.temporal_window(3, 10, today=today) == {"start": 2016, "end": 2025}
+    assert agg.temporal_window(5, None, today=today) == {"start": 2021, "end": 2025}
+    assert agg.temporal_window([2019, 2020], 3, today=today) == {"start": 2019, "end": 2025}
+    assert agg.temporal_window(None, 0, today=today) is None
+
+
 def test_year_columns_without_data_are_left_out():
     layer = pd.DataFrame({"heatwave_days_2024": [np.nan, np.nan], "heatwave_days_2025": [1.0, 2.0]})
     (spec,) = agg._map_specs(layer, "g", [{"column": "heatwave_days_{year}"}], "x.gpkg", {})
@@ -75,10 +85,13 @@ def test_year_columns_without_data_are_left_out():
 
 @pytest.mark.skipif(agg.find_qgis_python() is None, reason="needs PyQGIS")
 def test_qgis_project_is_temporal_and_grouped(building_gdf, tmp_path):
-    out = agg.aggregate_and_export(_frame(building_gdf), str(tmp_path / "q"), "t", verbose=False)
+    frame = _frame(building_gdf)
+    frame.attrs["temporal_range"] = {"start": 2016, "end": 2025}   # merge's 10 years
+    out = agg.aggregate_and_export(frame, str(tmp_path / "q"), "t", verbose=False)
     check = f"""
 from qgis.core import (Qgis, QgsApplication, QgsExpression, QgsExpressionContext,
-                       QgsExpressionContextScope, QgsProject)
+                       QgsExpressionContextScope, QgsInterval, QgsProject,
+                       QgsTemporalNavigationObject)
 from qgis.PyQt.QtCore import QDate, QDateTime, QTime
 a = QgsApplication([], False); a.initQgis()
 p = QgsProject.instance(); p.read({out['qgis']!r})
@@ -92,6 +105,12 @@ print('TEMPORAL', tp.isActive(), tp.mode() == Qgis.VectorTemporalMode.RedrawLaye
 r = p.timeSettings().temporalRange()
 print('RANGE', r.begin().date().toString('yyyy-MM-dd'), r.end().date().toString('yyyy-MM-dd'),
       p.timeSettings().timeStepUnit() == Qgis.TemporalUnit.Years, p.timeSettings().timeStep())
+nav = QgsTemporalNavigationObject()
+nav.setTemporalExtents(r)
+nav.setFrameDuration(QgsInterval(1, Qgis.TemporalUnit.Years))
+k = nav.totalFrameCount()
+print('FRAMES', k, nav.dateTimeRangeForFrameNumber(0).begin().date().year(),
+      nav.dateTimeRangeForFrameNumber(k - 1).begin().date().year())
 expr = lyr.renderer().classAttribute()
 f = next(lyr.getFeatures("n_buildings > 0"))
 vals = []
@@ -107,11 +126,13 @@ print('F', *[round(f[f'heatwave_days_{{y}}'], 3) for y in (2023, 2024, 2025)])
     r = subprocess.run([agg.find_qgis_python(), "-c", check], capture_output=True, text=True,
                        env={**os.environ, "QT_QPA_PLATFORM": "offscreen"})
     lines = {ln.split()[0]: ln.split(maxsplit=1)[1] for ln in r.stdout.splitlines()
-             if ln.split() and ln.split()[0] in {"SUBS", "TEMPORAL", "RANGE", "VALUES", "F"}}
+             if ln.split() and ln.split()[0] in {"SUBS", "TEMPORAL", "RANGE", "FRAMES", "VALUES", "F"}}
     subs = lines["SUBS"].split("|")
     assert subs[0] == "Heat stress" and "Population and income" in subs
     assert lines["TEMPORAL"] == "True True"
-    assert lines["RANGE"] == "2023-01-01 2025-12-31 True 1.0"
+    # 1 January of the first year to 1 January of the last: a step per year.
+    assert lines["RANGE"] == "2016-01-01 2025-01-01 True 1.0"
+    assert lines["FRAMES"] == "10 2016 2025"
     v = [float(x) for x in lines["VALUES"].split()]
     f = [float(x) for x in lines["F"].split()]
     # Off: the latest year; each year its own column; past the end: the last.
