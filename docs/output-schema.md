@@ -4,6 +4,9 @@ This document provides a complete reference for the data structure and columns a
 
 ## 📊 Overview
 
+The fields of the **aggregation** output (cells, buildings layer, stations) are in
+[Aggregation indicators](aggregation-indicators.md).
+
 The resulting GeoDataFrame provides comprehensive building-level information organized in logical column groups. The exact columns available depend on the configuration parameters used during processing.
 
 Prefixes tell you where a column comes from:
@@ -583,7 +586,9 @@ Climate Data Store ERA5-Land (see [Data Sources](data-sources-coverage.md)).
 
 In short below; the full explanation, with the estimated lapse rates, sea
 effects and heat islands, is in
-[How the weather indicators are computed](microclimate.md).
+[How the weather indicators are computed](microclimate.md); what the heat
+island is and how to read its map, next to the pedestrian heat stress, in
+[Heat in the city](heat-stress.md).
 
 1. **Data.** ERA5-Land (ECMWF reanalysis), hourly, on a 0.1° grid (~8 × 11 km
    at 41° N), from the ARCO analysis-ready store (CDS fallback): 2 m air and dew
@@ -760,6 +765,36 @@ raster aggregates to square cells, H3 hexagons and street-network edges/nodes
 with `hc.remote_sensing.aggregate_to_grid / aggregate_to_h3 /
 aggregate_to_network` (columns `n_pixels`, `{ndvi,lst}_{mean,std,p10,p90}`,
 `green_share`), which also cover parks and streets without buildings.
+
+## 🌳 Pedestrian Heat Stress (outdoor_comfort_layer=True)
+
+What a pedestrian at 1.5 m meets in the street in front of the building over
+the summer (`outdoor_comfort_months`, default June–August) of
+`outdoor_comfort_year`, from the ICGC LiDAR buildings and tree crowns and the
+corrected weather (Catalonia only, by municipality: `hc.merge(cadaster_codes=...)`;
+[how it is computed](heat-stress.md#2-pedestrian-heat-stress-hcoutdoor_comfort)).
+Each value is the mean over the pedestrian points (every 2 m) within 20 m of
+the footprint that are nearer to it than to any other building. Year as a
+**suffix**.
+
+| Column pattern | Unit | Description |
+|----------------|------|-------------|
+| `oc__utci_midday_{year}` | °C | Mean UTCI, 11–17 h local time |
+| `oc__tmrt_midday_{year}` | °C | Mean radiant temperature, 11–17 h |
+| `oc__utci_daily_max_{year}` | °C | Mean of the days' maximum UTCI |
+| `oc__utci_strong_hours_{year}` | h | Hours with UTCI > 32 °C |
+| `oc__utci_very_strong_hours_{year}` | h | Hours with UTCI > 38 °C |
+| `oc__utci_extreme_hours_{year}` | h | Hours with UTCI > 46 °C |
+| `oc__utci_very_strong_days_{year}` | days | Days whose maximum UTCI exceeds 38 °C |
+| `oc__tree_utci_reduction_{year}` | K | Midday UTCI without the trees minus with them |
+| `oc__tree_tmrt_reduction_{year}` | K | Midday Tmrt without the trees minus with them |
+| `oc__shade_share_{year}` | 0–1 | Share of the direct sun blocked, 09–19 h |
+| `oc__sky_view_factor_{year}` | 0–1 | Share of the sky seen |
+| `oc__tree_view_factor_{year}` | 0–1 | Share of the view taken by tree crowns |
+
+On the aggregation's cells the same indicators come from the street space of
+each cell (the 10 m means of the pedestrian points), as `oc_{band}_mean` and
+`oc_{band}_p90`; cells without street space are NULL.
 
 ## 📍 Points of Interest (pois_layer=True)
 

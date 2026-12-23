@@ -4,7 +4,7 @@ A comprehensive Python library for downloading, processing, and analyzing Spanis
 
 [![Python Version](https://img.shields.io/badge/python-3.12+-blue.svg)](https://python.org)
 [![License](https://img.shields.io/badge/license-EUPL%20v1.2-blue.svg)](https://joinup.ec.europa.eu/collection/eupl/eupl-text-eupl-12)
-[![Version](https://img.shields.io/badge/version-1.8.0-green.svg)](https://github.com/BeeGroup-cimne/hypercadaster_ES)
+[![Version](https://img.shields.io/badge/version-1.9.0-green.svg)](https://github.com/BeeGroup-cimne/hypercadaster_ES)
 
 ## 🎯 Overview
 
@@ -33,9 +33,11 @@ A comprehensive Python library for downloading, processing, and analyzing Spanis
 - [**Energy Model & Scenarios**](docs/energy-model.md) - How the EnergyPlus model is built, the occupant-behaviour model, and the scenarios
 - [**Land Surface Temperature Models**](docs/lst-model.md) - How the satellite NDVI / LST layer, the per-pixel LST model at the Landsat overpass and the MODIS afternoon / evening / night fusion are computed and validated, and how the night LST feeds the weather indicators
 - [**Weather Indicators & Microclimate**](docs/microclimate.md) - How the ERA5-Land climate is brought to each building: elevation (lapse rate), distance to the sea, the urban heat island from the night LST, and aligned to the weather stations of the area (kriging of their daily errors); validated against Meteocat and AEMET stations
+- [**Heat in the City: Urban Heat Island & Pedestrian Heat Stress**](docs/heat-stress.md) - What the air, surface and pedestrian heat maps show; how the urban heat island is added to the air, and how the mean radiant temperature and UTCI a pedestrian meets are computed from the ICGC LiDAR (Catalonia), checked against Barcelona's Aribau and Balmes streets
 - [**Library Structure**](docs/library-structure.md) - Module overview and key entry points
 - [**Visualisation**](docs/visualisation.md) - Every plot the library draws, with figures: maps, terrain, wall types, thermal zones, shadows, the 3-D views and the scenario report
 - [**Data Sources & Coverage**](docs/data-sources-coverage.md) - Available datasets and geographic coverage
+- [**Aggregation Indicators**](docs/aggregation-indicators.md) - Every field of the aggregation output (grid / H3 cells, overview cells, buildings, weather stations, rasters): unit, source column, how it is aggregated, what empty cells get, and the QGIS map that draws it
 - [**Output Data Schema**](docs/output-schema.md) - Complete data structure and column reference
 - **API Reference** - Generated from docstrings with [pdoc](https://pdoc.dev): run `./scripts/build_api_docs.sh` and open `docs/api/index.html`
 
@@ -136,4 +138,4 @@ This project is licensed under the **EUPL v1.2**. See the [license](https://join
 
 *hypercadaster_ES - Built with ❤️ for the Spanish urban analysis and building research community*
 
-*Last updated: December 2026 | Version 1.8.0*
+*Last updated: December 2026 | Version 1.9.0*

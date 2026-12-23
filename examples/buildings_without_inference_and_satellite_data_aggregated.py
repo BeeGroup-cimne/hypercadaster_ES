@@ -33,6 +33,11 @@ import hypercadaster_ES as hc
 
 wd = "/mnt/data2/hypercadaster_ES"   # working directory: downloads, caches, outputs
 codes = ["25095"]                    # cadaster code(s) of the municipality(ies)
+# Pedestrian heat stress (Catalonia, by municipality only): greenshadow's
+# working directory, where its LiDAR terrain of the municipality is made or
+# reused, and the Python that runs greenshadow (a venv with CUDA for its SVF).
+greenshadow = dict(greenshadow_wd="/mnt/data2/greenshadow",
+                   greenshadow_python="/home/gmor/PyVenvs/solarshader/bin/python")
 
 # 1. Download the cadastre and the other sources of the municipality.
 hc.download(wd, cadaster_codes=codes,
@@ -47,9 +52,14 @@ gdf = hc.merge(
     remote_sensing_layer=True,                     # summer NDVI + LST (latest summer)
     remote_sensing_lst_fusion=True,                # + LST models: overpass, afternoon, evening, night
     weather_layer=True, weather_years=3,           # last 3 complete years of climate
+    outdoor_comfort_layer=True,                    # pedestrian Tmrt / UTCI (~2 h for Barcelona)
+    outdoor_comfort_kwargs=greenshadow,
 )
 
 # 3. Aggregate and export: GeoPackage + QGIS project, one layer per aggregation:
 #    "buildings", square grids "grid_<size>m" / "grid_<size>km", H3 hexagons
 #    "h3_<size>m" (resolution closest to that size) or "h3_r<resolution>".
+#    With the pedestrian heat stress, its rasters (2 m), greenshadow's terrain
+#    and sky view factor, the weather and the settings go to
+#    {wd}/aggregations/{codes}/outdoor_comfort/ and into the project.
 hc.aggregation.export_merged(gdf, wd, aggregations=["buildings", "grid_100m", "h3_100m"])

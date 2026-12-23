@@ -29,7 +29,7 @@ from . import (mergers, utils, building_inference, downloaders, interoperability
                aggregation, lst_model, lst_fusion, microclimate, outdoor_comfort,
                station_correction, validation)
 
-__version__ = "1.8.0"
+__version__ = "1.9.0"
 __author__ = "Jose Manuel Broto Vispe"
 __email__ = "jmbroto@cimne.upc.edu"
 

@@ -7,7 +7,9 @@ feeds them through the urban heat island (`hc.microclimate`), and how the model
 is aligned to the weather stations of the area (`hc.station_correction`) and
 validated against them (`hc.validation`).
 
-This is the *why* document. For the columns see
+This is the *why* document. What the heat island means and how to read its
+map, next to the pedestrian heat stress, is in
+[Heat in the city](heat-stress.md). For the columns see
 [Output Data Schema](output-schema.md) (Weather Indicators);
 for the LST products used here, [Land Surface Temperature Models](lst-model.md);
 for the function signatures, [Library Structure](library-structure.md).

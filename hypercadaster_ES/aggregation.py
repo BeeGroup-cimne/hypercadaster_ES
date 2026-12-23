@@ -434,6 +434,39 @@ def _satellite_stats(raster, kind, size_or_res, keep, crs):
     return sat[cols]
 
 
+def _street_raster(paths, crs):
+    """The rasters of ``paths`` (:func:`aggregate_and_export`'s
+    ``street_rasters``) as one, in ``crs`` (averaged onto a grid of the same
+    pixel size there when they are in another)."""
+    from hypercadaster_ES import remote_sensing as rs
+    raster = rs.mosaic_surface_indicators(paths)
+    target = gpd.GeoSeries([], crs=crs).crs
+    if raster["crs"] is not None and target is not None and raster["crs"] != target:
+        from rasterio.warp import Resampling, calculate_default_transform, reproject
+        h, w = next(iter(raster["bands"].values())).shape
+        res = abs(raster["transform"].a)
+        tr, w2, h2 = calculate_default_transform(raster["crs"], target, w, h,
+                                                 *rasterio_bounds(raster["transform"], w, h),
+                                                 resolution=res)
+        bands = {}
+        for k, a in raster["bands"].items():
+            out = np.full((h2, w2), np.nan)
+            reproject(a, out, src_transform=raster["transform"], src_crs=raster["crs"],
+                      dst_transform=tr, dst_crs=target, src_nodata=np.nan, dst_nodata=np.nan,
+                      resampling=Resampling.average)
+            bands[k] = out
+        raster = {**raster, "bands": bands, "transform": tr, "crs": target}
+    raster["bands"] = {k: v.astype("float32", copy=False) for k, v in raster["bands"].items()}
+    return raster
+
+
+def rasterio_bounds(transform, width, height):
+    """``(left, bottom, right, top)`` of a north-up raster."""
+    from rasterio.transform import array_bounds
+    bottom, left, top, right = array_bounds(height, width, transform)
+    return left, bottom, right, top
+
+
 def _add_bands(raster, paths):
     """Add the bands of the rasters at ``paths`` to ``raster`` (a
     read_surface_indicators dict), reprojected onto its grid when needed. A
@@ -721,7 +754,8 @@ def output_columns(out_dir, name):
 def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
                          satellite_label=None, qgis_python=None, verbose=True,
                          extra_rasters=None, area=None, aggregations=None, stations=None,
-                         satellite_cells=None, project_raster=None, temporal=None):
+                         satellite_cells=None, project_raster=None, temporal=None,
+                         street_rasters=None, raster_groups=None):
     """Aggregate ``gdf`` (and the satellite rasters) per the config onto the
     configured grids, write the GeoPackages and, when PyQGIS is available,
     ``{out_dir}/{name}.qgz``. The GeoPackages (config ``geopackage: split``,
@@ -782,6 +816,17 @@ def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
     project_raster : str, optional
         Raster shown in the QGIS project when none is computed here (e.g. a
         VRT of several exports' rasters).
+    street_rasters : str | sequence[str], optional
+        Rasters of the street space, e.g. the pedestrian heat stress's 10 m
+        means (:func:`hypercadaster_ES.outdoor_comfort.cell_raster`): each band
+        summarised per cell (config ``outdoor_comfort: statistics``, default
+        ``oc_{band}_mean`` and ``_p90``) over the pixels it has, without gap
+        filling or clipping; cells without street pixels get NULL.
+    raster_groups : list of dict, optional
+        More groups of raster maps in the QGIS project, after the satellite's:
+        ``{"name", "layers": [{"title", "path", "band", "ramp", "legend",
+        "decimals"}]}`` (``legend``: the key whose classes the map shares, e.g.
+        a cell output; else its own). E.g. :func:`outdoor_comfort_package`'s.
     temporal : dict, optional
         ``{"start": year, "end": year}``: the years QGIS's temporal controller
         steps through; default the ones the merge covered,
@@ -864,6 +909,13 @@ def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
     if raster_out is None and project_raster and os.path.exists(project_raster):
         raster_out = project_raster
 
+    # The street space (pedestrian heat stress): its pixels as they are.
+    pcfg = cfg.get("outdoor_comfort") or {}
+    spaths = ([street_rasters] if isinstance(street_rasters, (str, os.PathLike))
+              else list(street_rasters or []))
+    spaths = [p for p in spaths if p and os.path.exists(p)]
+    street = _street_raster(spaths, crs) if pcfg.get("enabled", True) and spaths else None
+
     layers, cell_kinds = {}, {}
     cells_mode = cfg.get("cells", "all")
     if aggregations is None:
@@ -917,6 +969,10 @@ def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
         if sat is not None:
             how = "outer" if cells_mode == "all" else "left"
             table = table.join(sat, how=how)
+        if street is not None:
+            ped = _satellite_stats(street, kind, arg, pcfg.get("statistics") or ["mean", "p90"], crs)
+            ped = ped.drop(columns=[c for c in ped.columns if c in table.columns])
+            table = table.join(ped, how="outer" if cells_mode == "all" else "left")
         table["n_buildings"] = table["n_buildings"].fillna(0).astype(int)
         ids = table.index.to_numpy()
         geom = grid_cell_geometries(ids, arg) if kind == "grid" else h3_cell_geometries(ids, crs)
@@ -1051,7 +1107,8 @@ def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
                                  overviews={k: (v, ocfg.get("scale", 150000))
                                             for k, v in overviews.items()},
                                  cell_labels={k: _cell_label(*v) for k, v in cell_kinds.items()},
-                                 temporal=temporal or gdf.attrs.get("temporal_range"))
+                                 temporal=temporal or gdf.attrs.get("temporal_range"),
+                                 raster_groups=raster_groups)
     return {"gpkg": None if split else gpkg, "files": files, "qgis": qgz, "layers": layers,
             "overviews": overviews, "skipped": skipped, "raster": raster_out}
 
@@ -1421,7 +1478,7 @@ def _map_specs(layer, layer_name, maps, gpkg, building_columns, defaults=None, l
 
 def export_merged(gdf, wd, bbox=None, name=None, out_dir=None, config=None,
                   remote_sensing_year=None, remote_sensing_months=(6, 8), aggregations=None,
-                  temporal=None):
+                  temporal=None, outdoor_comfort_year=None, outdoor_comfort_months=(6, 8)):
     """:func:`aggregate_and_export` of a frame from :func:`hypercadaster_ES.merge`
     or :func:`hypercadaster_ES.merge_bounding_box`, with everything else found
     in the working directory ``wd``:
@@ -1433,6 +1490,14 @@ def export_merged(gdf, wd, bbox=None, name=None, out_dir=None, config=None,
     - the municipalities' outline (cadastral zoning,
       :func:`hypercadaster_ES.utils.municipality_area`), so the cells and the
       satellite follow it;
+    - by municipality (no ``bbox``), the pedestrian heat stress computed for
+      them (:mod:`hypercadaster_ES.outdoor_comfort`, ``outdoor_comfort_months``
+      of ``outdoor_comfort_year``, default the latest year there is): its 10 m
+      means onto the cells, its ``oc__*`` columns onto the buildings that lack
+      them, and all of it in ``{out_dir}/outdoor_comfort/{cadaster_code}/``
+      (:func:`outdoor_comfort_package`: the 2 m rasters, greenshadow's LiDAR
+      terrain and sky view factor, the weather, the settings), drawn in the
+      project;
     - ``name`` (default: the cadaster codes joined by ``_``, or
       ``bbox_{bbox}``) and ``out_dir`` (default ``{wd}/aggregations/{name}``).
 
@@ -1452,14 +1517,181 @@ def export_merged(gdf, wd, bbox=None, name=None, out_dir=None, config=None,
                for n in ([rs.bbox_name(bbox)] if bbox is not None else codes)]
     areas = [utils.municipality_area(utils.cadaster_dir_(wd), c, gdf.crs) for c in codes]
     areas = [a for a in areas if a is not None]
+    street, raster_groups = [], []
+    if bbox is None:            # the pedestrian heat stress: by municipality only
+        gdf, street = _outdoor_comfort(gdf, wd, codes, outdoor_comfort_year, outdoor_comfort_months)
+        if street:
+            raster_groups = outdoor_comfort_package(wd, codes, out_dir, outdoor_comfort_year,
+                                                    outdoor_comfort_months, config=config)
     m0, m1 = int(remote_sensing_months[0]), int(remote_sensing_months[1])
     return aggregate_and_export(
-        gdf, out_dir=out_dir, name=name, config=config, rasters=rasters,
+        gdf, out_dir=out_dir, name=name, config=config, rasters=rasters, street_rasters=street,
+        raster_groups=raster_groups,
         extra_rasters=[r.replace(".tif", f"_{k}.tif") for r in rasters
                        for k in ("lstmodel", "lstfusion")],
         satellite_label=f"months {m0}-{m1} of {year}",
         area=shapely.union_all(areas) if areas else None, aggregations=aggregations,
         temporal=temporal)
+
+
+def _outdoor_comfort_found(wd, codes, year=None, months=(6, 8)):
+    """:func:`hypercadaster_ES.outdoor_comfort.available_results`, ``(None,
+    {})`` (logged) when it fails: an optional layer never stops the export."""
+    from hypercadaster_ES import outdoor_comfort as oc
+    try:
+        return oc.available_results(wd, codes, year, months)
+    except Exception as e:  # noqa: BLE001
+        utils.log_detail(f"aggregation: pedestrian heat stress unavailable ({type(e).__name__}: {e})")
+        return None, {}
+
+
+def _outdoor_comfort(gdf, wd, codes, year=None, months=(6, 8)):
+    """The pedestrian heat stress computed for the municipalities ``codes``:
+    ``gdf`` with its ``oc__*`` columns (joined when it lacks them) and the
+    paths of its 10 m means (``[]`` without any)."""
+    from hypercadaster_ES import outdoor_comfort as oc
+    year, found = _outdoor_comfort_found(wd, codes, year, months)
+    if not found:
+        return gdf, []
+    if not any(str(c).startswith("oc__") and str(c).endswith(f"_{year}") for c in gdf.columns):
+        gdf = oc.join_available(gdf, wd, year, months)
+    utils.log_detail(f"aggregation: pedestrian heat stress {year} of {sorted(found)}")
+    return gdf, [p["cells"] for p in found.values()]
+
+
+#: greenshadow's terrain rasters kept with a municipality's pedestrian heat
+#: stress: (key in its result, file, title, ramp, decimals). Not its sky view
+#: factor, the surface's (a roof's, a crown's top): the pedestrian's is
+#: hypercadaster's (:func:`hypercadaster_ES.outdoor_comfort.sky_view_tile`).
+TERRAIN_RASTERS = (
+    ("dem", "dem.tif", "Ground (DEM, m)", "spectral", 1),
+    ("dsm", "dsm.tif", "Surface (DSM, m)", "spectral", 1),
+    ("dsm_no_vegetation", "dsm_no_vegetation.tif", "Surface without vegetation (m)", "spectral", 1),
+    ("dsm_class", "dsm_class.tif", "LiDAR class of the surface", "viridis", 0),
+)
+
+
+def _link_or_copy(src, dst):
+    """``dst`` as a hard link of ``src`` (no copy on one file system), else a copy."""
+    if os.path.exists(dst):
+        if os.path.samefile(src, dst):
+            return dst
+        os.remove(dst)
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+    return dst
+
+
+def outdoor_comfort_package(wd, codes, out_dir, year=None, months=(6, 8), config=None):
+    """Everything the pedestrian heat stress of the municipalities ``codes``
+    was computed from and gave, in ``{out_dir}/outdoor_comfort/{code}/``:
+
+    - ``pedestrian_heat_stress_{year}.tif``: the 2 m indicators, one band per
+      :data:`hypercadaster_ES.outdoor_comfort.BANDS` (a COG, overviews
+      included), and ``..._10m.tif``, the means the cells are drawn from;
+    - ``sky_view_factor_{height}m_{year}.tif``: the sky view factor at the
+      pedestrians' height over the DEM, at the terrain's resolution, through
+      the crowns and with no trees (a COG; NaN on buildings, other structures
+      and water);
+    - greenshadow's terrain of the municipality (:data:`TERRAIN_RASTERS`:
+      DEM, DSM with and without vegetation, the LiDAR classes), hard links of greenshadow's files (copies across file
+      systems) with overviews of their own (``.ovr``);
+    - ``weather_{year}.parquet`` (the tiles' hourly weather) and
+      ``settings_{year}.json`` (how it was computed: greenshadow's run, the
+      height, the steps, the trees' growth).
+
+    Returns the QGIS raster groups (:func:`aggregate_and_export`'s
+    ``raster_groups``): the indicators maps of the config's "Pedestrian heat
+    stress" group at 2 m, sharing the cells' legends, the sky view factor and
+    the terrain."""
+    import json
+    from osgeo import gdal
+    from hypercadaster_ES import outdoor_comfort as oc
+    gdal.UseExceptions()
+    year, found = _outdoor_comfort_found(wd, codes, year, months)
+    cfg = load_config(config)
+    maps = [m for m in (cfg.get("qgis") or {}).get("maps") or []
+            if m.get("group") == "Pedestrian heat stress"]
+    groups = []
+    for code, paths in found.items():
+        d = os.path.join(out_dir, "outdoor_comfort", code)
+        os.makedirs(d, exist_ok=True)
+        ped = os.path.join(d, f"pedestrian_heat_stress_{year}.tif")
+        if not os.path.exists(ped) or os.path.getmtime(ped) < os.path.getmtime(paths["vrt"]):
+            utils.log_detail(f"aggregation: pedestrian heat stress of {code} -> {ped}")
+            gdal.Translate(ped + ".tmp", paths["vrt"], format="COG",
+                           creationOptions=["COMPRESS=DEFLATE", "PREDICTOR=YES", "BLOCKSIZE=512",
+                                            "OVERVIEWS=AUTO", "RESAMPLING=AVERAGE"])
+            os.replace(ped + ".tmp", ped)
+        shutil.copy2(paths["cells"], os.path.join(d, f"pedestrian_heat_stress_{year}_10m.tif"))
+        for k in ("weather", "settings"):
+            if os.path.exists(paths[k]):
+                shutil.copy2(paths[k], os.path.join(d, f"{k}_{year}{os.path.splitext(paths[k])[1]}"))
+        terrain = {}
+        if os.path.exists(paths["terrain"]):
+            with open(paths["terrain"], encoding="utf-8") as f:
+                terrain = json.load(f)
+            with open(os.path.join(d, "greenshadow_terrain.json"), "w", encoding="utf-8") as f:
+                json.dump(terrain, f, indent=1)
+        layers = []
+        for m in maps:
+            band = str(m["column"])[len(oc.CELL_BAND_PREFIX):-len("_mean")]
+            if band in oc.BANDS:
+                layers.append({"title": f"{m['title']} ({code}, 2 m)", "path": ped,
+                               "band": oc.BANDS.index(band) + 1, "ramp": m.get("ramp", "viridis"),
+                               "legend": m["column"], "decimals": m.get("decimals", 1)})
+        groups.append({"name": f"Pedestrian heat stress, 2 m ({code}, summer {year})",
+                       "layers": layers})
+        if os.path.exists(paths["sky_view"]):
+            sv = {}
+            if os.path.exists(paths["sky_view_settings"]):
+                with open(paths["sky_view_settings"], encoding="utf-8") as f:
+                    sv = json.load(f)
+            h = f"{sv.get('height_m', oc.PEDESTRIAN_HEIGHT_M):g}"
+            svf = os.path.join(d, f"sky_view_factor_{h}m_{year}.tif")
+            if not os.path.exists(svf) or os.path.getmtime(svf) < os.path.getmtime(paths["sky_view"]):
+                utils.log_detail(f"aggregation: sky view factor of {code} at {h} m -> {svf}")
+                gdal.Translate(svf + ".tmp", paths["sky_view"], format="COG",
+                               creationOptions=["COMPRESS=DEFLATE", "PREDICTOR=YES", "BLOCKSIZE=512",
+                                                "OVERVIEWS=AUTO", "RESAMPLING=AVERAGE",
+                                                "BIGTIFF=IF_SAFER"])
+                os.replace(svf + ".tmp", svf)
+            shutil.copy2(paths["sky_view_settings"], os.path.join(d, f"sky_view_settings_{year}.json"))
+            groups.append({"name": f"Sky view factor at {h} m ({code}"
+                                   + (f", {sv['resolution']:g} m" if sv.get("resolution") else "") + ")",
+                           # On the scale of the pedestrians' (2 m, cells), trees or not.
+                           "layers": [{"title": f"Sky view factor at {h} m ({code})", "path": svf,
+                                       "band": 1, "ramp": "blues", "decimals": 2,
+                                       "legend": f"{oc.CELL_BAND_PREFIX}sky_view_factor_mean"},
+                                      {"title": f"Sky view factor at {h} m with no trees ({code})",
+                                       "path": svf, "band": 2, "ramp": "blues", "decimals": 2,
+                                       "legend": f"{oc.CELL_BAND_PREFIX}sky_view_factor_mean"}]})
+        tlayers = []
+        for key, fname, title, ramp, dec in TERRAIN_RASTERS:
+            src = terrain.get(key)
+            if not src or not os.path.exists(src):
+                continue
+            dst = _link_or_copy(src, os.path.join(d, fname))
+            if not os.path.exists(dst + ".ovr"):
+                utils.log_detail(f"aggregation: overviews of {dst}")
+                ds = gdal.Open(dst, gdal.GA_ReadOnly)
+                if ds.GetRasterBand(1).GetOverviewCount() == 0:
+                    # External (.ovr: greenshadow's file is left as it is), compressed.
+                    with gdal.config_options({"COMPRESS_OVERVIEW": "DEFLATE",
+                                              "PREDICTOR_OVERVIEW": "2" if key == "dsm_class" else "3",
+                                              "BIGTIFF_OVERVIEW": "IF_SAFER"}):
+                        ds.BuildOverviews("NEAREST" if key == "dsm_class" else "AVERAGE",
+                                          [2, 4, 8, 16, 32, 64])
+                ds = None
+            tlayers.append({"title": f"{title} ({code}, greenshadow)", "path": dst, "band": 1,
+                            "ramp": ramp, "decimals": dec})
+        if tlayers:
+            groups.append({"name": f"LiDAR terrain ({code}, greenshadow"
+                                   + (f", {terrain['resolution']:g} m" if terrain.get("resolution") else "")
+                                   + ")", "layers": tlayers})
+    return groups
 
 
 def _config_patterns(cfg):
@@ -1536,7 +1768,8 @@ def export_tiles(wd, tiles, name, out_dir=None, config=None, aggregations=None,
     be in either layout (split or one file).
 
     ``temporal`` as :func:`aggregate_and_export` (default: the years the
-    parts' merges covered, all of them).
+    parts' merges covered, all of them). The pedestrian heat stress is not
+    included (it is a municipality's: :func:`export_merged`).
 
     Each part was modelled on its own: the satellite models, the urban heat
     island fit and the station correction (with the stations within 10 km of
@@ -1686,6 +1919,24 @@ _SATELLITE_BANDS = (
     ("lst_night_season", "LST night: season mean (°C, MODIS fusion)", "inferno"))
 
 
+def _raster_sample(path, band=1, pixels=4e6, n=200_000):
+    """Up to ``n`` finite values of a decimated read (~``pixels``) of a
+    raster's band (its overviews when it has them), for its classes."""
+    import rasterio
+    try:
+        with rasterio.open(path) as src:
+            k = max(1, int(np.ceil(np.sqrt(src.width * src.height / pixels))))
+            a = src.read(int(band), out_shape=(max(1, src.height // k), max(1, src.width // k)),
+                         masked=True).astype("float64").filled(np.nan)
+    except Exception as e:  # noqa: BLE001 - a map is left out, the project is not
+        utils.log_detail(f"aggregation: raster {path} band {band} unreadable ({e})")
+        return None
+    v = a[np.isfinite(a)]
+    if v.size > n:
+        v = np.random.default_rng(0).choice(v, n, replace=False)
+    return v
+
+
 def building_aliases(entries):
     """``{building column pattern: cell output}`` of the config's
     ``buildings`` entries averaging a column under an explicit name (a
@@ -1702,7 +1953,7 @@ def write_qgis_project(out_dir, name, layers, raster_path, crs, qcfg,
                        satellite_label=None, qgis_python=None, building_columns=(),
                        building_layer=None, station_layer=None, building_aliases=None,
                        files=None, building_max_scale=None, overviews=None, cell_labels=None,
-                       temporal=None):
+                       temporal=None, raster_groups=None):
     """Write ``{out_dir}/{name}.qgz`` with one group per tessellation (a
     layer per configured map, the first one visible, in subgroups by the maps'
     ``group``), the satellite rasters and an OpenStreetMap basemap. A map of a
@@ -1731,8 +1982,9 @@ def write_qgis_project(out_dir, name, layers, raster_path, crs, qcfg,
     ``{layer}_overview`` in ``files``): each map of the layer is drawn from the
     coarser cells when zoomed out beyond 1:``scale`` and from its own from
     there in, one entry of the layer tree for both, with the same classes
-    (``cell_labels``: ``{layer: "100 m"}`` names the two). Returns the path, or
-    ``None`` (with a log line) when no PyQGIS interpreter is found."""
+    (``cell_labels``: ``{layer: "100 m"}`` names the two). ``raster_groups``:
+    more groups of raster maps (:func:`aggregate_and_export`). Returns the
+    path, or ``None`` (with a log line) when no PyQGIS interpreter is found."""
     python = find_qgis_python(qgis_python)
     if python is None:
         utils.log_detail("aggregation: no Python with PyQGIS found (set HC_QGIS_PYTHON); "
@@ -1768,6 +2020,12 @@ def write_qgis_project(out_dir, name, layers, raster_path, crs, qcfg,
         sources.append((station_layer[1], station_layer[2], {}, None))
     if bands:
         sources.append((None, {f"{n}_mean": v for n, _, _, _, v in bands}, None, None))
+    extra = [(g, lyr, _raster_sample(lyr["path"], lyr.get("band", 1)))
+             for g in (raster_groups or []) for lyr in g.get("layers", [])]
+    extra = [(g, lyr, v) for g, lyr, v in extra if v is not None and v.size]
+    if extra:
+        sources.append((None, {lyr["legend"]: v for _, lyr, v in extra if lyr.get("legend")},
+                        None, None))
     legends = shared_legends(sources, qcfg)
     if raster_path:
         sat_layers = []
@@ -1786,6 +2044,25 @@ def write_qgis_project(out_dir, name, layers, raster_path, crs, qcfg,
         groups.append({"name": "Satellite" + (f" ({satellite_label})" if satellite_label else "")
                                + " - interpolated pixels", "expanded": False,
                        "exclusive": True, "layers": sat_layers})
+    for g in raster_groups or []:
+        specs = []
+        for gg, lyr, v in extra:
+            if gg is not g:
+                continue
+            leg = legends.get(lyr.get("legend")) if lyr.get("legend") else None
+            breaks = (leg["breaks"] if leg else
+                      class_breaks(v, lyr.get("method", qcfg.get("method", "jenks")),
+                                   int(lyr.get("classes", qcfg.get("classes", 9)))))
+            if len(breaks) < 2:
+                continue
+            specs.append({"name": lyr["title"], "type": "raster", "source": lyr["path"],
+                          "style": "pseudocolor", "visible": False,
+                          "params": {"band": int(lyr.get("band", 1)), "lo": float(breaks[0]),
+                                     "hi": float(breaks[-1]), "ramp": lyr.get("ramp", "viridis"),
+                                     "breaks": breaks, "decimals": int(lyr.get("decimals", 1))}})
+        if specs:
+            groups.append({"name": g["name"], "expanded": False, "exclusive": True,
+                           "layers": specs})
     first_group = True
     for layer_name, layer in layers.items():
         specs = _map_specs(layer, layer_name, maps, (files or {}).get(layer_name, gpkg),

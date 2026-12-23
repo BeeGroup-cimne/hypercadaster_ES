@@ -2,6 +2,85 @@
 
 All notable changes to hypercadaster_ES will be documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.0] - 2026-12-23
+
+### 🌳 Pedestrian heat stress: greenshadow's terrain, by municipality, in the aggregations
+
+- The LiDAR terrain is **greenshadow's own run** of the municipality, in
+  greenshadow's working directory (`outdoor_comfort.greenshadow_terrain`,
+  `_greenshadow_terrain.py`): its DSM, DEM and classes of
+  `{greenshadow_wd}/results/Spain/{name}`, with its settings (0.5 m) and under
+  its Python, made once and reused by
+  either (`greenshadow_wd` / `$HC_GREENSHADOW_WD`, `greenshadow_python` /
+  `$HC_GREENSHADOW_PYTHON`). Replaces `lidar_terrain`.
+- **Sky view factor at the pedestrian's height** (`outdoor_comfort.sky_view`,
+  `sky_view_tile`; `outdoor_comfort_for_area(sky_view=True)`): from 1.5 m
+  over the DEM at every 0.5 m pixel outside buildings, structures and water
+  (NaN there), through the crowns (sky seen under them and through their
+  leaves) and with no trees, 449 directions; its own tiles and settings
+  (`sky_view_{year}_m..vrt`), resumed apart from the indicators'.
+  greenshadow's surface SVF (a roof's, a crown's top) is no longer computed
+  nor packaged. The ray-march is one numba function shared by `march_rays`
+  and `sky_view`.
+- **Rays on the GPU** when numba-cuda finds one (extra `outdoor_comfort_gpu`;
+  `HC_CUDA=0` for the CPU): `march_rays` and `sky_view` have CUDA twins giving
+  the CPU's values (within 0.003); Barcelona's 0.5 m sky view map in 5 min
+  instead of ~3.5 h. The whole summer of a 2 m heat-stress tile runs on the
+  GPU too (`_hourly_gpu`: one thread per point loops over the hours, Tmrt
+  with and without trees, UTCI from pythermalcomfort's own polynomial
+  compiled for it, the counts and daily maxima; only the indicators come
+  back): a tile in ~4 s instead of 68 s (+ ~9 s compiling once per process),
+  the same indicators. Without a GPU, `_hourly_cpu` (the previous loop,
+  bit-identical), the vapour pressure once per hour. Tiles an interrupted run
+  was writing (`*.tmp.tif`) are no longer taken into the mosaics.
+- Pedestrians at **1.5 m over the DEM** (greenshadow's elevated height; was
+  1.1 m); the trees **grown** from the LiDAR flight to the summer
+  (greenshadow's `vegetation_growth`); building classes 6, 17, 76, 77. A
+  municipality's tiles are computed again when these settings change
+  (`settings_{year}_m..json`).
+- `merge(outdoor_comfort_layer=True | "available")`: the `oc__{band}_{year}`
+  columns on every building, **by municipality only** (`merge_bounding_box`
+  leaves it out); `outdoor_comfort_year` (default the last complete year),
+  `_months`, `_kwargs`.
+- `export_merged` of a municipality finds it on its own: the cells from its
+  10 m means (`outdoor_comfort.cell_raster`; `aggregate_and_export(street_rasters=...)`,
+  config `outdoor_comfort: statistics`: `oc_{band}_mean`, `_p90`; no gap
+  filling, NULL without street space), the buildings joined when they lack it,
+  a "Pedestrian heat stress" group of 11 maps on the cells and the buildings
+  sharing their legends, and **everything in the aggregation folder**
+  (`aggregation.outdoor_comfort_package`, `{out_dir}/outdoor_comfort/{code}/`):
+  the 2 m indicators (COG), their 10 m means, the 1.5 m sky view factor
+  (COG), greenshadow's DEM, DSM and classes (hard links, with overviews), the
+  weather and the settings, drawn
+  in the project (`raster_groups=`).
+- `outdoor_comfort.available_results`, `result_paths`, `join_available`.
+
+### 🗺️ Buildings and weather stations draw the cells' heat and climate maps
+
+- The Heat stress and Climate groups of the buildings and of the weather
+  stations are now the cells' lists, in the same order and with the same
+  titles (5 + 8 maps; they had 3 + 4 and 3 + 3): extreme-caution heat-index
+  days, torrid nights, wind, humidity, precipitation and irradiation added on
+  the buildings, the heat island and those on the stations. A test keeps the
+  three lists equal.
+
+### 📖 Aggregation indicators
+
+- New [docs/aggregation-indicators.md](aggregation-indicators.md): every field
+  of the aggregation output (grid / H3 cells, overview cells, buildings, weather
+  stations, the satellite and pedestrian rasters) with its unit, source column,
+  aggregation (the footprint-share weighting written out), what cells without
+  buildings get, and the QGIS map that draws it. A test fails when the config
+  gains an output the page does not describe.
+
+### 📖 Heat in the city
+
+- New [docs/heat-stress.md](heat-stress.md): the air, surface and pedestrian
+  temperatures and which map shows each; the urban heat island (what it is,
+  how it is added to the air, how to read its map); the pedestrian heat
+  stress (Tmrt, UTCI and its classes, the method, the indicators, the check
+  against Aribau and Balmes, how to use it, its limits).
+
 ## [1.8.0] - 2026-12-22
 
 ### 🌳 Pedestrian heat stress from the LiDAR (Tmrt and UTCI)

@@ -4,6 +4,7 @@ README.md
 setup.py
 hypercadaster_ES/__init__.py
 hypercadaster_ES/_db.py
+hypercadaster_ES/_greenshadow_terrain.py
 hypercadaster_ES/_pretty.py
 hypercadaster_ES/_qgis_builder.py
 hypercadaster_ES/aggregation.py
@@ -36,6 +37,7 @@ hypercadaster_es.egg-info/requires.txt
 hypercadaster_es.egg-info/top_level.txt
 tests/test_aggregation.py
 tests/test_aggregation_config.py
+tests/test_aggregation_maps.py
 tests/test_agricultural_archetype.py
 tests/test_archetype_year.py
 tests/test_cartociudad_api.py

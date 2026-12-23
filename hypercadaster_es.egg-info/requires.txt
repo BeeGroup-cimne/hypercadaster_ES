@@ -76,5 +76,9 @@ pdoc>=14.0
 [outdoor_comfort]
 greenshadow>=1.4.0
 
+[outdoor_comfort_gpu]
+greenshadow>=1.4.0
+numba-cuda[cu13]>=0.30
+
 [remote_sensing]
 greenshadow[satellite]>=1.4.0

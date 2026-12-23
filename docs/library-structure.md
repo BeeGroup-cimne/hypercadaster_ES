@@ -20,6 +20,7 @@ hypercadaster_ES/
 ├── social.py            # INE socioeconomic indicators via social_ES (income, population, ...)
 ├── weather.py           # ERA5-Land → weather_layer indicators, climate stats + EPW files
 ├── microclimate.py      # Local climate corrections: coastline / distance to the sea, night LST urban heat island
+├── outdoor_comfort.py   # Pedestrian heat stress (Tmrt, UTCI) from the ICGC LiDAR: oc__* columns, 10 m cell rasters
 ├── station_correction.py # Climate aligned to weather stations: daily max/min errors kriged to the grid + local offsets
 ├── station_factors.py  # Wind, irradiance, rain and humidity aligned to weather stations by month
 ├── validation.py       # Climate layer vs weather stations (XEMA, AEMET): bias, centred RMSE, r per correction
@@ -291,6 +292,43 @@ ERA5-Land (0.1°, no towns) seen from a building (explained in
   weather factor of Theeuwes et al. (2017) relative to its summer mean, full at
   night, `UHI_DAY_SHARE` by day. The air heat island is `UHI_ALPHA` (0.5) times the
   night LST excess.
+
+## 🌳 outdoor_comfort.py — pedestrian heat stress
+
+What a pedestrian feels in the street, from the ICGC LiDAR (Catalonia;
+explained in [Heat in the city](heat-stress.md#2-pedestrian-heat-stress-hcoutdoor_comfort)):
+
+- **`greenshadow_terrain(wd, cadaster_code, year, greenshadow_wd=, greenshadow_python=)`** —
+  greenshadow's own terrain stage of the municipality,
+  run under greenshadow's Python (`_greenshadow_terrain.py`; `$HC_GREENSHADOW_PYTHON`)
+  in greenshadow's working directory (`$HC_GREENSHADOW_WD`), so the DSM, DEM,
+  classes of `{greenshadow_wd}/results/Spain/{name}` are made once and
+  reused by either.
+- **`outdoor_comfort_for_area(wd, cadaster_code, year, months=(6, 8), ...)`** — the
+  whole pipeline for a municipality, in 1 km tiles run in parallel and resumable
+  (computed again when its settings change): greenshadow's terrain, its trees as
+  semi-transparent crowns grown from the LiDAR flight to the summer,
+  pedestrian points every 2 m at 1.5 m over the DEM, `march_rays` (numba) towards 113 sky
+  directions and the sun's 3° bins through opaque buildings and semi-transparent
+  crowns, `mean_radiant_temperature` (SOLWEIG's six directions) and `utci`
+  (pythermalcomfort) every summer hour with `area_weather` (the corrected weather
+  of each tile's centre). Writes the `BANDS` per tile, a 2 m VRT and its 10 m
+  means (`cell_raster`, bands `oc_*`), and the sky view factor at 1.5 m over
+  the DEM at every terrain pixel outside buildings (`sky_view_tile`,
+  `SKY_VIEW_BANDS`, with and without the trees). The rays and the hourly
+  Tmrt / UTCI loop run on an NVIDIA GPU when numba-cuda finds one
+  (`_cuda_kernels`, `_hourly_gpu`; `HC_CUDA=0` for the CPU, `_hourly_cpu`).
+- **`join_outdoor_comfort(gdf, raster_path, year)`** — each building's
+  `oc__{band}_{year}`: the mean over the street space within 20 m nearer to it
+  than to any other building; **`join_available(gdf, wd)`** does it for every
+  municipality of the frame with results (`available_results`, `result_paths`).
+- `merge(outdoor_comfort_layer=True | "available")` computes / joins it, by
+  municipality only (`merge_bounding_box` leaves it out); `export_merged` of
+  the municipality draws it on the cells from the 10 m means
+  (`aggregate_and_export(street_rasters=...)`, config `outdoor_comfort:`) and
+  keeps its rasters (the 1.5 m sky view factor too), greenshadow's terrain, the weather and the settings in
+  `{out_dir}/outdoor_comfort/{code}/`, drawn in the project
+  (`aggregation.outdoor_comfort_package`, `raster_groups=`).
 
 ## 📍 station_correction.py — the climate aligned to weather stations
 

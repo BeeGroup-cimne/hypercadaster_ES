@@ -281,6 +281,8 @@ def merge(wd, province_codes=None, ine_codes=None, cadaster_codes=None,
           remote_sensing_months=(6, 8), remote_sensing_buffers=(100,),
           remote_sensing_lst_model=False, remote_sensing_lst_model_years=5,
           remote_sensing_lst_fusion=False, remote_sensing_bbox=None,
+          outdoor_comfort_layer=False, outdoor_comfort_year=None, outdoor_comfort_months=(6, 8),
+          outdoor_comfort_kwargs=None,
           floor_height=3.0, ground_floor_height=5.0, num_workers=-1,
           force_update=False, cleanup_shards=True, verbose="simple"):
     """Merge the downloaded cadastral and contextual layers into one GeoDataFrame.
@@ -526,6 +528,35 @@ def merge(wd, province_codes=None, ine_codes=None, cadaster_codes=None,
         ``merge`` calls (batches), leave the layer off in them and run
         :func:`hypercadaster_ES.remote_sensing.join_remote_sensing` once on the
         gathered frame with ``bbox=``, as :func:`merge_bounding_box` does.
+    outdoor_comfort_layer : bool | str, default False
+        Pedestrian heat stress in front of every building
+        (:mod:`hypercadaster_ES.outdoor_comfort`; Catalonia only, from the ICGC
+        LiDAR): the mean radiant temperature, UTCI and heat-stress hours a
+        pedestrian meets at 1.1 m over ``outdoor_comfort_months`` of
+        ``outdoor_comfort_year``, as ``oc__{band}_{year}`` (the street space
+        within 20 m nearer to the building than to any other). Only by
+        municipality (``cadaster_codes``): :func:`merge_bounding_box` leaves
+        it out. ``True``: computed for the Catalan municipalities (resumed
+        where it stopped): the LiDAR terrain is greenshadow's own run of the
+        municipality in greenshadow's working directory
+        (``outdoor_comfort_kwargs``: ``greenshadow_wd``, default
+        ``$HC_GREENSHADOW_WD``; ``greenshadow_python``, default
+        ``$HC_GREENSHADOW_PYTHON``), reused when it is there, then the
+        pedestrians' views, sun and comfort (~2 h for Barcelona; under
+        ``{wd}/outdoor_comfort/{cadaster_code}``); ``"available"``: only joined
+        where it was computed before. Outside Catalonia it is skipped (logged).
+        The aggregation export of the municipality draws it on the cells and
+        keeps its rasters (:func:`hypercadaster_ES.aggregation.export_merged`).
+        Needs ``pip install 'hypercadaster_ES[outdoor_comfort]'``.
+    outdoor_comfort_year : int, optional
+        Year of the summer; default the last complete calendar year (the last
+        of the weather layer's).
+    outdoor_comfort_months : (int, int), default (6, 8)
+        First and last month (June-August).
+    outdoor_comfort_kwargs : dict, optional
+        More arguments of
+        :func:`hypercadaster_ES.outdoor_comfort.outdoor_comfort_for_area`
+        (``workers``, ``point_step_m``, ``laz_dir``...).
     floor_height : float, default 3.0
         Assumed above-ground storey height (m) used by the inference geometry.
     ground_floor_height : float, default 5.0
@@ -805,6 +836,12 @@ def merge(wd, province_codes=None, ine_codes=None, cadaster_codes=None,
             if weather_station_layer:
                 _join_station_layer(wd, gdf, stations, weather_bbox, wkw)
 
+    if outdoor_comfort_layer:
+        with utils.stage_timer("merge(): join_outdoor_comfort"):
+            gdf = _outdoor_comfort(wd, gdf, cadaster_codes, outdoor_comfort_layer,
+                                   outdoor_comfort_year, outdoor_comfort_months,
+                                   outdoor_comfort_kwargs, verbose)
+
     if pois_layer:
         with utils.stage_timer("merge(): join_pois"):
             gdf = mergers.join_pois(
@@ -818,6 +855,27 @@ def merge(wd, province_codes=None, ine_codes=None, cadaster_codes=None,
                                                   social_ES_layer, social_ES_years)
     utils.stage_log(f"merge(): complete -> returning {len(gdf)} rows")
     return gdf
+
+
+def _outdoor_comfort(wd, gdf, cadaster_codes, mode, year, months, kwargs, verbose):
+    """The pedestrian heat-stress layer of :func:`merge` (``mode`` True: compute
+    what is missing; ``"available"``: join what exists)."""
+    import datetime as dt
+    from hypercadaster_ES import outdoor_comfort
+    year = int(year) if year is not None else dt.date.today().year - 1
+    codes = [str(c) for c in cadaster_codes]
+    other = [c for c in codes if c[:2] not in outdoor_comfort.CATALAN_PROVINCES]
+    if other:
+        utils.log_detail(f"outdoor_comfort: no ICGC LiDAR outside Catalonia, skipped for {other}")
+    if mode is True:
+        for code in codes:
+            if code in other:
+                continue
+            # Resumes (or reuses) what is there: greenshadow's terrain, the tiles.
+            utils.log_step(f"Pedestrian heat stress of {code} ({year}, months {months[0]}-{months[1]})")
+            outdoor_comfort.outdoor_comfort_for_area(wd, code, year, months,
+                                                     verbose=(verbose == "full"), **(kwargs or {}))
+    return outdoor_comfort.join_available(gdf, wd, year, months, verbose=(verbose == "full"))
 
 
 def _temporal_range(weather_layer, weather_years, social_ES_layer, social_ES_years):
@@ -880,6 +938,13 @@ def merge_bounding_box(wd, bbox, batch_size=10, alone=("08900",), force_update=F
     from hypercadaster_ES import weather
 
     kw = {"neighborhood_layer": False, "open_data_layers": False, **merge_kwargs}
+    # The pedestrian heat stress is computed by municipality only (hc.merge).
+    dropped = [k for k in list(kw) if k.startswith("outdoor_comfort")]
+    for k in dropped:
+        kw.pop(k)
+    if dropped:
+        utils.log_detail("merge_bounding_box: the pedestrian heat stress is computed by municipality "
+                         "only (hc.merge(cadaster_codes=..., outdoor_comfort_layer=True)); left out")
     # The two layers joined once at the end, over the whole box.
     rs = {k: kw.pop(k) for k in list(kw) if k.startswith("remote_sensing_")}
     we = {k: kw.pop(k) for k in list(kw) if k.startswith("weather_")}

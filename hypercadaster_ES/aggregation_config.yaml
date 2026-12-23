@@ -209,13 +209,31 @@ building_layer:
     - "so__net_income_per_household_{year}"
     - "so__pct_foreign_nationality_{year}"
     - "so__pct_edu_lte_lower_secondary_{year}"
-    - "we__hdd_{year}"
-    - "we__cdd_{year}"
     - "we__heatwave_days_{year}"
-    - "we__tropical_nights_{year}"
     - "we__hi_max_hazardous_days_{year}"
+    - "we__hi_max_extreme_caution_days_{year}"
+    - "we__tropical_nights_{year}"
+    - "we__torrid_nights_{year}"
     - "we__air_temperature_mean_{year}"
+    - "we__cdd_{year}"
+    - "we__hdd_{year}"
     - "we__urban_heat_island_night_{year}"
+    - "we__wind_speed_mean_{year}"
+    - "we__relative_humidity_mean_{year}"
+    - "we__precipitation_{year}"
+    - "we__ghi_{year}"
+    - "oc__sky_view_factor_{year}"
+    - "oc__tree_view_factor_{year}"
+    - "oc__shade_share_{year}"
+    - "oc__tmrt_midday_{year}"
+    - "oc__utci_midday_{year}"
+    - "oc__utci_daily_max_{year}"
+    - "oc__utci_strong_hours_{year}"
+    - "oc__utci_very_strong_hours_{year}"
+    - "oc__utci_extreme_hours_{year}"
+    - "oc__utci_very_strong_days_{year}"
+    - "oc__tree_tmrt_reduction_{year}"
+    - "oc__tree_utci_reduction_{year}"
     - rs__lst_night_excess
     - "rs__ndvi_{year}"
     - "rs__lst_{year}"
@@ -234,13 +252,31 @@ building_layer:
     - {group: Population and income, column: "so__net_income_per_household_{year}", title: "Net income per household {year} (€, census tract)", ramp: viridis}
     - {group: Population and income, column: "so__pct_foreign_nationality_{year}", title: "Foreign nationality {year} (%, census tract)", ramp: viridis, decimals: 1}
     - {group: Population and income, column: "so__pct_edu_lte_lower_secondary_{year}", title: "Lower-secondary studies or less {year} (%, census tract)", ramp: viridis, decimals: 1}
-    - {group: Heat stress, column: "we__heatwave_days_{year}", title: "Heatwave days {year} (ERA5-Land)", ramp: ylorrd, decimals: 1}
+  # Heat stress, Pedestrian heat stress and Climate: the cells' lists (qgis.maps).
+    - {group: Heat stress, column: "we__heatwave_days_{year}", title: "Heatwave days {year} (3+ days with daylight max heat index > 33 °C)", ramp: ylorrd, decimals: 1}
     - {group: Heat stress, column: "we__hi_max_hazardous_days_{year}", title: "Hazardous heat-index days {year} (daylight max 41-52 °C)", ramp: reds, decimals: 1}
-    - {group: Heat stress, column: "we__tropical_nights_{year}", title: "Tropical nights {year} (ERA5-Land, heat index)", ramp: ylorrd, decimals: 1}
+    - {group: Heat stress, column: "we__hi_max_extreme_caution_days_{year}", title: "Extreme-caution heat-index days {year} (daylight max 33-41 °C)", ramp: ylorrd, decimals: 1}
+    - {group: Heat stress, column: "we__tropical_nights_{year}", title: "Tropical nights {year} (night min heat index > 20 °C)", ramp: ylorrd, decimals: 1}
+    - {group: Heat stress, column: "we__torrid_nights_{year}", title: "Torrid nights {year} (night min heat index > 25 °C)", ramp: ylorrd, decimals: 1}
+    - {group: Pedestrian heat stress, column: "oc__utci_midday_{year}", legend: oc_utci_midday_mean, title: "Pedestrian UTCI, midday 11-17 h, summer {year} (°C)", ramp: ylorrd, decimals: 1}
+    - {group: Pedestrian heat stress, column: "oc__tmrt_midday_{year}", legend: oc_tmrt_midday_mean, title: "Pedestrian mean radiant temperature, midday 11-17 h, summer {year} (°C)", ramp: inferno, decimals: 1}
+    - {group: Pedestrian heat stress, column: "oc__utci_daily_max_{year}", legend: oc_utci_daily_max_mean, title: "Pedestrian UTCI, mean daily maximum, summer {year} (°C)", ramp: ylorrd, decimals: 1}
+    - {group: Pedestrian heat stress, column: "oc__utci_very_strong_hours_{year}", legend: oc_utci_very_strong_hours_mean, title: "Hours of very strong heat stress, summer {year} (UTCI > 38 °C)", ramp: reds}
+    - {group: Pedestrian heat stress, column: "oc__utci_extreme_hours_{year}", legend: oc_utci_extreme_hours_mean, title: "Hours of extreme heat stress, summer {year} (UTCI > 46 °C)", ramp: reds}
+    - {group: Pedestrian heat stress, column: "oc__utci_very_strong_days_{year}", legend: oc_utci_very_strong_days_mean, title: "Days of very strong heat stress, summer {year} (daily max UTCI > 38 °C)", ramp: reds, decimals: 1}
+    - {group: Pedestrian heat stress, column: "oc__tree_utci_reduction_{year}", legend: oc_tree_utci_reduction_mean, title: "UTCI lowered by the trees, midday, summer {year} (K)", ramp: greens, decimals: 1}
+    - {group: Pedestrian heat stress, column: "oc__tree_tmrt_reduction_{year}", legend: oc_tree_tmrt_reduction_mean, title: "Mean radiant temperature lowered by the trees, midday, summer {year} (K)", ramp: greens, decimals: 1}
+    - {group: Pedestrian heat stress, column: "oc__shade_share_{year}", legend: oc_shade_share_mean, title: "Shade, 09-19 h, summer {year}", ramp: blues, percent: true}
+    - {group: Pedestrian heat stress, column: "oc__tree_view_factor_{year}", legend: oc_tree_view_factor_mean, title: "Tree view factor, summer {year}", ramp: greens, decimals: 2}
+    - {group: Pedestrian heat stress, column: "oc__sky_view_factor_{year}", legend: oc_sky_view_factor_mean, title: "Sky view factor, summer {year}", ramp: blues, decimals: 2}
     - {group: Climate, column: "we__air_temperature_mean_{year}", title: "Mean air temperature {year} (°C)", ramp: ylorrd, decimals: 2}
     - {group: Climate, column: "we__cdd_{year}", title: "Cooling degree days {year}", ramp: ylorrd}
     - {group: Climate, column: "we__hdd_{year}", title: "Heating degree days {year}", ramp: blues}
     - {group: Climate, column: "we__urban_heat_island_night_{year}", title: "Urban heat island, night mean {year} (K)", ramp: reds, decimals: 2}
+    - {group: Climate, column: "we__wind_speed_mean_{year}", title: "Mean wind speed at 10 m {year} (m/s)", ramp: blues, decimals: 2}
+    - {group: Climate, column: "we__relative_humidity_mean_{year}", title: "Mean relative humidity {year} (%)", ramp: blues, decimals: 1}
+    - {group: Climate, column: "we__precipitation_{year}", title: "Precipitation {year} (mm)", ramp: blues}
+    - {group: Climate, column: "we__ghi_{year}", title: "Global horizontal irradiation {year} (kWh/m²)", ramp: ylorrd}
     - {group: Surface temperature (satellite), column: "rs__lst_{year}", title: "Roof LST, summer composite {year} (°C)", ramp: inferno, decimals: 1}
     - {group: Surface temperature (satellite), column: "rs__lst_model_heatwave_{year}", legend: lst_model_heatwave_mean, title: "LST model, heatwave days {year} (°C, overpass)", ramp: inferno, decimals: 1}
     - {group: Surface temperature (satellite), column: "rs__lst_afternoon_heatwave_{year}", legend: lst_afternoon_heatwave_mean, title: "LST afternoon, heatwave days {year} (°C)", ramp: inferno, decimals: 1}
@@ -268,13 +304,24 @@ weather_stations:
   enabled: true
   name: weather_stations
   # Same keys as qgis.maps below; `symmetric: true` centres the classes on 0.
-  # The stations report daily maxima and minima only: the heat-index counts
-  # (heatwave, hazardous days, tropical nights by the heat index) are the
-  # model's at the station.
+  # Heat stress and Climate: the cells' lists (qgis.maps), the model where the
+  # station stands. The stations report daily maxima and minima only: the
+  # heat-index counts are the model's; what they measure is in Model vs
+  # observed.
   maps:
-    - {group: Heat stress, column: "heatwave_days_{year}", title: "Heatwave days {year} (model at the station)", ramp: ylorrd, decimals: 1}
-    - {group: Heat stress, column: "hi_max_hazardous_days_{year}", title: "Hazardous heat-index days {year} (model at the station)", ramp: reds, decimals: 1}
-    - {group: Heat stress, column: "tropical_nights_{year}", title: "Tropical nights {year} (model at the station, heat index)", ramp: ylorrd, decimals: 1}
+    - {group: Heat stress, column: "heatwave_days_{year}", title: "Heatwave days {year} (3+ days with daylight max heat index > 33 °C)", ramp: ylorrd, decimals: 1}
+    - {group: Heat stress, column: "hi_max_hazardous_days_{year}", title: "Hazardous heat-index days {year} (daylight max 41-52 °C)", ramp: reds, decimals: 1}
+    - {group: Heat stress, column: "hi_max_extreme_caution_days_{year}", title: "Extreme-caution heat-index days {year} (daylight max 33-41 °C)", ramp: ylorrd, decimals: 1}
+    - {group: Heat stress, column: "tropical_nights_{year}", title: "Tropical nights {year} (night min heat index > 20 °C)", ramp: ylorrd, decimals: 1}
+    - {group: Heat stress, column: "torrid_nights_{year}", title: "Torrid nights {year} (night min heat index > 25 °C)", ramp: ylorrd, decimals: 1}
+    - {group: Climate, column: "t_mean_{year}", title: "Mean air temperature {year} (°C)", ramp: ylorrd, decimals: 2}
+    - {group: Climate, column: "cdd_{year}", title: "Cooling degree days {year}", ramp: ylorrd}
+    - {group: Climate, column: "hdd_{year}", title: "Heating degree days {year}", ramp: blues}
+    - {group: Climate, column: "urban_heat_island_night_{year}", title: "Urban heat island, night mean {year} (K)", ramp: reds, decimals: 2}
+    - {group: Climate, column: "wind_mean_{year}", title: "Mean wind speed at 10 m {year} (m/s)", ramp: blues, decimals: 2}
+    - {group: Climate, column: "rh_mean_{year}", title: "Mean relative humidity {year} (%)", ramp: blues, decimals: 1}
+    - {group: Climate, column: "precipitation_{year}", title: "Precipitation {year} (mm)", ramp: blues}
+    - {group: Climate, column: "ghi_{year}", title: "Global horizontal irradiation {year} (kWh/m²)", ramp: ylorrd}
     - {group: Model vs observed, column: "obs_tropical_nights_air_{year}", title: "Tropical nights {year} (observed, min >= 20 °C)", ramp: ylorrd}
     - {group: Model vs observed, column: "err_tropical_nights_air_{year}", title: "Tropical nights {year}: model - observed", ramp: rdbu, symmetric: true, decimals: 1}
     - {group: Model vs observed, column: "obs_hot_days_{year}", title: "Hot days {year} (observed, max >= 30 °C)", ramp: ylorrd}
@@ -293,9 +340,17 @@ weather_stations:
     - {group: Model vs observed, column: "err_precipitation_{year}", title: "Precipitation {year}: model - observed (mm)", ramp: rdbu, symmetric: true}
     - {group: Model vs observed, column: "obs_ghi_{year}", title: "Global irradiation {year} (observed, kWh/m²)", ramp: ylorrd}
     - {group: Model vs observed, column: "err_ghi_{year}", title: "Global irradiation {year}: model - observed (kWh/m²)", ramp: rdbu, symmetric: true}
-    - {group: Climate, column: "t_mean_{year}", title: "Mean air temperature {year} (model at the station, °C)", ramp: ylorrd, decimals: 2}
-    - {group: Climate, column: "hdd_{year}", title: "Heating degree days {year} (model at the station)", ramp: blues}
-    - {group: Climate, column: "cdd_{year}", title: "Cooling degree days {year} (model at the station)", ramp: ylorrd}
+
+# ----------------------------------------------------------------- pedestrian heat stress
+# The street space of each cell (hc.outdoor_comfort, Catalonia): the 10 m means
+# of its pedestrian points (outdoor_comfort.cell_raster), found by export_merged
+# of a municipality (not of a bounding box or tiles) for the municipalities
+# computed before; its rasters go to {out_dir}/outdoor_comfort/. Summarised per cell
+# over the pixels it has (no gap filling: buildings and water have none) as
+# oc_{band}_{statistic}; cells without street space get NULL.
+outdoor_comfort:
+  enabled: true
+  statistics: [mean, p90]
 
 # ----------------------------------------------------------------- satellite
 # Cell statistics from the NDVI / LST PIXELS (the raster cached by
@@ -348,12 +403,27 @@ qgis:
   temporal: true
   maps:
     # Heat stress (weather_layer=True; hourly heat index, local daylight
-    # 09-20 h, night 21-08 h; days per year)
+    # 09-20 h, night 21-08 h; days per year). The buildings and the weather
+    # stations draw this same list, and Climate's (tests/test_aggregation_maps.py).
     - {group: Heat stress, column: "heatwave_days_{year}", title: "Heatwave days {year} (3+ days with daylight max heat index > 33 °C)", ramp: ylorrd, decimals: 1}
     - {group: Heat stress, column: "hi_max_hazardous_days_{year}", title: "Hazardous heat-index days {year} (daylight max 41-52 °C)", ramp: reds, decimals: 1}
     - {group: Heat stress, column: "hi_max_extreme_caution_days_{year}", title: "Extreme-caution heat-index days {year} (daylight max 33-41 °C)", ramp: ylorrd, decimals: 1}
     - {group: Heat stress, column: "tropical_nights_{year}", title: "Tropical nights {year} (night min heat index > 20 °C)", ramp: ylorrd, decimals: 1}
     - {group: Heat stress, column: "torrid_nights_{year}", title: "Torrid nights {year} (night min heat index > 25 °C)", ramp: ylorrd, decimals: 1}
+    # Pedestrian heat stress (outdoor_comfort; Catalonia, ICGC LiDAR): the
+    # street space of each cell, from the 10 m means of the pedestrian points
+    # (outdoor_comfort section below). The buildings draw this same list.
+    - {group: Pedestrian heat stress, column: "oc_utci_midday_mean", title: "Pedestrian UTCI, midday 11-17 h, summer (°C)", ramp: ylorrd, decimals: 1}
+    - {group: Pedestrian heat stress, column: "oc_tmrt_midday_mean", title: "Pedestrian mean radiant temperature, midday 11-17 h, summer (°C)", ramp: inferno, decimals: 1}
+    - {group: Pedestrian heat stress, column: "oc_utci_daily_max_mean", title: "Pedestrian UTCI, mean daily maximum, summer (°C)", ramp: ylorrd, decimals: 1}
+    - {group: Pedestrian heat stress, column: "oc_utci_very_strong_hours_mean", title: "Hours of very strong heat stress, summer (UTCI > 38 °C)", ramp: reds}
+    - {group: Pedestrian heat stress, column: "oc_utci_extreme_hours_mean", title: "Hours of extreme heat stress, summer (UTCI > 46 °C)", ramp: reds}
+    - {group: Pedestrian heat stress, column: "oc_utci_very_strong_days_mean", title: "Days of very strong heat stress, summer (daily max UTCI > 38 °C)", ramp: reds, decimals: 1}
+    - {group: Pedestrian heat stress, column: "oc_tree_utci_reduction_mean", title: "UTCI lowered by the trees, midday, summer (K)", ramp: greens, decimals: 1}
+    - {group: Pedestrian heat stress, column: "oc_tree_tmrt_reduction_mean", title: "Mean radiant temperature lowered by the trees, midday, summer (K)", ramp: greens, decimals: 1}
+    - {group: Pedestrian heat stress, column: "oc_shade_share_mean", title: "Shade, 09-19 h, summer", ramp: blues, percent: true}
+    - {group: Pedestrian heat stress, column: "oc_tree_view_factor_mean", title: "Tree view factor, summer", ramp: greens, decimals: 2}
+    - {group: Pedestrian heat stress, column: "oc_sky_view_factor_mean", title: "Sky view factor, summer", ramp: blues, decimals: 2}
     # Climate
     - {group: Climate, column: "t_mean_{year}", title: "Mean air temperature {year} (°C)", ramp: ylorrd, decimals: 2}
     - {group: Climate, column: "cdd_{year}", title: "Cooling degree days {year}", ramp: ylorrd}
