@@ -27,9 +27,9 @@ from ._db import ResultsHandle
 from . import (mergers, utils, building_inference, downloaders, interoperability,
                energy, weather, social, topology, reporting, remote_sensing,
                aggregation, lst_model, lst_fusion, microclimate, outdoor_comfort,
-               station_correction, validation)
+               lidar_check, station_correction, validation)
 
-__version__ = "1.9.0"
+__version__ = "1.10.0"
 __author__ = "Jose Manuel Broto Vispe"
 __email__ = "jmbroto@cimne.upc.edu"
 
@@ -41,7 +41,7 @@ __all__ = [
     # Top-level API
     "download", "merge", "merge_bounding_box", "ResultsHandle",
     # Submodules (this order drives the API-docs index)
-    "aggregation", "downloaders", "energy", "interoperability", "lst_fusion", "lst_model",
+    "aggregation", "downloaders", "energy", "interoperability", "lidar_check", "lst_fusion", "lst_model",
     "mergers", "microclimate", "outdoor_comfort",
     "remote_sensing", "reporting",
     "social", "station_correction", "topology", "utils", "validation", "weather",

@@ -42,13 +42,14 @@ from qgis.core import (  # noqa: E402
     Qgis, QgsApplication, QgsDateTimeRange, QgsClassificationEqualInterval, QgsClassificationJenks,
     QgsClassificationPrettyBreaks, QgsClassificationQuantile, QgsColorRampShader,
     QgsCoordinateReferenceSystem, QgsFillSymbol, QgsGradientColorRamp, QgsGradientStop,
-    QgsGraduatedSymbolRenderer, QgsMarkerSymbol, QgsPalLayerSettings, QgsProject,
+    QgsGraduatedSymbolRenderer, QgsHillshadeRenderer, QgsMarkerSymbol, QgsPalettedRasterRenderer,
+    QgsPalLayerSettings, QgsProject,
     QgsRasterLayer, QgsRasterShader, QgsRectangle, QgsReferencedRectangle, QgsRendererRange,
-    QgsSingleBandPseudoColorRenderer, QgsTextBufferSettings, QgsTextFormat, QgsVectorLayer,
-    QgsVectorLayerSimpleLabeling, QgsWkbTypes,
+    QgsSingleBandPseudoColorRenderer, QgsSingleSymbolRenderer, QgsTextBufferSettings, QgsTextFormat,
+    QgsVectorLayer, QgsVectorLayerSimpleLabeling, QgsWkbTypes,
 )
 from qgis.PyQt.QtCore import QDate, QDateTime, Qt, QTime  # noqa: E402
-from qgis.PyQt.QtGui import QColor  # noqa: E402
+from qgis.PyQt.QtGui import QColor, QPainter  # noqa: E402
 
 RAMPS = {
     "inferno": ["#000004", "#420a68", "#932667", "#dd513a", "#fca50a", "#fcffa4"],
@@ -61,6 +62,19 @@ RAMPS = {
     "ylorrd": ["#ffffcc", "#fed976", "#fd8d3c", "#e31a1c", "#800026"],
     "spectral": ["#9e0142", "#f46d43", "#fee08b", "#e6f598", "#66c2a5", "#5e4fa2"],
     "rdbu": ["#2166ac", "#67a9cf", "#d1e5f0", "#f7f7f7", "#fddbc7", "#ef8a62", "#b2182b"],
+    # greenshadow's: low ground green, high ground brown to white.
+    "elevation": ["#0b6e4f", "#57a773", "#c5d86d", "#f2e8cf", "#d4a373", "#8c5e34",
+                  "#5c3d2e", "#ffffff"],
+}
+
+#: ICGC / ASPRS classes of the LiDAR, in greenshadow's names and colours.
+LIDAR_CLASSES = {
+    1: ("unclassified", "#b3b1a9"), 2: ("ground", "#c8a97e"),
+    3: ("low vegetation", "#b5d99c"), 4: ("medium vegetation", "#6fa35c"),
+    5: ("high vegetation", "#2d6a2e"), 6: ("building", "#d64541"),
+    7: ("noise", "#ff00ff"), 8: ("model key point", "#8d8d8d"), 9: ("water", "#4a90d9"),
+    12: ("overlap", "#9e9e9e"), 17: ("bridge", "#9d8fb5"),
+    76: ("other constructions (76)", "#f39c12"), 77: ("other constructions", "#e67e22"),
 }
 METHODS = {
     "quantile": QgsClassificationQuantile, "equal": QgsClassificationEqualInterval,
@@ -182,7 +196,62 @@ def style_pseudocolor(layer, p):
     layer.setRenderer(renderer)
 
 
-STYLES = {"graduated": style_graduated, "pseudocolor": style_pseudocolor}
+def style_elevation(layer, p):
+    """An elevation (m) on the hypsometric ramp, continuous between ``lo`` and
+    ``hi`` (its 2nd and 98th percentiles) and held at the end colours out to
+    ``min`` and ``max``."""
+    lo, hi = float(p["lo"]), float(p["hi"])
+    colours = RAMPS["elevation"]
+    n = len(colours)
+    stops = [(lo + (hi - lo) * i / (n - 1), c) for i, c in enumerate(colours)]
+    if p.get("min", lo) < lo:
+        stops.insert(0, (float(p["min"]), colours[0]))
+    if p.get("max", hi) > hi:
+        stops.append((float(p["max"]), colours[-1]))
+    decimals = 0 if hi - lo >= 2 * n else 1                  # flat ground: no repeated labels
+    fn = QgsColorRampShader(stops[0][0], stops[-1][0])
+    fn.setColorRampType(QgsColorRampShader.Interpolated)
+    fn.setColorRampItemList([QgsColorRampShader.ColorRampItem(v, QColor(c), f"{v:,.{decimals}f} m")
+                             for v, c in stops])
+    fn.setClip(False)
+    shader = QgsRasterShader()
+    shader.setRasterShaderFunction(fn)
+    renderer = QgsSingleBandPseudoColorRenderer(layer.dataProvider(), int(p.get("band", 1)), shader)
+    renderer.setClassificationMin(stops[0][0])
+    renderer.setClassificationMax(stops[-1][0])
+    layer.setRenderer(renderer)
+
+
+def style_relief(layer, p):
+    """A shaded relief of an elevation, multiplied over the layers below."""
+    renderer = QgsHillshadeRenderer(layer.dataProvider(), int(p.get("band", 1)), 315.0, 45.0)
+    renderer.setMultiDirectional(True)
+    layer.setRenderer(renderer)
+    layer.setBlendMode(QPainter.CompositionMode_Multiply)
+    layer.setOpacity(0.55)
+
+
+def style_lidar_class(layer, p):
+    """The LiDAR classes present (``values``), by name."""
+    classes = [QgsPalettedRasterRenderer.Class(v, QColor(colour), name) for v, (name, colour) in
+               ((v, LIDAR_CLASSES.get(v, (f"class {v}", "#b3b1a9")))
+                for v in p.get("values") or sorted(LIDAR_CLASSES))]
+    layer.setRenderer(QgsPalettedRasterRenderer(layer.dataProvider(), int(p.get("band", 1)), classes))
+
+
+def style_outline(layer, p):
+    """Polygons as outlines only (``colour``, ``width`` mm), labelled with
+    ``label`` when given: a warning drawn over the maps under it."""
+    symbol = QgsFillSymbol.createSimple({"color": "0,0,0,0", "outline_color": p.get("colour", "#e31a1c"),
+                                         "outline_width": str(p.get("width", 0.8))})
+    layer.setRenderer(QgsSingleSymbolRenderer(symbol))
+    if p.get("label"):
+        _labels(layer, p["label"])
+
+
+STYLES = {"graduated": style_graduated, "pseudocolor": style_pseudocolor,
+          "elevation": style_elevation, "relief": style_relief, "lidar_class": style_lidar_class,
+          "outline": style_outline}
 
 
 def _make_layer(spec):

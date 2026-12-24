@@ -47,3 +47,21 @@ def test_h3_aggregation(building_gdf):
     assert out.crs.to_epsg() == 4326
     assert (out.geometry.geom_type == "Polygon").all()
     assert "h3_id" in out.columns
+
+
+def test_cell_layer_is_the_tables_join():
+    """The cells built a column at a time are the buildings' table joined
+    with the satellite's (outer: every cell; else the buildings' cells)."""
+    import numpy as np
+    import pandas as pd
+    from hypercadaster_ES.aggregation import _cell_layer
+    b = pd.DataFrame({"n_buildings": [2, 1, 3], "h": [1.0, np.nan, 3.0]}, index=["5_5", "1_2", "3_1"])
+    s = pd.DataFrame({"ndvi": [0.1, 0.2, 0.3]}, index=["3_1", "9_9", "0_0"])
+    for outer in (True, False):
+        layer = _cell_layer([b, s], "cell_id", outer, "grid", 100.0, "EPSG:25831")
+        ref = b.join(s, how="outer" if outer else "left")
+        assert list(layer["cell_id"]) == list(ref.index)
+        assert np.array_equal(layer["h"], ref["h"], equal_nan=True)
+        assert np.array_equal(layer["ndvi"], ref["ndvi"], equal_nan=True)
+        assert list(layer["n_buildings"]) == list(ref["n_buildings"].fillna(0).astype(int))
+        assert np.allclose(layer["cell_area_ha"], 1.0)

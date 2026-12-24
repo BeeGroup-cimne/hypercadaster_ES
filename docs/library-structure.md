@@ -21,6 +21,7 @@ hypercadaster_ES/
 ├── weather.py           # ERA5-Land → weather_layer indicators, climate stats + EPW files
 ├── microclimate.py      # Local climate corrections: coastline / distance to the sea, night LST urban heat island
 ├── outdoor_comfort.py   # Pedestrian heat stress (Tmrt, UTCI) from the ICGC LiDAR: oc__* columns, 10 m cell rasters
+├── lidar_check.py       # LiDAR tiles whose buildings are labelled otherwise (by their edges, by footprints), any country
 ├── station_correction.py # Climate aligned to weather stations: daily max/min errors kriged to the grid + local offsets
 ├── station_factors.py  # Wind, irradiance, rain and humidity aligned to weather stations by month
 ├── validation.py       # Climate layer vs weather stations (XEMA, AEMET): bias, centred RMSE, r per correction
@@ -329,6 +330,28 @@ explained in [Heat in the city](heat-stress.md#2-pedestrian-heat-stress-hcoutdoo
   keeps its rasters (the 1.5 m sky view factor too), greenshadow's terrain, the weather and the settings in
   `{out_dir}/outdoor_comfort/{code}/`, drawn in the project
   (`aggregation.outdoor_comfort_package`, `raster_groups=`).
+- The LiDAR tiles whose buildings are not buildings (`lidar_check`, below) are
+  left out (NaN), kept in `lidar_check.gpkg` and outlined in red in the
+  project (`outdoor_comfort_for_area(lidar_check=True)`).
+
+## 🔎 lidar_check.py — LiDAR tiles whose buildings are not buildings
+
+A LiDAR delivery is classified tile by tile, and a tile can come out wrong as
+a whole (Barcelona's ICGC 431582 and 433584: roofs as "high vegetation";
+Pradamano's FVG D4602013295: farm buildings as "low vegetation"). From a
+greenshadow terrain folder alone (any country, any tiling):
+
+- **`check_terrain(terrain, tiles=None, footprints=None)`** — a row per LiDAR
+  tile with its statistics, `defective` and `reason`. With building
+  footprints (Catastro, Overture...) a tile is defective when they stand on
+  less than 15 % of their area in the DSM with no vegetation (correct tiles:
+  0.7–1); with none, when its edges with built-up neighbours lose the
+  buildings: the built share (high, not vegetation) drops under 15 % of the
+  neighbour's across the edge while the surface still stands, and the roofs
+  just outside go on just inside as high, labelled otherwise. Barcelona's
+  172 tiles in ~30 s.
+- **`lidar_tiles(terrain, tiles=None)`** — the tiles' outlines: given,
+  greenshadow's `tiles.geojson` (ICGC), or a 1 km grid.
 
 ## 📍 station_correction.py — the climate aligned to weather stations
 

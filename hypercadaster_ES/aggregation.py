@@ -336,6 +336,36 @@ def building_cell_overlaps(geoms, kind, arg, crs):
     return out
 
 
+def _cell_layer(tables, id_col, outer, kind, arg, crs):
+    """The cells of ``tables`` (the buildings' :func:`aggregate_buildings`
+    first, then the satellite's and the street's statistics, indexed by the
+    cell id) side by side, as their ``join``: every cell of any of them
+    (``outer``) or the first's, in the joined order. Built one column at a
+    time: a region's millions of cells x hundreds of columns are not copied
+    whole on each step. With ``id_col``, ``n_buildings`` (0 where none),
+    the cells' geometry and ``cell_area_ha``."""
+    idx = tables[0].index
+    if outer:
+        for t in tables[1:]:
+            idx = idx.join(t.index, how="outer")
+    cols = {id_col: idx.to_numpy()}
+    for t in tables:
+        # Where each cell is in this table (-1: not there), found once.
+        at = None if t.index.equals(idx) else t.index.get_indexer(idx)
+        for c in t.columns:
+            v = t[c]._values
+            # reindex's own take: the dtype promoted only where a cell is missing.
+            cols[c] = v if at is None else pd.api.extensions.take(v, at, allow_fill=True)
+    cols["n_buildings"] = np.nan_to_num(cols["n_buildings"].astype(float), nan=0.0).astype(int)
+    ids = idx.to_numpy()
+    geom = grid_cell_geometries(ids, arg) if kind == "grid" else h3_cell_geometries(ids, crs)
+    cols["geometry"] = gpd.array.from_shapely(np.asarray(geom, dtype=object), crs=crs)
+    # copy=False: GeoDataFrame would gather the columns into one block, a copy.
+    layer = gpd.GeoDataFrame(pd.DataFrame(cols, copy=False), geometry="geometry", copy=False)
+    layer["cell_area_ha"] = layer.geometry.area / 1e4
+    return layer
+
+
 def _weighted_median(key, x, w):
     d = pd.DataFrame({"k": key, "x": x, "w": w}).dropna()
     d = d[d["w"] > 0].sort_values(["k", "x"])
@@ -369,7 +399,10 @@ def aggregate_buildings(frame, overlaps, specs):
     a = pd.Series(overlaps["area"].to_numpy(dtype=float))
     a = a.where(a > 0, 1e-9)                      # footprints without area: tiny weight
     f = pd.Series(overlaps["frac"].to_numpy(dtype=float))
-    out = pd.DataFrame({"n_buildings": keys.groupby(keys).size()})
+    n = keys.groupby(keys).size()
+    # One column at a time, the frame made once at the end (no copy of the
+    # cells x outputs table per column inserted).
+    out = {"n_buildings": n}
     for spec in specs:
         raw = frame[spec["column"]].to_numpy()[r]
         agg = spec["agg"]
@@ -411,8 +444,10 @@ def aggregate_buildings(frame, overlaps, specs):
             hit = v.astype(str).isin([str(val) for val in spec["values"]]).astype(float)
             w = a.where(v.notna())
             res = (hit * w).groupby(keys).sum(min_count=1) / w.groupby(keys).sum(min_count=1)
-        out[spec["name"]] = res
-    return out
+        res = pd.Series(res)
+        out[spec["name"]] = (res.to_numpy() if res.index.equals(n.index)
+                             else res.reindex(n.index).to_numpy())
+    return pd.DataFrame(out, index=n.index, copy=False)
 
 
 # --------------------------------------------------------------------------- #
@@ -611,7 +646,8 @@ def overview_layer(layer, kind, arg, size_m, crs, columns=None):
             return None
         parent = np.array([h3.cell_to_parent(h, res) for h in layer["h3_id"]], dtype=object)
         key, label = "h3_id", f"H3 r{res}"
-    out = layer[cols].apply(pd.to_numeric, errors="coerce").groupby(parent).mean()
+    # The columns as they are (numeric already): no copy of the whole table.
+    out = pd.DataFrame({c: layer[c] for c in cols}, copy=False).groupby(parent).mean()
     out.index.name = key
     out = out.reset_index()
     geoms = (grid_cell_geometries(out[key].to_numpy(), side) if kind == "grid"
@@ -668,10 +704,15 @@ def _write_layer(layer, layer_name, maps, out_dir, name, base, split, whole=Fals
     base = [c for c in base if c in layer.columns]
     out = {}
     for g, gc in group_columns(cols, maps, base).items():
-        keep = layer[gc].notna().any(axis=1).to_numpy()
+        # Column by column: a region's layer is not copied whole per group.
+        keep = np.zeros(len(layer), dtype=bool)
+        for c in gc:
+            keep |= layer[c].notna().to_numpy()
+        part = {c: layer[c]._values if keep.all() else layer[c]._values[keep] for c in base + gc}
+        part[geom] = layer[geom].values if keep.all() else layer[geom].values[keep]
         path = os.path.join(out_dir, f"{name}_{layer_name}_{_slug(g)}.gpkg")
-        pyogrio.write_dataframe(layer.loc[keep, base + gc + [geom]], path, layer=layer_name,
-                                driver="GPKG")
+        pyogrio.write_dataframe(gpd.GeoDataFrame(pd.DataFrame(part, copy=False), geometry=geom,
+                                                 copy=False), path, layer=layer_name, driver="GPKG")
         out[g] = path
     return out
 
@@ -825,8 +866,11 @@ def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
     raster_groups : list of dict, optional
         More groups of raster maps in the QGIS project, after the satellite's:
         ``{"name", "layers": [{"title", "path", "band", "ramp", "legend",
-        "decimals"}]}`` (``legend``: the key whose classes the map shares, e.g.
-        a cell output; else its own). E.g. :func:`outdoor_comfort_package`'s.
+        "decimals", "style"}], "exclusive"}`` (``legend``: the key whose classes
+        the map shares, e.g. a cell output; else its own; ``style``:
+        ``elevation``, ``relief`` or ``lidar_class`` instead of a ramp in
+        classes; ``exclusive``: one layer at a time, the default). E.g.
+        :func:`outdoor_comfort_package`'s.
     temporal : dict, optional
         ``{"start": year, "end": year}``: the years QGIS's temporal controller
         steps through; default the ones the merge covered,
@@ -864,9 +908,10 @@ def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
         shapely.prepare(area_geom)
     geoms = gdf.geometry.to_crs(crs) if gdf.crs != crs else gdf.geometry
     ok = geoms.notna().to_numpy() & ~geoms.is_empty.to_numpy()
-    frame = pd.DataFrame(gdf.drop(columns=[c for c in gdf.columns
-                                           if isinstance(gdf[c].dtype, gpd.array.GeometryDtype)]))
-    frame = frame.loc[ok].reset_index(drop=True)
+    # One copy (a region's frame is GBs): the rows with a footprint, no geometry.
+    frame = pd.DataFrame(gdf.loc[ok, [c for c in gdf.columns
+                                      if not isinstance(gdf[c].dtype, gpd.array.GeometryDtype)]])
+    frame.index = pd.RangeIndex(len(frame))
     pts = shapely.centroid(geoms.values[ok])
     xs, ys = shapely.get_x(pts), shapely.get_y(pts)
     # Available to the config like any merged column.
@@ -960,24 +1005,21 @@ def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
                                      "area": frame["footprint_area_m2"].to_numpy(), "frac": 1.0})
         else:
             overlaps = building_cell_overlaps(geoms.values[ok], kind, arg, crs)
-        table = aggregate_buildings(frame, overlaps, specs)
+        tables = [aggregate_buildings(frame, overlaps, specs)]
+        del overlaps
         sat = None
         if raster is not None:
             sat = _satellite_stats(raster, kind, arg, scfg.get("statistics"), crs)
         elif satellite_cells and satellite_cells.get(layer_name) is not None:
             sat = satellite_cells[layer_name]
         if sat is not None:
-            how = "outer" if cells_mode == "all" else "left"
-            table = table.join(sat, how=how)
+            tables.append(sat)
         if street is not None:
             ped = _satellite_stats(street, kind, arg, pcfg.get("statistics") or ["mean", "p90"], crs)
-            ped = ped.drop(columns=[c for c in ped.columns if c in table.columns])
-            table = table.join(ped, how="outer" if cells_mode == "all" else "left")
-        table["n_buildings"] = table["n_buildings"].fillna(0).astype(int)
-        ids = table.index.to_numpy()
-        geom = grid_cell_geometries(ids, arg) if kind == "grid" else h3_cell_geometries(ids, crs)
-        layer = gpd.GeoDataFrame(table.reset_index(names=id_col), geometry=geom, crs=crs)
-        layer["cell_area_ha"] = layer.geometry.area / 1e4
+            tables.append(ped.drop(columns=[c for c in ped.columns
+                                            if any(c in t.columns for t in tables)]))
+        layer = _cell_layer(tables, id_col, cells_mode == "all", kind, arg, crs)
+        del tables, sat
         # Cells without buildings, per entry: 0 inside the area (amounts), NULL
         # (means of nothing), or interpolated (fields such as the climate).
         centre = shapely.centroid(layer.geometry.values)
@@ -1067,7 +1109,7 @@ def aggregate_and_export(gdf, out_dir, name, config=None, rasters=None,
         bname = lcfg.get("name", "buildings")
         cols = _building_layer_columns(frame, lcfg["columns"],
                                        lcfg.get("years", bcfg.get("years", "latest")))
-        blayer = gpd.GeoDataFrame(frame[cols].copy(), geometry=geoms.values[ok], crs=crs)
+        blayer = gpd.GeoDataFrame(frame[cols].copy(), geometry=geoms.values[ok], crs=crs, copy=False)
         for c in cols:  # GeoPackage fields must be scalars
             if _is_listlike(blayer[c]):
                 blayer[c] = blayer[c].map(lambda v: None if v is None else str(v))
@@ -1409,16 +1451,19 @@ def shared_legends(sources, defaults=None):
     defaults = defaults or {}
     pooled, first, kinds, symmetric, n_layers = {}, {}, {}, {}, {}
     rng = np.random.default_rng(0)
-    for layer, maps, building_columns, aliases in sources:
+    def items(layer, maps, building_columns, aliases):
+        # One map at a time: a region's maps hold millions of values each.
         if layer is None:
-            items = [(k, {"column": k}, pd.Series(v), None) for k, v in maps.items()]
-        else:
-            items = []
-            for m in maps:
-                r = _resolve_map(layer, m, building_columns or {}, defaults.get("temporal", True))
-                if r is not None:
-                    items.append((legend_key(m, aliases), m, r["values"], r["kind"]))
-        for key, m, v, kind in items:
+            for k, v in maps.items():
+                yield k, {"column": k}, pd.Series(v), None
+            return
+        for m in maps:
+            r = _resolve_map(layer, m, building_columns or {}, defaults.get("temporal", True))
+            if r is not None:
+                yield legend_key(m, aliases), m, r["values"], r["kind"]
+
+    for source in sources:
+        for key, m, v, kind in items(*source):
             v = pd.to_numeric(v, errors="coerce").dropna().to_numpy(float)
             if len(v) > LEGEND_SAMPLE:
                 v = rng.choice(v, LEGEND_SAMPLE, replace=False)
@@ -1560,23 +1605,30 @@ def _outdoor_comfort(gdf, wd, codes, year=None, months=(6, 8)):
 
 
 #: greenshadow's terrain rasters kept with a municipality's pedestrian heat
-#: stress: (key in its result, file, title, ramp, decimals). Not its sky view
+#: stress: (key in its result, file, title, style), drawn as in greenshadow's
+#: own projects: an elevation in metres on hypsometric colours, stretched, under
+#: a relief of it; the LiDAR classes by name. Not its sky view
 #: factor, the surface's (a roof's, a crown's top): the pedestrian's is
 #: hypercadaster's (:func:`hypercadaster_ES.outdoor_comfort.sky_view_tile`).
 TERRAIN_RASTERS = (
-    ("dem", "dem.tif", "Ground (DEM, m)", "spectral", 1),
-    ("dsm", "dsm.tif", "Surface (DSM, m)", "spectral", 1),
-    ("dsm_no_vegetation", "dsm_no_vegetation.tif", "Surface without vegetation (m)", "spectral", 1),
-    ("dsm_class", "dsm_class.tif", "LiDAR class of the surface", "viridis", 0),
+    ("dem", "dem.tif", "Ground (DEM, m)", "elevation"),
+    ("dsm", "dsm.tif", "Surface (DSM, m)", "elevation"),
+    ("dsm_no_vegetation", "dsm_no_vegetation.tif", "Surface without vegetation (m)", "elevation"),
+    ("dsm_class", "dsm_class.tif", "LiDAR class of the surface", "lidar_class"),
 )
 
 
 def _link_or_copy(src, dst):
-    """``dst`` as a hard link of ``src`` (no copy on one file system), else a copy."""
+    """``dst`` as a hard link of ``src`` (no copy on one file system), else a
+    copy; a ``dst`` of another file (``src`` made again) goes, with its
+    overviews and statistics."""
     if os.path.exists(dst):
-        if os.path.samefile(src, dst):
-            return dst
-        os.remove(dst)
+        a, b = os.stat(src), os.stat(dst)
+        if os.path.samefile(src, dst) or (a.st_size, a.st_mtime) == (b.st_size, b.st_mtime):
+            return dst                                  # the same file, or a copy of it
+        for p in (dst, dst + ".ovr", dst + ".aux.xml"):
+            if os.path.exists(p):
+                os.remove(p)
     try:
         os.link(src, dst)
     except OSError:
@@ -1600,7 +1652,10 @@ def outdoor_comfort_package(wd, codes, out_dir, year=None, months=(6, 8), config
       systems) with overviews of their own (``.ovr``);
     - ``weather_{year}.parquet`` (the tiles' hourly weather) and
       ``settings_{year}.json`` (how it was computed: greenshadow's run, the
-      height, the steps, the trees' growth).
+      height, the steps, the trees' growth, the LiDAR tiles left out);
+    - ``lidar_check.gpkg``: the LiDAR tiles and whether their buildings are
+      buildings (:mod:`hypercadaster_ES.lidar_check`); the defective ones,
+      left out, outlined in red in the terrain group.
 
     Returns the QGIS raster groups (:func:`aggregate_and_export`'s
     ``raster_groups``): the indicators maps of the config's "Pedestrian heat
@@ -1625,6 +1680,8 @@ def outdoor_comfort_package(wd, codes, out_dir, year=None, months=(6, 8), config
                            creationOptions=["COMPRESS=DEFLATE", "PREDICTOR=YES", "BLOCKSIZE=512",
                                             "OVERVIEWS=AUTO", "RESAMPLING=AVERAGE"])
             os.replace(ped + ".tmp", ped)
+            if os.path.exists(ped + ".aux.xml"):     # the old one's statistics
+                os.remove(ped + ".aux.xml")
         shutil.copy2(paths["cells"], os.path.join(d, f"pedestrian_heat_stress_{year}_10m.tif"))
         for k in ("weather", "settings"):
             if os.path.exists(paths[k]):
@@ -1658,6 +1715,8 @@ def outdoor_comfort_package(wd, codes, out_dir, year=None, months=(6, 8), config
                                                 "OVERVIEWS=AUTO", "RESAMPLING=AVERAGE",
                                                 "BIGTIFF=IF_SAFER"])
                 os.replace(svf + ".tmp", svf)
+            if os.path.exists(svf + ".aux.xml"):     # the old one's statistics
+                os.remove(svf + ".aux.xml")
             shutil.copy2(paths["sky_view_settings"], os.path.join(d, f"sky_view_settings_{year}.json"))
             groups.append({"name": f"Sky view factor at {h} m ({code}"
                                    + (f", {sv['resolution']:g} m" if sv.get("resolution") else "") + ")",
@@ -1669,7 +1728,16 @@ def outdoor_comfort_package(wd, codes, out_dir, year=None, months=(6, 8), config
                                        "path": svf, "band": 2, "ramp": "blues", "decimals": 2,
                                        "legend": f"{oc.CELL_BAND_PREFIX}sky_view_factor_mean"}]})
         tlayers = []
-        for key, fname, title, ramp, dec in TERRAIN_RASTERS:
+        if os.path.exists(paths.get("lidar_check") or ""):
+            import geopandas as gpd
+            check = os.path.join(d, "lidar_check.gpkg")
+            shutil.copy2(paths["lidar_check"], check)
+            bad = gpd.read_file(check, columns=["tile", "defective"], ignore_geometry=True)
+            if bad["defective"].astype(bool).any():
+                tlayers.append({"title": f"LiDAR tiles with no buildings, left out ({code})",
+                                "path": check, "vector": True, "subset": '"defective" = 1',
+                                "style": "outline", "params": {"label": "tile"}})
+        for key, fname, title, style in TERRAIN_RASTERS:
             src = terrain.get(key)
             if not src or not os.path.exists(src):
                 continue
@@ -1685,12 +1753,17 @@ def outdoor_comfort_package(wd, codes, out_dir, year=None, months=(6, 8), config
                         ds.BuildOverviews("NEAREST" if key == "dsm_class" else "AVERAGE",
                                           [2, 4, 8, 16, 32, 64])
                 ds = None
+            if style == "elevation":
+                tlayers.append({"title": f"{title}: relief ({code}, greenshadow)", "path": dst,
+                                "band": 1, "style": "relief"})
             tlayers.append({"title": f"{title} ({code}, greenshadow)", "path": dst, "band": 1,
-                            "ramp": ramp, "decimals": dec})
+                            "style": style})
         if tlayers:
             groups.append({"name": f"LiDAR terrain ({code}, greenshadow"
                                    + (f", {terrain['resolution']:g} m" if terrain.get("resolution") else "")
-                                   + ")", "layers": tlayers})
+                                   + ")", "layers": tlayers,
+                           # The relief is drawn over its elevation: both on at once.
+                           "exclusive": False})
     return groups
 
 
@@ -1828,7 +1901,7 @@ def export_tiles(wd, tiles, name, out_dir=None, config=None, aggregations=None,
     del frames
     if "building_reference" in gdf.columns:
         gdf = gdf.drop_duplicates(subset="building_reference", keep="first").reset_index(drop=True)
-    gdf = gpd.GeoDataFrame(gdf, geometry=gdf.geometry.name, crs=gdf.crs)
+    gdf = gpd.GeoDataFrame(gdf, geometry=gdf.geometry.name, crs=gdf.crs, copy=False)
     satellite_cells = {k: _combine_satellite_cells(v) for k, v in sat.items()}
     st = None
     if stations:
@@ -1937,6 +2010,18 @@ def _raster_sample(path, band=1, pixels=4e6, n=200_000):
     return v
 
 
+def _terrain_params(style, values):
+    """What a terrain style of the QGIS builder needs of the raster's sampled
+    ``values``: an elevation's range and its 2nd and 98th percentiles, the
+    classes present."""
+    if style == "elevation":
+        lo, p2, p98, hi = np.percentile(values, [0, 2, 98, 100])
+        return {"lo": float(p2), "hi": float(p98), "min": float(lo), "max": float(hi)}
+    if style == "lidar_class":
+        return {"values": [int(c) for c in np.unique(values)]}
+    return {}
+
+
 def building_aliases(entries):
     """``{building column pattern: cell output}`` of the config's
     ``buildings`` entries averaging a column under an explicit name (a
@@ -2020,8 +2105,11 @@ def write_qgis_project(out_dir, name, layers, raster_path, crs, qcfg,
         sources.append((station_layer[1], station_layer[2], {}, None))
     if bands:
         sources.append((None, {f"{n}_mean": v for n, _, _, _, v in bands}, None, None))
-    extra = [(g, lyr, _raster_sample(lyr["path"], lyr.get("band", 1)))
-             for g in (raster_groups or []) for lyr in g.get("layers", [])]
+    # The LiDAR classes from a denser read, whole: a rare one (a bridge) counts.
+    dense = {"pixels": 2e7, "n": 20_000_000}
+    extra = [(g, lyr, _raster_sample(lyr["path"], lyr.get("band", 1),
+                                     **(dense if lyr.get("style") == "lidar_class" else {})))
+             for g in (raster_groups or []) for lyr in g.get("layers", []) if not lyr.get("vector")]
     extra = [(g, lyr, v) for g, lyr, v in extra if v is not None and v.size]
     if extra:
         sources.append((None, {lyr["legend"]: v for _, lyr, v in extra if lyr.get("legend")},
@@ -2046,8 +2134,20 @@ def write_qgis_project(out_dir, name, layers, raster_path, crs, qcfg,
                        "exclusive": True, "layers": sat_layers})
     for g in raster_groups or []:
         specs = []
+        for lyr in g.get("layers", []):
+            if lyr.get("vector"):         # drawn as it is, over the group's rasters
+                specs.append({"name": lyr["title"], "type": "vector", "source": lyr["path"],
+                              "subset": lyr.get("subset"), "style": lyr.get("style"),
+                              "visible": bool(lyr.get("visible", True)),
+                              "params": lyr.get("params") or {}})
         for gg, lyr, v in extra:
             if gg is not g:
+                continue
+            if lyr.get("style"):
+                specs.append({"name": lyr["title"], "type": "raster", "source": lyr["path"],
+                              "style": lyr["style"], "visible": False,
+                              "params": {"band": int(lyr.get("band", 1)),
+                                         **_terrain_params(lyr["style"], v)}})
                 continue
             leg = legends.get(lyr.get("legend")) if lyr.get("legend") else None
             breaks = (leg["breaks"] if leg else
@@ -2061,8 +2161,8 @@ def write_qgis_project(out_dir, name, layers, raster_path, crs, qcfg,
                                      "hi": float(breaks[-1]), "ramp": lyr.get("ramp", "viridis"),
                                      "breaks": breaks, "decimals": int(lyr.get("decimals", 1))}})
         if specs:
-            groups.append({"name": g["name"], "expanded": False, "exclusive": True,
-                           "layers": specs})
+            groups.append({"name": g["name"], "expanded": False,
+                           "exclusive": bool(g.get("exclusive", True)), "layers": specs})
     first_group = True
     for layer_name, layer in layers.items():
         specs = _map_specs(layer, layer_name, maps, (files or {}).get(layer_name, gpkg),

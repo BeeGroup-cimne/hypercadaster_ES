@@ -2,6 +2,65 @@
 
 All notable changes to hypercadaster_ES will be documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [1.10.0] - 2026-12-24
+
+### 🧮 All of Catalonia exported within the memory
+
+- `aggregate_and_export` no longer copies a region's cell layers whole: all
+  of Catalonia (1.67 M buildings; 3.22 M cells of 100 m and 2.22 M H3
+  hexagons with ~340 columns each, most without buildings) went over the
+  52 GB of its run while filling and writing its cells. The buildings',
+  satellite's and street's statistics are put side by side one column at a
+  time (`_cell_layer`: the cells and values of their join), GeoDataFrame no
+  longer gathers the columns into one block (`copy=False`), each map group's
+  GeoPackage is written from views of its columns (copying only the rows it
+  keeps), the zoomed-out cells are averaged from the columns as they are,
+  the legends sample each map as it comes, and the buildings' frame is
+  copied once. Catalonia now peaks at 44 GB (34 GB held: its buildings and
+  both cell layers); a two-group export gives identical GeoPackages and
+  class breaks.
+
+### 🔎 LiDAR tiles whose buildings are not buildings, found and left out
+
+- New `hc.lidar_check` (`check_terrain`, `lidar_tiles`): a LiDAR delivery is
+  classified tile by tile, and a tile can come out wrong as a whole
+  (Barcelona's ICGC 431582 and 433584 have their roofs as "high vegetation",
+  so greenshadow's DSM with no vegetation has no buildings there). Each tile
+  of a terrain is checked by its building footprints (where they stand over
+  2.5 m with no vegetation: under 15 % of their area, defective) or, without
+  footprints, by its edges (the neighbour's buildings lost across the edge
+  while the surface still stands and the roofs go on, labelled otherwise).
+  Any country and tiling: on greenshadow's pilots it finds Pradamano's FVG
+  tile D4602013295 (farm buildings as "low vegetation") and nothing in
+  Alcórrego e Maranhão or Ervedal (DGT).
+- `outdoor_comfort_for_area(lidar_check=True)`: the municipality's tiles are
+  checked against its Catastro footprints (`lidar_check.gpkg`, kept and
+  redone when the terrain or footprints change); the defective ones are left
+  out (no pedestrian, no sky view factor: NaN) with a warning, listed in the
+  settings (`lidar_defects`); when only they change, only the heat-stress
+  tiles touching them are computed again. The package keeps
+  `lidar_check.gpkg` and the project outlines them in red in the "LiDAR
+  terrain" group (raster groups take vector layers: `vector`, `subset`,
+  style `outline`).
+- The heat stress and the sky view factor are computed again, every tile,
+  when greenshadow makes its terrain again (the rasters' dates and sizes in
+  the settings, `terrain_files`): greenshadow (after 1.4.0) now rebuilds such
+  a tile's buildings from the footprints, and Barcelona's two pass the check
+  (97 % and 93 % of their footprints standing). The package links a raster
+  made again anew, its old overviews and statistics dropped.
+
+### 🏔️ The LiDAR terrain drawn as greenshadow draws it
+
+- The "LiDAR terrain" group of a municipality's QGIS project: the DEM, DSM and
+  DSM without vegetation in metres on a continuous hypsometric ramp (their
+  2nd–98th percentiles, held at the end colours beyond), each with a
+  multidirectional relief to multiply over it, and the LiDAR classes by name
+  and colour (the classes present, read densely so a bridge counts); the group
+  is no longer one map at a time. Raster groups take `style` (`elevation`,
+  `relief`, `lidar_class`) and `exclusive` (`aggregate_and_export(raster_groups=)`).
+
 ## [1.9.0] - 2026-12-23
 
 ### 🌳 Pedestrian heat stress: greenshadow's terrain, by municipality, in the aggregations

@@ -46,6 +46,7 @@ each LiDAR tile (ERA5-Land with the elevation, sea and station corrections).
 """
 import math  # noqa: F401 - in the GPU kernels
 import os
+import warnings
 
 import numpy as np
 
@@ -1037,7 +1038,7 @@ def outdoor_comfort_for_area(wd, cadaster_code, year, months=(6, 8), *, greensha
                              greenshadow_python=None, greenshadow_name=None, greenshadow_workers=None,
                              height_m=PEDESTRIAN_HEIGHT_M, point_step_m=2.0, tile_size_m=1000.0,
                              buffer_m=250.0, sun_step_deg=3.0, leaf_type=0, grow_trees=True,
-                             stations=True, sky_view=True, workers=6, tiles=None,
+                             stations=True, sky_view=True, lidar_check=True, workers=6, tiles=None,
                              tz_local="Europe/Madrid", verbose=True):
     """Pedestrian heat-stress indicators of a Catalan municipality.
 
@@ -1059,6 +1060,15 @@ def outdoor_comfort_for_area(wd, cadaster_code, year, months=(6, 8), *, greensha
     DEM, the same trees, NaN where no pedestrian stands (buildings and other
     structures, water): ``sky_view_{year}_m..vrt``, its tiles and settings
     kept apart from the indicators' (each resumes on its own).
+
+    ``lidar_check``: the LiDAR tiles whose buildings are not buildings
+    (:func:`hypercadaster_ES.lidar_check.check_terrain`, with the Catastro
+    footprints of the municipality when downloaded) are found and left out:
+    no pedestrian, no sky view factor there (NaN), rather than streets on
+    roofs and buildings taken for crowns. The check is kept in
+    ``lidar_check.gpkg`` (every tile, its statistics, ``defective``,
+    ``reason``); when only the defective tiles change, only the tiles
+    touching them are computed again.
 
     Returns the path of the mosaic (a VRT of the tiles' GeoTIFFs) under
     ``{wd}/outdoor_comfort/{cadaster_code}/``; next to it, the 10 m means the
@@ -1092,12 +1102,15 @@ def outdoor_comfort_for_area(wd, cadaster_code, year, months=(6, 8), *, greensha
                 "buffer_m": float(buffer_m), "sun_step_deg": float(sun_step_deg),
                 "leaf_type": int(leaf_type),
                 "tree_growth_years": None if growth is None else round(float(growth.years), 2),
-                "stations": bool(stations)}
+                "stations": bool(stations), "terrain_files": _terrain_stamp(terrain)}
+    checked = _lidar_defects(wd, cadaster_code, terrain, paths, verbose) if lidar_check else None
+    defective = checked[checked["defective"]] if checked is not None else None
+    settings["lidar_defects"] = [] if defective is None else sorted(defective["tile"])
     if os.path.exists(paths["settings"]):
         with open(paths["settings"], encoding="utf-8") as f:
             before = json.load(f)
         if before != settings and tiles is None:
-            old = _tile_files(tile_dir)
+            old = _stale_tiles(before, settings, tile_dir, checked, tile_size_m)
             _log(verbose, f"outdoor_comfort: settings changed ({before} -> {settings}); "
                           f"{len(old)} tiles computed again")
             for p in old + [paths["vrt"], paths["cells"]]:
@@ -1111,6 +1124,10 @@ def outdoor_comfort_for_area(wd, cadaster_code, year, months=(6, 8), *, greensha
         crs = src.crs
     aoi_proj = gpd.GeoSeries([aoi], crs=4326).to_crs(crs).iloc[0]
     grid = tile_grid(aoi_proj, tile_size_m)
+    # Pedestrians only where the LiDAR's buildings are buildings.
+    aoi_ok = aoi_proj
+    if defective is not None and len(defective):
+        aoi_ok = aoi_proj.difference(shapely.union_all(defective.to_crs(crs).geometry.values))
     if tiles is not None:
         keep = {(float(a), float(b)) for a, b in tiles}
         grid = [g for g in grid if (g[0], g[1]) in keep]
@@ -1139,11 +1156,9 @@ def outdoor_comfort_for_area(wd, cadaster_code, year, months=(6, 8), *, greensha
         if os.path.exists(out_path):
             continue
         df = wx.filter(wx["point"] == index[tuple(g)]).sort("time")
-        tasks.append(dict(terrain={k: terrain[k] for k in
-                                   ("dsm", "dsm_no_vegetation", "dem", "dsm_class",
-                                    "dsm_no_vegetation_class")},
+        tasks.append(dict(terrain={k: terrain[k] for k in TERRAIN_KEYS},
                           height_m=float(height_m), growth=growth,
-                          core=g, step=point_step_m, buffer_m=buffer_m, aoi=aoi_proj,
+                          core=g, step=point_step_m, buffer_m=buffer_m, aoi=aoi_ok,
                           weather=_tile_weather(df, tz_local, sun), sun_bins=centres_sun,
                           bin_month=bin_month, mid_month=mid_month, leaf_type=leaf_type,
                           out_path=out_path,
@@ -1166,14 +1181,19 @@ def outdoor_comfort_for_area(wd, cadaster_code, year, months=(6, 8), *, greensha
             lidar_date=terrain.get("lidar_date"), height_m=float(height_m),
             tile_size_m=float(tile_size_m), buffer_m=float(buffer_m), leaf_type=int(leaf_type),
             mid_month=mid_month, tree_growth_years=settings["tree_growth_years"],
-            altitude_bands=list(SKY_VIEW_ALTITUDE_BANDS), azimuths=SKY_VIEW_AZIMUTHS),
-            growth=growth, workers=workers, partial=tiles is not None, verbose=verbose)
+            altitude_bands=list(SKY_VIEW_ALTITUDE_BANDS), azimuths=SKY_VIEW_AZIMUTHS,
+            terrain_files=settings["terrain_files"], lidar_defects=settings["lidar_defects"]),
+            growth=growth, workers=workers, partial=tiles is not None, verbose=verbose,
+            aoi_ok=aoi_ok, checked=checked, tile_size_m=tile_size_m)
     return paths["vrt"]
 
 
-def _sky_view_for_area(paths, grid, terrain, aoi_proj, settings, *, growth, workers, partial, verbose):
+def _sky_view_for_area(paths, grid, terrain, aoi_proj, settings, *, growth, workers, partial, verbose,
+                       aoi_ok=None, checked=None, tile_size_m=1000.0):
     """The :func:`sky_view_tile` tiles of ``grid`` and their VRT
-    (``paths["sky_view"]``), computed again when ``settings`` changed."""
+    (``paths["sky_view"]``), computed again when ``settings`` changed (only
+    those touching the LiDAR tiles that turned defective or stopped being so,
+    ``checked``, when only they did); pixels only within ``aoi_ok``."""
     import concurrent.futures as cf
     import json
     import multiprocessing as mp
@@ -1185,7 +1205,7 @@ def _sky_view_for_area(paths, grid, terrain, aoi_proj, settings, *, growth, work
         with open(paths["sky_view_settings"], encoding="utf-8") as f:
             before = json.load(f)
         if before != settings and not partial:
-            old = _tile_files(tile_dir)
+            old = _stale_tiles(before, settings, tile_dir, checked, tile_size_m)
             _log(verbose, f"outdoor_comfort: sky view settings changed; {len(old)} tiles computed again")
             for p in old + [paths["sky_view"]]:
                 if os.path.exists(p):
@@ -1197,11 +1217,9 @@ def _sky_view_for_area(paths, grid, terrain, aoi_proj, settings, *, growth, work
     for g in grid:
         out_path = os.path.join(tile_dir, f"{int(g[0])}_{int(g[1])}.tif")
         if not os.path.exists(out_path):
-            tasks.append(dict(terrain={k: terrain[k] for k in
-                                       ("dsm", "dsm_no_vegetation", "dem", "dsm_class",
-                                        "dsm_no_vegetation_class")},
+            tasks.append(dict(terrain={k: terrain[k] for k in TERRAIN_KEYS},
                               height_m=settings["height_m"], growth=growth, core=g,
-                              buffer_m=settings["buffer_m"], aoi=aoi_proj,
+                              buffer_m=settings["buffer_m"], aoi=aoi_proj if aoi_ok is None else aoi_ok,
                               mid_month=settings["mid_month"], leaf_type=settings["leaf_type"],
                               out_path=out_path,
                               threads=max(1, (os.cpu_count() or 4) // max(int(workers), 1))))
@@ -1222,6 +1240,75 @@ def _sky_view_for_area(paths, grid, terrain, aoi_proj, settings, *, growth, work
     return paths["sky_view"]
 
 
+#: The rasters of greenshadow's terrain the tiles are computed from.
+TERRAIN_KEYS = ("dsm", "dsm_no_vegetation", "dem", "dsm_class", "dsm_no_vegetation_class")
+
+
+def _terrain_stamp(terrain):
+    """``{raster: [mtime, size]}`` of the :data:`TERRAIN_KEYS` rasters: in the
+    settings, so a terrain greenshadow made again (a LiDAR tile repaired)
+    computes the tiles again."""
+    return {k: [os.path.getmtime(terrain[k]), os.path.getsize(terrain[k])]
+            if os.path.exists(terrain[k]) else None for k in TERRAIN_KEYS}
+
+
+def _lidar_defects(wd, cadaster_code, terrain, paths, verbose):
+    """:func:`hypercadaster_ES.lidar_check.check_terrain` of the municipality's
+    terrain with its Catastro footprints (when downloaded), kept in
+    ``paths["lidar_check"]`` and done again when the terrain, the footprints
+    or the check change."""
+    import json
+    import geopandas as gpd
+    from hypercadaster_ES import lidar_check
+    gml = os.path.join(utils.cadaster_dir_(wd), "buildings", "unzip",
+                       f"A.ES.SDGC.BU.{cadaster_code}.building.gml")
+    stamp = lambda p: [p, os.path.getmtime(p), os.path.getsize(p)] if os.path.exists(p) else None
+    key = {"version": lidar_check.CHECK_VERSION, "dsm": stamp(terrain["dsm"]),
+           "dsm_class": stamp(terrain["dsm_class"]), "footprints": stamp(gml)}
+    out, meta = paths["lidar_check"], os.path.splitext(paths["lidar_check"])[0] + ".json"
+    if os.path.exists(out) and os.path.exists(meta):
+        with open(meta, encoding="utf-8") as f:
+            if json.load(f) == key:
+                return gpd.read_file(out)
+    fp = gpd.read_file(gml, layer="Building", columns=[]) if os.path.exists(gml) else None
+    checked = lidar_check.check_terrain(terrain, footprints=fp, workers=4)
+    bad = checked[checked["defective"]]
+    _log(verbose, f"outdoor_comfort: LiDAR check of {len(checked)} tiles"
+                  + ("" if fp is not None else " (no Catastro footprints: edges only)")
+                  + f", {len(bad)} defective" + "".join(f"\n  {r.tile}: {r.reason}" for r in bad.itertuples()))
+    if len(bad):
+        warnings.warn(f"outdoor_comfort {cadaster_code}: LiDAR tiles {list(bad['tile'])} have no buildings "
+                      f"(left out, NaN): {'; '.join(bad['reason'])}")
+    checked.to_file(out + ".tmp.gpkg", driver="GPKG")
+    os.replace(out + ".tmp.gpkg", out)
+    with open(meta, "w", encoding="utf-8") as f:
+        json.dump(key, f, indent=1)
+    return checked
+
+
+def _stale_tiles(before, settings, tile_dir, checked, tile_size_m):
+    """The tiles of ``tile_dir`` to compute again when the ``settings``
+    changed from ``before``: all of them, or, when only ``lidar_defects``
+    changed, those whose core touches the LiDAR tiles (``checked``) that
+    turned defective or stopped being so."""
+    import shapely
+    files = _tile_files(tile_dir)
+    if {k: v for k, v in before.items() if k != "lidar_defects"} != \
+            {k: v for k, v in settings.items() if k != "lidar_defects"}:
+        return files
+    changed = set(before.get("lidar_defects") or []) ^ set(settings.get("lidar_defects") or [])
+    known = set() if checked is None else set(checked["tile"])
+    if not changed <= known:
+        return files
+    area = shapely.union_all(checked.loc[checked["tile"].isin(changed)].geometry.values)
+    stale = []
+    for p in files:
+        x0, y0 = (float(v) for v in os.path.basename(p)[:-len(".tif")].split("_"))
+        if shapely.box(x0, y0, x0 + tile_size_m, y0 + tile_size_m).intersects(area):
+            stale.append(p)
+    return stale
+
+
 #: Pixel size (m) of :func:`cell_raster`, the satellite layer's.
 CELL_RESOLUTION_M = 10.0
 #: Prefix of :func:`cell_raster`'s band names (``oc_utci_midday``...): the
@@ -1237,7 +1324,8 @@ def result_paths(wd, cadaster_code, year, months=(6, 8)):
     mosaic, "cells": its 10 m means, "settings": what it was computed with,
     "weather": the tiles' hourly weather, "terrain": greenshadow's terrain
     (:func:`greenshadow_terrain`), "sky_view": the sky view factor at the
-    pedestrian's height (a VRT of its tiles), "sky_view_settings"}``."""
+    pedestrian's height (a VRT of its tiles), "sky_view_settings",
+    "lidar_check": the LiDAR tiles checked (:func:`_lidar_defects`)}``."""
     base = os.path.join(utils.outdoor_comfort_dir_(wd), str(cadaster_code))
     tag = f"{int(year)}_m{int(months[0]):02d}-{int(months[1]):02d}"
     return {"vrt": os.path.join(base, f"outdoor_comfort_{tag}.vrt"),
@@ -1246,7 +1334,8 @@ def result_paths(wd, cadaster_code, year, months=(6, 8)):
             "weather": os.path.join(base, f"weather_{tag}.parquet"),
             "terrain": os.path.join(base, "greenshadow.json"),
             "sky_view": os.path.join(base, f"sky_view_{tag}.vrt"),
-            "sky_view_settings": os.path.join(base, f"sky_view_settings_{tag}.json")}
+            "sky_view_settings": os.path.join(base, f"sky_view_settings_{tag}.json"),
+            "lidar_check": os.path.join(base, "lidar_check.gpkg")}
 
 
 def available_results(wd, cadaster_codes, year=None, months=(6, 8)):

@@ -365,12 +365,13 @@ group with the cells' classes.
 | `pedestrian_heat_stress_{year}_10m.tif` | Their 10 m means (bands `oc_{band}`), what §2.8 is computed from |
 | `sky_view_factor_1.5m_{year}.tif` | Sky view factor (0–1) at 1.5 m over the DEM at every 0.5 m pixel outside buildings, structures and water (NaN there): band 1 through the crowns (their leaves' transmittance), band 2 with no trees; 449 sky directions. The pedestrian's view, not greenshadow's surface SVF (a roof's, a crown's top), which is not kept; group *Sky view factor at 1.5 m*, the 2 m map's classes |
 | `sky_view_settings_{year}.json` | Its height, directions, tiles, leaf type and trees' growth |
-| `dem.tif` | Ground elevation (m), greenshadow's LiDAR DEM |
-| `dsm.tif` | Surface elevation (m): ground, buildings and trees |
-| `dsm_no_vegetation.tif` | Surface without the trees |
-| `dsm_class.tif` | LiDAR class of the surface (ASPRS / ICGC: 2 ground, 3–5 vegetation, 6 building, 9 water...) |
+| `dem.tif` | Ground elevation (m), greenshadow's LiDAR DEM; in the project on a continuous elevation ramp (2nd–98th percentiles, metres) and as a multidirectional relief laid over it |
+| `dsm.tif` | Surface elevation (m): ground, buildings and trees; drawn as the DEM |
+| `dsm_no_vegetation.tif` | Surface without the trees; drawn as the DEM |
+| `dsm_class.tif` | LiDAR class of the surface (ASPRS / ICGC: 2 ground, 3–5 vegetation, 6 building, 9 water, 17 bridge...), drawn by name and colour (the classes present) |
 | `greenshadow_terrain.json` | greenshadow's run: its folder, resolution and LiDAR flight date |
-| `settings_{year}.json` | Pedestrian height, point and sun steps, tiles, leaf type, trees' growth |
+| `lidar_check.gpkg` | Every LiDAR tile: `high_share` and `built_share` (its terrain over 2.5 m; of it not vegetation), `footprint_m2` and `footprint_built` (its Catastro footprints' area; the share standing over 2.5 m with no vegetation), `edges_judged` / `edges_broken` (edges with built-up neighbours; those losing the buildings), `defective` and `reason`. A defective tile (its buildings labelled otherwise) is left out of the rasters above (NaN) and outlined in red, with its name, in the *LiDAR terrain* group |
+| `settings_{year}.json` | Pedestrian height, point and sun steps, tiles, leaf type, trees' growth, the LiDAR tiles left out (`lidar_defects`) |
 | `weather_{year}.parquet` | The hourly corrected weather at each 1 km tile's centre |
 
 The terrain files are links to greenshadow's own (`{greenshadow_wd}/results/Spain/{name}`), with

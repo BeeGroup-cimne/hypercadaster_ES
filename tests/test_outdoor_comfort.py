@@ -384,13 +384,18 @@ def test_package_keeps_everything_in_the_aggregation_folder(tmp_path, building_g
     with open(paths["sky_view_settings"], "w") as f:
         json.dump({"height_m": 1.5, "resolution": 2.0}, f)
     pd.DataFrame({"t": [1]}).to_parquet(paths["weather"])
+    import geopandas as gpd
+    import shapely
+    gpd.GeoDataFrame({"tile": ["a", "b"], "defective": [True, False], "reason": ["roofs", ""]},
+                     geometry=[shapely.box(0, 0, 100, 100), shapely.box(100, 0, 200, 100)],
+                     crs=25831).to_file(paths["lidar_check"])
     out = tmp_path / "agg"
     groups = agg.outdoor_comfort_package(str(tmp_path), ["08900"], str(out))
     d = out / "outdoor_comfort" / "08900"
     for f in ("pedestrian_heat_stress_2025.tif", "pedestrian_heat_stress_2025_10m.tif",
               "sky_view_factor_1.5m_2025.tif", "sky_view_settings_2025.json",
               "weather_2025.parquet", "settings_2025.json", "greenshadow_terrain.json",
-              "dem.tif", "dsm.tif", "dem.tif.ovr"):
+              "dem.tif", "dsm.tif", "dem.tif.ovr", "lidar_check.gpkg"):
         assert (d / f).exists(), f
     assert not (d / "svf.tif").exists()                               # the surface's: not the pedestrian's
     assert os.path.samefile(d / "dsm.tif", gs / "dsm.tif")            # a link, not a copy
@@ -400,7 +405,11 @@ def test_package_keeps_everything_in_the_aggregation_folder(tmp_path, building_g
     assert svf["name"] == "Sky view factor at 1.5 m (08900, 2 m)"
     assert [lyr["band"] for lyr in svf["layers"]] == [1, 2]
     assert {lyr["legend"] for lyr in svf["layers"]} == {"oc_sky_view_factor_mean"}
-    assert [os.path.basename(lyr["path"]) for lyr in ter["layers"]] == ["dem.tif", "dsm.tif"]
+    assert [os.path.basename(lyr["path"]) for lyr in ter["layers"]] == ["lidar_check.gpkg", "dem.tif",
+                                                                      "dem.tif", "dsm.tif", "dsm.tif"]
+    assert [lyr["style"] for lyr in ter["layers"]] == ["outline"] + ["relief", "elevation"] * 2
+    assert ter["layers"][0]["vector"] and ter["layers"][0]["subset"] == '"defective" = 1'
+    assert ter["exclusive"] is False                                  # the relief over its elevation
     assert ter["name"] == "LiDAR terrain (08900, greenshadow, 2 m)"
     # In the project, after the cells' maps, with the cells' classes.
     if agg.find_qgis_python() is None:
@@ -423,7 +432,7 @@ for g in p.layerTreeRoot().children():
              for ln in r.stdout.splitlines() if ln.startswith("GROUP")}
     assert found[ped["name"]] == ["11", "True"]
     assert found[svf["name"]] == ["2", "True"]
-    assert found[ter["name"]] == ["2", "True"]
+    assert found[ter["name"]] == ["5", "True"]
 
 
 def test_lidar_date_from_greenshadow():
@@ -434,3 +443,20 @@ def test_lidar_date_from_greenshadow():
     assert _iso_date(dt.date(2022, 4, 9)) == "2022-04-09"
     assert _iso_date("2022-04-09T16:52:42.932844544") == "2022-04-09"
     assert _iso_date(None) is None
+
+
+def test_terrain_made_again_is_linked_again(tmp_path):
+    """A greenshadow raster made again (a new file): the package's link and
+    its overviews go; the same file is left as it is."""
+    import os
+    from hypercadaster_ES.aggregation import _link_or_copy
+    src, dst = tmp_path / "dsm_src.tif", tmp_path / "dsm.tif"
+    src.write_bytes(b"old")
+    _link_or_copy(str(src), str(dst))
+    (tmp_path / "dsm.tif.ovr").write_bytes(b"ovr")
+    _link_or_copy(str(src), str(dst))
+    assert (tmp_path / "dsm.tif.ovr").exists() and os.path.samefile(src, dst)
+    src.unlink()
+    src.write_bytes(b"new!")
+    _link_or_copy(str(src), str(dst))
+    assert dst.read_bytes() == b"new!" and not (tmp_path / "dsm.tif.ovr").exists()

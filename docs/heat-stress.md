@@ -217,6 +217,31 @@ tiles of 1 km run in parallel:
    pedestrian sees 0.41 of the sky (p10 0.04 under the crowns, p90 0.94 in
    the open), 0.92 with no trees.
 
+10. **LiDAR tiles whose buildings are not buildings** (`hc.lidar_check`). A
+    LiDAR delivery is classified tile by tile, and a tile can come out wrong
+    as a whole: Barcelona's ICGC tiles 431582 and 433584
+    have no building class, their roofs are "high vegetation" (and have holes
+    in the DSM), so the DSM with no vegetation has no buildings there; the
+    model would put pedestrians on the roofs and let the light through the
+    buildings as through crowns (no-tree sky view factor 0.97 against 0.6–0.8
+    next door). Each LiDAR tile is checked against the municipality's
+    Catastro footprints (of 30–5 000 m², 1 m inside their outline): where
+    they stand over 2.5 m in the DSM with no vegetation on less than 15 % of
+    their area (0.1 % in those two; 30 % the next lowest, 94 % the median),
+    the tile is **left out**: no pedestrian, no sky view factor (NaN), a
+    warning, the tile outlined in red in the project. With no footprints the
+    tile's edges tell it (a classification stops at the tile's edge, the city
+    does not): the buildings next door are lost across the edge while the
+    surface still stands and the roofs go on, as high, labelled otherwise.
+    Both find exactly those two in Barcelona, and the same check finds one in
+    greenshadow's Pradamano pilot (FVG: farm buildings as "low vegetation")
+    and none in its Portuguese ones (DGT). greenshadow now repairs such tiles
+    itself (after 1.4.0: where a footprint has no building returns, its
+    unclassified ones are read as building), and Barcelona's terrain made
+    again passes the check (97 % and 93 % of their footprints standing):
+    nothing is left out there. A terrain made again (its files' dates and
+    sizes are in the settings) computes the whole heat stress again.
+
 The rays and the whole hourly loop (Tmrt, UTCI with pythermalcomfort's own
 polynomial compiled for it, the counts) run on an NVIDIA GPU when numba-cuda
 finds one, one thread per point (a 2 m tile ~4 s instead of 68 s;
@@ -338,9 +363,10 @@ and *LiDAR terrain*):
 | `pedestrian_heat_stress_{year}_10m.tif` | Their 10 m means, what the cells are drawn from |
 | `sky_view_factor_1.5m_{year}.tif` | The sky view factor at 1.5 m over the DEM at 0.5 m, through the crowns (band 1) and with no trees (band 2), NaN on buildings, structures and water (a COG); a group "Sky view factor at 1.5 m" on the 2 m map's classes |
 | `sky_view_settings_{year}.json` | How it was computed (height, directions, trees' growth...) |
-| `dem.tif`, `dsm.tif`, `dsm_no_vegetation.tif`, `dsm_class.tif` | greenshadow's terrain of the municipality (hard links of its files, overviews in `.ovr`); a group "LiDAR terrain" |
+| `dem.tif`, `dsm.tif`, `dsm_no_vegetation.tif`, `dsm_class.tif` | greenshadow's terrain of the municipality (hard links of its files, overviews in `.ovr`); a group "LiDAR terrain" drawn as greenshadow's projects draw it: each elevation in metres on a continuous hypsometric ramp (its 2nd–98th percentiles) with a multidirectional relief of it to lay over it (the group lets both be on), the LiDAR classes by name and colour |
 | `greenshadow_terrain.json` | greenshadow's run: its folder, resolution, LiDAR flight date |
-| `settings_{year}.json` | How the indicators were computed (height, steps, trees' growth...) |
+| `lidar_check.gpkg` | Every LiDAR tile of the terrain, its statistics (`footprint_built`, `edges_broken`...), `defective` and `reason`; the defective ones, left out, outlined in red in the "LiDAR terrain" group |
+| `settings_{year}.json` | How the indicators were computed (height, steps, trees' growth, the LiDAR tiles left out...) |
 | `weather_{year}.parquet` | The hourly corrected weather of each 1 km tile's centre |
 
 The computation itself lives in `{wd}/outdoor_comfort/{cadaster_code}/` (a
@@ -364,6 +390,11 @@ GPU, and greenshadow's Python for the terrain.
 - **The trees** are the LiDAR flight's (2021–2023), grown at greenshadow's
   mean rates: planted or felled since, they are not; one deciduous leaf cycle
   for all of them.
+- **A wrong LiDAR tile is left out, not repaired**: its streets have no
+  values (and the buildings beside them fewer), and the points of the tiles
+  next to it still see its buildings as crowns (shadows, walls) within the
+  250 m buffer. greenshadow's terrain rebuilds them from the footprints
+  since its release after 1.4.0; an older terrain keeps them left out.
 - **No people's exposure** yet: hours of stress are those of the place, not of
   anyone in it. Crossing them with the residents and their age is the next
   step.
